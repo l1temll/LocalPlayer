@@ -267,10 +267,6 @@ final class AudioPlayerManager: ObservableObject {
         currentIndex = index
         persistQueueState()
         loadAndPlayCurrent(autoPlay: true)
-
-        if waveMode == .myWave && NetworkMonitor.shared.isConnected && mixOnlineRecommendations {
-            enrichMyWaveOnline(generation: queueGeneration, seed: currentTrack)
-        }
     }
 
     func enqueueNext(_ track: Track) {
@@ -625,10 +621,6 @@ final class AudioPlayerManager: ObservableObject {
         }
         persistQueueState()
         loadAndPlayCurrent(autoPlay: true)
-
-        if waveMode == .myWave && NetworkMonitor.shared.isConnected && mixOnlineRecommendations {
-            enrichMyWaveOnline(generation: queueGeneration, seed: currentTrack)
-        }
     }
 
     func toggleShuffle() {
