@@ -1,0 +1,350 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct SettingsView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var container: AppContainer
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var theme: ThemeManager
+
+    var isPresentedAsSheet: Bool = false
+
+    @State private var showCustomizationSheet: Bool = false
+
+    @State private var remoteConfigURL: String = UserDefaults.standard.string(forKey: "lp_remote_config_url") ?? ""
+    @State private var ytRegion: String = ProviderRegistry.shared.remoteConfig.youtubeRegion ?? "US"
+    @State private var ytCookie: String = ProviderRegistry.shared.remoteConfig.youtubeCookie ?? ""
+    @State private var ytPoToken: String = ProviderRegistry.shared.remoteConfig.youtubePoToken ?? ""
+
+    @State private var isUpdatingConfig: Bool = false
+    @State private var isProcessingBackup: Bool = false
+    @State private var backupFileURL: URL?
+    @State private var showRestoreImporter: Bool = false
+    @State private var showResetConfirm: Bool = false
+
+    @State private var usedMusicBytes: Int64 = 0
+    @State private var usedArtworkBytes: Int64 = 0
+    @State private var freeDeviceBytes: Int64 = 0
+
+    private var appVersion: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "\(short) (\(build))"
+    }
+
+    private var bundleID: String {
+        Bundle.main.bundleIdentifier ?? "dev.localplayer.ios"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                // Prominent Customization Entry
+                Section("Внешний вид и интерфейс") {
+                    Button {
+                        showCustomizationSheet = true
+                    } label: {
+                        HStack(spacing: 14) {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(theme.accentColor)
+                                .frame(width: 38, height: 38)
+                                .overlay(Image(systemName: "paintbrush.pointed.fill").foregroundStyle(theme.onAccentColor))
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Конструктор интерфейса")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                Text("Цвета, Apple Music стиль, вкладки, плеер, обложки")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                Section("Загрузки и «Моя волна»") {
+                    Toggle("Скачивать только по Wi-Fi", isOn: $downloads.wifiOnly)
+
+                    Stepper(value: $downloads.maxConcurrentDownloads, in: 1...4) {
+                        HStack {
+                            Text("Параллельных загрузок")
+                            Spacer()
+                            Text("\(downloads.maxConcurrentDownloads)")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Toggle("Подмешивать похожие треки из сети в волну", isOn: $player.mixOnlineRecommendations)
+                }
+
+                Section("Хранилище и целостность") {
+                    LabeledContent("Музыка офлайн", value: StorageManager.formatBytes(usedMusicBytes))
+                    LabeledContent("Кэш обложек", value: StorageManager.formatBytes(usedArtworkBytes))
+                    LabeledContent("Свободно на iPhone", value: StorageManager.formatBytes(freeDeviceBytes))
+
+                    Button("Проверить целостность файлов") {
+                        Task {
+                            let liveIDs = await downloads.reconcileActiveBackgroundTasks()
+                            let result = await Task.detached(priority: .utility) {
+                                let fixed = DatabaseManager.shared.verifyOfflineIntegrity(activeDownloadTrackIDs: liveIDs)
+                                let cleaned = DatabaseManager.shared.cleanupOrphanedDiskFiles()
+                                return (fixed, cleaned)
+                            }.value
+                            container.reloadLibrary()
+                            if result.0 == 0 && result.1 == 0 {
+                                container.showToast("Все файлы на месте")
+                            } else {
+                                container.showToast("Исправлено: \(result.0), удалено лишних файлов: \(result.1)")
+                            }
+                            await refreshStorageMetrics()
+                        }
+                    }
+
+                    Button("Очистить кэш обложек") {
+                        StorageManager.shared.clearArtworkCache()
+                        DatabaseManager.shared.clearAllArtworkPaths()
+                        container.reloadLibrary()
+                        container.showToast("Кэш обложек очищен")
+                        Task { await refreshStorageMetrics() }
+                    }
+                }
+
+                Section {
+                    HStack {
+                        Text("Регион YouTube (gl)")
+                        Spacer()
+                        TextField("US", text: $ytRegion)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                            .frame(width: 70)
+                    }
+
+                    SecureField("YouTube Cookie (опционально, хранится в Keychain)", text: $ytCookie)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    SecureField("YouTube PO Token (опционально, хранится в Keychain)", text: $ytPoToken)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    Button("Сохранить параметры YouTube") {
+                        ProviderRegistry.shared.updateLocalYouTubeOverrides(
+                            region: ytRegion,
+                            cookie: ytCookie,
+                            poToken: ytPoToken
+                        )
+                        container.showToast("Параметры YouTube сохранены")
+                    }
+                    .foregroundStyle(theme.accentColor)
+
+                    TextField("URL JSON-конфига (GitHub Raw)", text: $remoteConfigURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+
+                    Button {
+                        refreshConfig()
+                    } label: {
+                        HStack {
+                            Text("Обновить версии клиентов с GitHub")
+                            Spacer()
+                            if isUpdatingConfig { ProgressView() }
+                        }
+                    }
+                    .disabled(remoteConfigURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isUpdatingConfig)
+                } header: {
+                    Text("Настройки парсеров без пересборки")
+                } footer: {
+                    Text("Регион US рекомендуется для стабильного поиска в YouTube Music. По ссылке GitHub Raw можно обновлять версии клиентов в JSON без пересборки .ipa.")
+                }
+
+                Section {
+                    if let url = backupFileURL {
+                        ShareLink(item: url) {
+                            Label("Поделиться резервной копией (JSON)", systemImage: "square.and.arrow.up")
+                        }
+                        Button("Обновить файл резервной копии") {
+                            prepareBackup()
+                        }
+                        .disabled(isProcessingBackup)
+                    } else {
+                        Button {
+                            prepareBackup()
+                        } label: {
+                            HStack {
+                                Text("Подготовить экспорт медиатеки (JSON)")
+                                Spacer()
+                                if isProcessingBackup { ProgressView() }
+                            }
+                        }
+                        .disabled(isProcessingBackup)
+                    }
+
+                    Button("Восстановить медиатеку из JSON") {
+                        showRestoreImporter = true
+                    }
+                    .disabled(isProcessingBackup)
+
+                    Button("Сбросить историю и «Мою волну»", role: .destructive) {
+                        showResetConfirm = true
+                    }
+                } header: {
+                    Text("Рекомендации и резервная копия")
+                } footer: {
+                    Text("JSON-копия сохраняет список треков, плейлисты и оценки, но не включает сами аудиофайлы и историю прослушиваний. Стриминговые треки (SC/YT) можно будет скачать заново, а локальные файлы необходимо хранить отдельно и при необходимости повторно импортировать.")
+                }
+
+                Section {
+                    LabeledContent("Версия", value: appVersion)
+                    LabeledContent("Bundle ID", value: bundleID)
+                } header: {
+                    Text("Приложение и SideStore")
+                } footer: {
+                    Text("Обновляйте .ipa через SideStore поверх установленного приложения (не удаляя его), чтобы вся скачанная музыка, база и история сохранились.")
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(theme.backgroundColor)
+            .navigationTitle("Настройки")
+            .toolbar(theme.config.tabBarStyle == .floatingPill && !isPresentedAsSheet ? .hidden : .visible, for: .tabBar)
+            .toolbar {
+                if isPresentedAsSheet {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Готово") { dismiss() }
+                            .fontWeight(.semibold)
+                    }
+                }
+            }
+            .sheet(isPresented: $showCustomizationSheet) {
+                CustomizationView()
+                    .environmentObject(container)
+                    .environmentObject(theme)
+            }
+            .background {
+                Color.clear
+                    .fileImporter(
+                        isPresented: $showRestoreImporter,
+                        allowedContentTypes: [.json],
+                        allowsMultipleSelection: false
+                    ) { result in
+                        if case .success(let urls) = result, let url = urls.first {
+                            restoreBackup(from: url)
+                        }
+                    }
+            }
+            .task {
+                await refreshStorageMetrics()
+            }
+            .confirmationDialog(
+                "Сбросить историю прослушиваний и все оценки?",
+                isPresented: $showResetConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Сбросить", role: .destructive) {
+                    DatabaseManager.shared.resetRecommendations()
+                    container.reloadLibrary()
+                    container.showToast("История рекомендаций сброшена")
+                }
+                Button("Отмена", role: .cancel) {}
+            }
+        }
+    }
+
+    @MainActor
+    private func refreshStorageMetrics() async {
+        let metrics = await Task.detached(priority: .utility) {
+            let dirMusic = StorageManager.shared.totalMusicBytes()
+            let hlsMusic = DatabaseManager.shared.totalHLSBytes()
+            let art = StorageManager.shared.totalArtworkBytes()
+            let free = StorageManager.shared.availableDeviceBytes()
+            return (dirMusic + hlsMusic, art, free)
+        }.value
+        usedMusicBytes = metrics.0
+        usedArtworkBytes = metrics.1
+        freeDeviceBytes = metrics.2
+    }
+
+    private func refreshConfig() {
+        let trimmed = remoteConfigURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        UserDefaults.standard.set(trimmed, forKey: "lp_remote_config_url")
+        isUpdatingConfig = true
+        Task {
+            do {
+                _ = try await ProviderRegistry.shared.refreshRemoteConfig(from: trimmed)
+                await MainActor.run {
+                    isUpdatingConfig = false
+                    container.showToast("Конфиг парсеров обновлён")
+                }
+            } catch {
+                await MainActor.run {
+                    isUpdatingConfig = false
+                    container.showToast("Ошибка: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func prepareBackup() {
+        isProcessingBackup = true
+        Task {
+            let result: URL? = await Task.detached(priority: .userInitiated) {
+                guard let data = DatabaseManager.shared.exportBackupJSON() else { return nil }
+                let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("LocalPlayer-Backup.json")
+                do {
+                    try data.write(to: tempURL, options: .atomic)
+                    return tempURL
+                } catch {
+                    return nil
+                }
+            }.value
+
+            await MainActor.run {
+                isProcessingBackup = false
+                if let url = result {
+                    backupFileURL = url
+                    container.showToast("Резервная копия готова")
+                } else {
+                    container.showToast("Не удалось создать бэкап")
+                }
+            }
+        }
+    }
+
+    private func restoreBackup(from url: URL) {
+        isProcessingBackup = true
+        Task {
+            let outcome: Result<(tracks: Int, playlists: Int), Error> = await Task.detached(priority: .userInitiated) {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer {
+                    if accessed { url.stopAccessingSecurityScopedResource() }
+                }
+                do {
+                    let data = try Data(contentsOf: url)
+                    let restored = try DatabaseManager.shared.importBackupJSON(data)
+                    return .success(restored)
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            await MainActor.run {
+                isProcessingBackup = false
+                switch outcome {
+                case .success(let restored):
+                    container.reloadLibrary()
+                    backupFileURL = nil
+                    container.showToast("Восстановлено: \(restored.tracks) треков, \(restored.playlists) плейлистов")
+                case .failure(let error):
+                    container.showToast("Ошибка чтения бэкапа: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+}

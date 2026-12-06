@@ -1,0 +1,732 @@
+import Foundation
+import AVFoundation
+import CoreMedia
+import Combine
+import UIKit
+import os
+
+// MARK: - Non-isolated Sendable URLSession Delegate for Direct Audio Files (.m4a / .mp3 / .mp4)
+
+private final class DirectDownloadDelegate: NSObject, URLSessionDownloadDelegate, Sendable {
+    let onProgress: @Sendable (String, Double) -> Void
+    let onFinished: @Sendable (String, String, Int64, String) -> Void
+    let onFailed: @Sendable (String, String, Int?) -> Void
+    let onSessionEventsFinished: @Sendable (String) -> Void
+
+    init(
+        onProgress: @escaping @Sendable (String, Double) -> Void,
+        onFinished: @escaping @Sendable (String, String, Int64, String) -> Void,
+        onFailed: @escaping @Sendable (String, String, Int?) -> Void,
+        onSessionEventsFinished: @escaping @Sendable (String) -> Void
+    ) {
+        self.onProgress = onProgress
+        self.onFinished = onFinished
+        self.onFailed = onFailed
+        self.onSessionEventsFinished = onSessionEventsFinished
+        super.init()
+    }
+
+    private func parseDescription(_ task: URLSessionTask) -> (trackID: String, ext: String)? {
+        guard let desc = task.taskDescription else { return nil }
+        let parts = desc.split(separator: "|", maxSplits: 1).map(String.init)
+        guard !parts.isEmpty, !parts[0].isEmpty else { return nil }
+        let ext = parts.count > 1 && !parts[1].isEmpty ? parts[1] : "m4a"
+        return (parts[0], ext)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard let meta = parseDescription(downloadTask), totalBytesExpectedToWrite > 0 else { return }
+        let ratio = min(max(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite), 0), 1)
+        onProgress(meta.trackID, ratio)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard let meta = parseDescription(downloadTask) else { return }
+        if let http = downloadTask.response as? HTTPURLResponse {
+            if !(200...299).contains(http.statusCode) {
+                onFailed(meta.trackID, "HTTP \(http.statusCode)", http.statusCode)
+                return
+            }
+            if let mime = http.mimeType?.lowercased(),
+               (mime.contains("text/html") || mime.contains("application/json") || mime.contains("text/plain")) {
+                onFailed(meta.trackID, "Сервер вернул некорректный тип (\(mime))", http.statusCode)
+                return
+            }
+        }
+
+        let tempSize = (try? location.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        if tempSize < 4096 {
+            onFailed(meta.trackID, "Пустой или повреждённый аудиофайл", nil)
+            return
+        }
+        guard let validatedExt = StorageManager.shared.validateAudioFileHeader(at: location, expectedExtension: meta.ext) else {
+            onFailed(meta.trackID, "Файл повреждён или формат не поддерживается iOS", nil)
+            return
+        }
+
+        do {
+            let saved = try StorageManager.shared.saveAudioFile(from: location, preferredExtension: validatedExt)
+            onFinished(meta.trackID, saved.relativePath, saved.fileSize, validatedExt.uppercased())
+        } catch {
+            onFailed(meta.trackID, error.localizedDescription, nil)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let error = error, let meta = parseDescription(task) else { return }
+        let nsErr = error as NSError
+        if nsErr.code == NSURLErrorCancelled { return }
+        let statusCode = (task.response as? HTTPURLResponse)?.statusCode
+        onFailed(meta.trackID, error.localizedDescription, statusCode)
+    }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        let identifier = session.configuration.identifier ?? ""
+        onSessionEventsFinished(identifier)
+    }
+}
+
+// MARK: - Non-isolated Sendable AVAssetDownloadDelegate for Offline HLS (.movpkg)
+
+private final class HLSDownloadDelegate: NSObject, AVAssetDownloadDelegate, Sendable {
+    private struct SavedHLSMeta: Sendable {
+        let bookmark: Data
+        let relativeHomePath: String?
+        let size: Int64
+    }
+
+    private let savedByTaskID = OSAllocatedUnfairLock(initialState: [Int: SavedHLSMeta]())
+
+    let onProgress: @Sendable (String, Double) -> Void
+    let onFinished: @Sendable (String, Data, String?, Int64) -> Void
+    let onFailed: @Sendable (String, String, Int?) -> Void
+    let onSessionEventsFinished: @Sendable (String) -> Void
+
+    init(
+        onProgress: @escaping @Sendable (String, Double) -> Void,
+        onFinished: @escaping @Sendable (String, Data, String?, Int64) -> Void,
+        onFailed: @escaping @Sendable (String, String, Int?) -> Void,
+        onSessionEventsFinished: @escaping @Sendable (String) -> Void
+    ) {
+        self.onProgress = onProgress
+        self.onFinished = onFinished
+        self.onFailed = onFailed
+        self.onSessionEventsFinished = onSessionEventsFinished
+        super.init()
+    }
+
+    private func trackID(from task: URLSessionTask) -> String? {
+        guard let desc = task.taskDescription, !desc.isEmpty else { return nil }
+        return desc.split(separator: "|", maxSplits: 1).first.map(String.init)
+    }
+
+    func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, didLoad timeRange: CMTimeRange, totalTimeRangesLoaded loadedTimeRanges: [NSValue], timeRangeExpectedToLoad: CMTimeRange) {
+        guard let tid = trackID(from: assetDownloadTask) else { return }
+        let expected = timeRangeExpectedToLoad.duration.seconds
+        guard expected.isFinite && expected > 0 else { return }
+        let loaded = loadedTimeRanges.reduce(0.0) { $0 + $1.timeRangeValue.duration.seconds }
+        let ratio = min(max(loaded / expected, 0), 1)
+        onProgress(tid, ratio)
+    }
+
+    func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, didFinishDownloadingTo location: URL) {
+        guard let bookmark = StorageManager.shared.makeHLSBookmark(for: location) else { return }
+        let relHomePath = StorageManager.shared.relativeHomePath(for: location)
+        let size = packageSize(at: location)
+        let meta = SavedHLSMeta(bookmark: bookmark, relativeHomePath: relHomePath, size: size)
+        savedByTaskID.withLock { dict in
+            dict[assetDownloadTask.taskIdentifier] = meta
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let saved = savedByTaskID.withLock { dict in
+            dict.removeValue(forKey: task.taskIdentifier)
+        }
+
+        guard let tid = trackID(from: task) else { return }
+        if let error = error {
+            let nsErr = error as NSError
+            if nsErr.code == NSURLErrorCancelled { return }
+            let statusCode = (task.response as? HTTPURLResponse)?.statusCode
+            onFailed(tid, error.localizedDescription, statusCode)
+            return
+        }
+        if let saved = saved {
+            onFinished(tid, saved.bookmark, saved.relativeHomePath, saved.size)
+        } else {
+            onFailed(tid, "HLS пакет не сохранён", nil)
+        }
+    }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        let identifier = session.configuration.identifier ?? ""
+        onSessionEventsFinished(identifier)
+    }
+
+    private func packageSize(at url: URL) -> Int64 {
+        guard let enumerator = FileManager.default.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: []
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let file as URL in enumerator {
+            if let s = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                total += Int64(s)
+            }
+        }
+        return total
+    }
+}
+
+// MARK: - Unified Dual-Engine Download Manager
+
+@MainActor
+final class DownloadManager: ObservableObject {
+    static let shared = DownloadManager()
+
+    @Published private(set) var activeProgress: [String: Double] = [:]
+    @Published private(set) var isPaused: Bool = false
+    @Published private(set) var lastStatusMessage: String?
+
+    @Published var wifiOnly: Bool {
+        didSet {
+            UserDefaults.standard.set(wifiOnly, forKey: "lp_wifi_only")
+            if !wifiOnly { pumpQueue() }
+        }
+    }
+
+    @Published var maxConcurrentDownloads: Int {
+        didSet {
+            UserDefaults.standard.set(maxConcurrentDownloads, forKey: "lp_max_concurrent")
+            pumpQueue()
+        }
+    }
+
+    var onTrackUpdated: ((String) -> Void)?
+    var onBatchLibraryChanged: (() -> Void)?
+
+    private var directSession: URLSession!
+    private var hlsSession: AVAssetDownloadURLSession!
+    private var directDelegate: DirectDownloadDelegate!
+    private var hlsDelegate: HLSDownloadDelegate!
+
+    private var activeTasks: [String: URLSessionTask] = [:]
+    private var resolvingTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+    private var cancelledIDs: Set<String> = []
+    private var retriedExpiredIDs: Set<String> = []
+    private var cancellables = Set<AnyCancellable>()
+
+    private var bgCompletionHandlers: [String: () -> Void] = [:]
+    private var bgCompletionTimeouts: [String: Task<Void, Never>] = [:]
+    private var pendingBgSessionIDs: Set<String> = []
+    private var resolveBgTaskID: UIBackgroundTaskIdentifier = .invalid
+
+    private init() {
+        self.wifiOnly = UserDefaults.standard.object(forKey: "lp_wifi_only") as? Bool ?? false
+        let storedConcurrency = UserDefaults.standard.integer(forKey: "lp_max_concurrent")
+        self.maxConcurrentDownloads = (1...4).contains(storedConcurrency) ? storedConcurrency : 3
+
+        setupSessions()
+        observeNetworkChanges()
+    }
+
+    private func observeNetworkChanges() {
+        Publishers.CombineLatest3(
+            NetworkMonitor.shared.$hasInitialPath,
+            NetworkMonitor.shared.$isConnected,
+            NetworkMonitor.shared.$isWiFi
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] hasPath, connected, wifi in
+            guard let self = self, hasPath, !self.isPaused else { return }
+            if connected && (!self.wifiOnly || wifi) {
+                self.pumpQueue()
+            }
+        }
+        .store(in: &cancellables)
+    }
+
+    private func setupSessions() {
+        let bundlePrefix = Bundle.main.bundleIdentifier ?? "dev.localplayer.ios"
+
+        let dDelegate = DirectDownloadDelegate(
+            onProgress: { [weak self] trackID, progress in
+                Task { @MainActor [weak self] in
+                    guard let self = self, !self.cancelledIDs.contains(trackID) else { return }
+                    self.activeProgress[trackID] = progress
+                }
+            },
+            onFinished: { [weak self] trackID, relativePath, fileSize, format in
+                Task { @MainActor [weak self] in
+                    self?.completeDirectDownload(trackID: trackID, relativePath: relativePath, fileSize: fileSize, format: format)
+                }
+            },
+            onFailed: { [weak self] trackID, reason, statusCode in
+                Task { @MainActor [weak self] in
+                    self?.handleDownloadFailure(trackID: trackID, reason: reason, statusCode: statusCode)
+                }
+            },
+            onSessionEventsFinished: { [weak self] identifier in
+                Task { @MainActor [weak self] in
+                    self?.markBackgroundSessionEventsDelivered(identifier: identifier)
+                }
+            }
+        )
+
+        let hDelegate = HLSDownloadDelegate(
+            onProgress: { [weak self] trackID, progress in
+                Task { @MainActor [weak self] in
+                    guard let self = self, !self.cancelledIDs.contains(trackID) else { return }
+                    self.activeProgress[trackID] = progress
+                }
+            },
+            onFinished: { [weak self] trackID, bookmark, relHomePath, size in
+                Task { @MainActor [weak self] in
+                    self?.completeHLSDownload(trackID: trackID, bookmark: bookmark, relativeHomePath: relHomePath, size: size)
+                }
+            },
+            onFailed: { [weak self] trackID, reason, statusCode in
+                Task { @MainActor [weak self] in
+                    self?.handleDownloadFailure(trackID: trackID, reason: reason, statusCode: statusCode)
+                }
+            },
+            onSessionEventsFinished: { [weak self] identifier in
+                Task { @MainActor [weak self] in
+                    self?.markBackgroundSessionEventsDelivered(identifier: identifier)
+                }
+            }
+        )
+
+        self.directDelegate = dDelegate
+        self.hlsDelegate = hDelegate
+
+        let directConfig = URLSessionConfiguration.background(withIdentifier: "\(bundlePrefix).bgdownload")
+        directConfig.isDiscretionary = false
+        directConfig.sessionSendsLaunchEvents = true
+        directConfig.waitsForConnectivity = true
+        directConfig.timeoutIntervalForRequest = 30
+        self.directSession = URLSession(configuration: directConfig, delegate: dDelegate, delegateQueue: nil)
+
+        let hlsConfig = URLSessionConfiguration.background(withIdentifier: "\(bundlePrefix).hlsdownload")
+        hlsConfig.isDiscretionary = false
+        hlsConfig.sessionSendsLaunchEvents = true
+        self.hlsSession = AVAssetDownloadURLSession(configuration: hlsConfig, assetDownloadDelegate: hDelegate, delegateQueue: nil)
+    }
+
+    // MARK: - Background URLSession Lifecycle
+
+    func handleBackgroundSessionEvents(identifier: String, completionHandler: @escaping () -> Void) {
+        bgCompletionHandlers[identifier] = completionHandler
+        bgCompletionTimeouts[identifier]?.cancel()
+        bgCompletionTimeouts[identifier] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 18_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self?.finishBackgroundSession(identifier: identifier)
+            }
+        }
+    }
+
+    private func markBackgroundSessionEventsDelivered(identifier: String) {
+        guard !identifier.isEmpty else { return }
+        if resolvingTasks.isEmpty {
+            finishBackgroundSession(identifier: identifier)
+        } else {
+            pendingBgSessionIDs.insert(identifier)
+        }
+    }
+
+    private func flushPendingBackgroundCompletionsIfReady() {
+        guard resolvingTasks.isEmpty else { return }
+        endResolveBackgroundTaskIfNeeded()
+        guard !pendingBgSessionIDs.isEmpty else { return }
+        let ids = pendingBgSessionIDs
+        pendingBgSessionIDs.removeAll()
+        for id in ids {
+            finishBackgroundSession(identifier: id)
+        }
+    }
+
+    private func finishBackgroundSession(identifier: String) {
+        bgCompletionTimeouts.removeValue(forKey: identifier)?.cancel()
+        pendingBgSessionIDs.remove(identifier)
+        if let handler = bgCompletionHandlers.removeValue(forKey: identifier) {
+            handler()
+        }
+    }
+
+    private func beginResolveBackgroundTaskIfNeeded() {
+        guard resolveBgTaskID == .invalid else { return }
+        resolveBgTaskID = UIApplication.shared.beginBackgroundTask(withName: "ResolveDownloadURLs") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endResolveBackgroundTaskIfNeeded()
+            }
+        }
+    }
+
+    private func endResolveBackgroundTaskIfNeeded() {
+        guard resolveBgTaskID != .invalid else { return }
+        let idToEnd = resolveBgTaskID
+        resolveBgTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(idToEnd)
+    }
+
+    // MARK: - Queue Control
+
+    func enqueue(_ tracks: [Track]) {
+        let idsToQueue = tracks
+            .filter { !$0.isAvailableOffline && $0.canStream && ($0.downloadState == .notDownloaded || $0.downloadState == .failed) }
+            .map(\.id)
+        guard !idsToQueue.isEmpty else { return }
+
+        for id in idsToQueue {
+            cancelledIDs.remove(id)
+            retriedExpiredIDs.remove(id)
+        }
+
+        DatabaseManager.shared.batchUpdateDownloadState(trackIDs: idsToQueue, state: .queued, clearError: true)
+        onBatchLibraryChanged?()
+        isPaused = false
+        pumpQueue()
+    }
+
+    func retryFailed() {
+        let failed = DatabaseManager.shared.fetchTracks(byDownloadStates: [.failed])
+        for t in failed {
+            cancelledIDs.remove(t.id)
+            retriedExpiredIDs.remove(t.id)
+        }
+        DatabaseManager.shared.bulkTransitionDownloadState(from: [.failed], to: .queued, clearError: true)
+        onBatchLibraryChanged?()
+        isPaused = false
+        pumpQueue()
+    }
+
+    func pauseAll() {
+        isPaused = true
+        let activeIDs = Array(Set(Array(activeTasks.keys) + Array(resolvingTasks.keys)))
+        for (_, entry) in resolvingTasks {
+            entry.task.cancel()
+        }
+        for (_, task) in activeTasks {
+            task.cancel()
+        }
+        resolvingTasks.removeAll()
+        activeTasks.removeAll()
+        activeProgress.removeAll()
+        if !activeIDs.isEmpty {
+            DatabaseManager.shared.batchUpdateDownloadState(trackIDs: activeIDs, state: .queued, clearError: false)
+        }
+        flushPendingBackgroundCompletionsIfReady()
+        onBatchLibraryChanged?()
+    }
+
+    func resumeAll() {
+        isPaused = false
+        cancelledIDs.removeAll()
+        pumpQueue()
+    }
+
+    func cancelAndClearQueue() {
+        isPaused = true
+        let allActiveIDs = Set(Array(activeTasks.keys) + Array(resolvingTasks.keys))
+        cancelledIDs.formUnion(allActiveIDs)
+        for (_, entry) in resolvingTasks {
+            entry.task.cancel()
+        }
+        for (_, task) in activeTasks {
+            task.cancel()
+        }
+        resolvingTasks.removeAll()
+        activeTasks.removeAll()
+        activeProgress.removeAll()
+        retriedExpiredIDs.removeAll()
+
+        DatabaseManager.shared.bulkTransitionDownloadState(from: [.queued, .downloading], to: .notDownloaded, clearError: true)
+        flushPendingBackgroundCompletionsIfReady()
+        onBatchLibraryChanged?()
+    }
+
+    func cancelDownload(trackID: String) {
+        cancelledIDs.insert(trackID)
+        if let entry = resolvingTasks.removeValue(forKey: trackID) {
+            entry.task.cancel()
+        }
+        if let task = activeTasks.removeValue(forKey: trackID) {
+            task.cancel()
+        }
+        activeProgress.removeValue(forKey: trackID)
+        retriedExpiredIDs.remove(trackID)
+        flushPendingBackgroundCompletionsIfReady()
+    }
+
+    func reconcileActiveBackgroundTasks() async -> Set<String> {
+        var liveIDs = Set<String>()
+        let directTasks = await directSession.allTasks
+        let hlsTasks = await hlsSession.allTasks
+        for task in directTasks + hlsTasks {
+            guard task.state == .running || task.state == .suspended else { continue }
+            guard let desc = task.taskDescription,
+                  let tid = desc.split(separator: "|", maxSplits: 1).first.map(String.init),
+                  !tid.isEmpty else { continue }
+            activeTasks[tid] = task
+            liveIDs.insert(tid)
+        }
+        return liveIDs
+    }
+
+    func removeOfflineCopy(for track: Track) {
+        cancelDownload(trackID: track.id)
+        StorageManager.shared.deleteAudio(for: track)
+        DatabaseManager.shared.updateDownloadState(trackID: track.id, state: .notDownloaded, clearMediaPaths: true)
+        onTrackUpdated?(track.id)
+    }
+
+    func pumpQueue() {
+        guard !isPaused else { return }
+        guard NetworkMonitor.shared.hasInitialPath else { return }
+
+        if !NetworkMonitor.shared.isConnected {
+            lastStatusMessage = "Нет подключения к интернету"
+            return
+        }
+        if wifiOnly && !NetworkMonitor.shared.isWiFi {
+            lastStatusMessage = "Ожидание Wi-Fi (включено в настройках)"
+            return
+        }
+        let freeBytes = StorageManager.shared.availableDeviceBytes()
+        if freeBytes > 0 && freeBytes < 150 * 1024 * 1024 {
+            isPaused = true
+            lastStatusMessage = "Недостаточно свободного места на iPhone"
+            return
+        }
+
+        lastStatusMessage = nil
+        let slotsUsed = activeTasks.count + resolvingTasks.count
+        let availableSlots = maxConcurrentDownloads - slotsUsed
+        guard availableSlots > 0 else { return }
+
+        let queued = DatabaseManager.shared.fetchTracks(byDownloadStates: [.queued])
+        let batch = queued
+            .filter { activeTasks[$0.id] == nil && resolvingTasks[$0.id] == nil && !cancelledIDs.contains($0.id) }
+            .prefix(availableSlots)
+
+        for track in batch {
+            startDownload(for: track)
+        }
+    }
+
+    private func startDownload(for track: Track) {
+        guard let provider = ProviderRegistry.shared.provider(for: track.sourceID) else {
+            failDownload(trackID: track.id, reason: "Неизвестный источник: \(track.sourceID)")
+            return
+        }
+
+        cancelledIDs.remove(track.id)
+        let launchToken = UUID()
+        activeProgress[track.id] = 0.02
+        DatabaseManager.shared.updateDownloadState(trackID: track.id, state: .downloading, error: nil)
+        onTrackUpdated?(track.id)
+        beginResolveBackgroundTaskIfNeeded()
+
+        let task = Task { [weak self] in
+            if track.relativeArtworkPath == nil, let artStr = track.artworkRemoteURL, let artURL = URL(string: artStr) {
+                Task.detached(priority: .utility) {
+                    if let (data, _) = try? await URLSession.shared.data(from: artURL),
+                       let relPath = StorageManager.shared.saveDownsampledArtwork(data: data, trackID: track.id) {
+                        DatabaseManager.shared.updateArtworkPath(trackID: track.id, relativeArtworkPath: relPath)
+                    }
+                }
+            }
+
+            do {
+                let remoteURL = track.remoteURL.flatMap { URL(string: $0) }
+                let asset = try await provider.resolvePlaybackAsset(trackID: track.remoteID, remoteURL: remoteURL)
+                try Task.checkCancellation()
+
+                await MainActor.run {
+                    guard let self = self else { return }
+                    guard self.resolvingTasks[track.id]?.token == launchToken else { return }
+                    self.resolvingTasks.removeValue(forKey: track.id)
+                    defer { self.flushPendingBackgroundCompletionsIfReady() }
+
+                    if self.cancelledIDs.contains(track.id) {
+                        self.activeProgress.removeValue(forKey: track.id)
+                        return
+                    }
+                    guard DatabaseManager.shared.fetchTrackDownloadState(id: track.id) == .downloading else {
+                        self.activeProgress.removeValue(forKey: track.id)
+                        return
+                    }
+                    if self.isPaused {
+                        self.activeProgress.removeValue(forKey: track.id)
+                        DatabaseManager.shared.updateDownloadState(trackID: track.id, state: .queued)
+                        self.onTrackUpdated?(track.id)
+                        return
+                    }
+                    self.dispatchResolvedDownload(track: track, asset: asset)
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    guard let self = self else { return }
+                    if self.resolvingTasks[track.id]?.token == launchToken {
+                        self.resolvingTasks.removeValue(forKey: track.id)
+                    }
+                    self.flushPendingBackgroundCompletionsIfReady()
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self = self else { return }
+                    guard self.resolvingTasks[track.id]?.token == launchToken else { return }
+                    self.resolvingTasks.removeValue(forKey: track.id)
+                    defer { self.flushPendingBackgroundCompletionsIfReady() }
+
+                    if self.cancelledIDs.contains(track.id) || self.isPaused {
+                        self.activeProgress.removeValue(forKey: track.id)
+                        return
+                    }
+                    guard DatabaseManager.shared.fetchTrackDownloadState(id: track.id) == .downloading else {
+                        self.activeProgress.removeValue(forKey: track.id)
+                        return
+                    }
+                    self.failDownload(trackID: track.id, reason: error.localizedDescription)
+                }
+            }
+        }
+
+        resolvingTasks[track.id] = (launchToken, task)
+    }
+
+    private func dispatchResolvedDownload(track: Track, asset: PlaybackAsset) {
+        switch asset.kind {
+        case .remoteDirect(let url, let headers, let format):
+            var req = URLRequest(url: url)
+            req.allowsCellularAccess = !wifiOnly
+            for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+            let task = directSession.downloadTask(with: req)
+            let lowered = format.lowercased()
+            let ext: String
+            if lowered == "mp3" {
+                ext = "mp3"
+            } else if lowered == "mp4" {
+                ext = "mp4"
+            } else {
+                ext = "m4a"
+            }
+            task.taskDescription = "\(track.id)|\(ext)"
+            activeTasks[track.id] = task
+            task.resume()
+
+        case .remoteHLS(let url, let headers, _):
+            let avAsset = AVURLAsset(
+                url: url,
+                options: [
+                    "AVURLAssetHTTPHeaderFieldsKey": headers,
+                    AVURLAssetAllowsCellularAccessKey: !wifiOnly
+                ]
+            )
+            let dlOptions: [String: Any]? = (track.sourceID == "youtube")
+                ? [AVAssetDownloadTaskMinimumRequiredMediaBitrateKey: 128_000]
+                : nil
+            guard let task = hlsSession.makeAssetDownloadTask(
+                asset: avAsset,
+                assetTitle: track.title,
+                assetArtworkData: nil,
+                options: dlOptions
+            ) else {
+                failDownload(trackID: track.id, reason: "Не удалось создать HLS-задачу")
+                return
+            }
+            task.taskDescription = "\(track.id)|hls"
+            activeTasks[track.id] = task
+            task.resume()
+
+        case .localFile, .localHLSBookmark:
+            DatabaseManager.shared.updateDownloadState(trackID: track.id, state: .downloaded)
+            activeProgress.removeValue(forKey: track.id)
+            onTrackUpdated?(track.id)
+            pumpQueue()
+        }
+    }
+
+    private func completeDirectDownload(trackID: String, relativePath: String, fileSize: Int64, format: String) {
+        activeTasks.removeValue(forKey: trackID)
+        activeProgress.removeValue(forKey: trackID)
+        retriedExpiredIDs.remove(trackID)
+
+        if cancelledIDs.contains(trackID) || DatabaseManager.shared.fetchTrack(id: trackID) == nil {
+            StorageManager.shared.deleteAudioFile(relativePath: relativePath)
+            pumpQueue()
+            return
+        }
+
+        DatabaseManager.shared.updateDownloadState(
+            trackID: trackID,
+            state: .downloaded,
+            relativeAudioPath: relativePath,
+            format: format,
+            fileSize: fileSize,
+            error: nil
+        )
+        onTrackUpdated?(trackID)
+        pumpQueue()
+    }
+
+    private func completeHLSDownload(trackID: String, bookmark: Data, relativeHomePath: String?, size: Int64) {
+        activeTasks.removeValue(forKey: trackID)
+        activeProgress.removeValue(forKey: trackID)
+        retriedExpiredIDs.remove(trackID)
+
+        if cancelledIDs.contains(trackID) || DatabaseManager.shared.fetchTrack(id: trackID) == nil {
+            if let resolved = StorageManager.shared.resolveHLSAsset(bookmarkData: bookmark, fallbackRelativePath: relativeHomePath) {
+                try? FileManager.default.removeItem(at: resolved.url)
+            }
+            pumpQueue()
+            return
+        }
+
+        DatabaseManager.shared.updateDownloadState(
+            trackID: trackID,
+            state: .downloaded,
+            hlsBookmarkData: bookmark,
+            hlsRelativePath: relativeHomePath,
+            format: "HLS",
+            fileSize: size,
+            error: nil
+        )
+        onTrackUpdated?(trackID)
+        pumpQueue()
+    }
+
+    private func handleDownloadFailure(trackID: String, reason: String, statusCode: Int?) {
+        activeTasks.removeValue(forKey: trackID)
+        activeProgress.removeValue(forKey: trackID)
+
+        if cancelledIDs.contains(trackID) || DatabaseManager.shared.fetchTrack(id: trackID) == nil {
+            return
+        }
+
+        if let code = statusCode, (code == 403 || code == 410), !retriedExpiredIDs.contains(trackID), !isPaused {
+            retriedExpiredIDs.insert(trackID)
+            DatabaseManager.shared.updateDownloadState(trackID: trackID, state: .queued, error: nil)
+            onTrackUpdated?(trackID)
+            pumpQueue()
+            return
+        }
+
+        failDownload(trackID: trackID, reason: reason)
+    }
+
+    private func failDownload(trackID: String, reason: String) {
+        activeTasks.removeValue(forKey: trackID)
+        activeProgress.removeValue(forKey: trackID)
+        guard !cancelledIDs.contains(trackID), DatabaseManager.shared.fetchTrack(id: trackID) != nil else {
+            return
+        }
+        DatabaseManager.shared.updateDownloadState(trackID: trackID, state: .failed, error: reason)
+        onTrackUpdated?(trackID)
+        pumpQueue()
+    }
+}

@@ -1,0 +1,633 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct LibraryView: View {
+    @EnvironmentObject private var container: AppContainer
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var theme: ThemeManager
+
+    @State private var showAudioImporter: Bool = false
+    @State private var showFolderImporter: Bool = false
+    @State private var showNewPlaylistAlert: Bool = false
+    @State private var newPlaylistName: String = ""
+
+    private var audioOnlyTypes: [UTType] {
+        var types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff, .mpeg4Movie]
+        for ext in ["flac", "alac", "caf", "aac", "aif"] {
+            if let ut = UTType(filenameExtension: ext), !types.contains(ut) {
+                types.append(ut)
+            }
+        }
+        return types
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                theme.backgroundColor.ignoresSafeArea()
+
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 24) {
+                        VStack(spacing: 0) {
+                            ForEach(Array(theme.config.enabledLibraryCategories.enumerated()), id: \.element.id) { idx, category in
+                                NavigationLink {
+                                    categoryDestination(for: category)
+                                } label: {
+                                    HStack(spacing: 14) {
+                                        Image(systemName: category.systemImage)
+                                            .font(.system(size: 19, weight: .regular))
+                                            .foregroundStyle(theme.accentColor)
+                                            .frame(width: 26)
+
+                                        Text(category.rawValue)
+                                            .font(.system(size: 19, weight: .regular))
+                                            .foregroundStyle(.white)
+
+                                        Spacer()
+
+                                        Text(countText(for: category))
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(.secondary.opacity(0.6))
+                                    }
+                                    .padding(.vertical, 13)
+                                    .padding(.horizontal, 4)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if idx < theme.config.enabledLibraryCategories.count - 1 {
+                                    Divider()
+                                        .background(Color.white.opacity(0.10))
+                                        .padding(.leading, 44)
+                                }
+                            }
+                        }
+
+                        if theme.config.showRecentlyAddedGrid && (!container.playlists.isEmpty || !container.tracks.isEmpty) {
+                            recentlyAddedGrid
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 4)
+                    .padding(.bottom, 20)
+                }
+            }
+            .navigationTitle("Медиатека")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            container.isShowingImportSheet = true
+                        } label: {
+                            Label("Импорт плейлиста по ссылке", systemImage: "link.badge.plus")
+                        }
+
+                        Button {
+                            showAudioImporter = true
+                        } label: {
+                            Label("Выбрать аудиофайлы", systemImage: "music.note")
+                        }
+
+                        Button {
+                            showFolderImporter = true
+                        } label: {
+                            Label("Выбрать папку целиком", systemImage: "folder.badge.plus")
+                        }
+
+                        Button {
+                            newPlaylistName = ""
+                            showNewPlaylistAlert = true
+                        } label: {
+                            Label("Новый плейлист", systemImage: "plus.square.on.square")
+                        }
+
+                        if container.tracks.contains(where: { !$0.isAvailableOffline && $0.canStream }) {
+                            Divider()
+                            Button {
+                                downloads.enqueue(container.tracks)
+                            } label: {
+                                Label("Загрузить всю медиатеку", systemImage: "arrow.down.circle")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(theme.accentColor)
+                    }
+                }
+            }
+            .background {
+                Color.clear
+                    .fileImporter(
+                        isPresented: $showAudioImporter,
+                        allowedContentTypes: audioOnlyTypes,
+                        allowsMultipleSelection: true
+                    ) { result in
+                        if case .success(let urls) = result {
+                            Task { await container.importLocalFiles(urls) }
+                        }
+                    }
+                Color.clear
+                    .fileImporter(
+                        isPresented: $showFolderImporter,
+                        allowedContentTypes: [.folder],
+                        allowsMultipleSelection: true
+                    ) { result in
+                        if case .success(let urls) = result {
+                            Task { await container.importLocalFiles(urls) }
+                        }
+                    }
+            }
+            .alert("Новый плейлист", isPresented: $showNewPlaylistAlert) {
+                TextField("Название", text: $newPlaylistName)
+                Button("Создать") {
+                    let trimmed = newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { container.createPlaylist(title: trimmed) }
+                }
+                Button("Отмена", role: .cancel) {}
+            }
+        }
+    }
+
+    private func countText(for category: LibraryCategoryID) -> String {
+        switch category {
+        case .playlists: return container.playlists.isEmpty ? "" : "\(container.playlists.count)"
+        case .artists: return container.groupedArtists.isEmpty ? "" : "\(container.groupedArtists.count)"
+        case .albums: return container.groupedAlbums.isEmpty ? "" : "\(container.groupedAlbums.count)"
+        case .songs: return container.tracks.isEmpty ? "" : "\(container.tracks.count)"
+        case .downloaded: return container.downloadedTracks.isEmpty ? "" : "\(container.downloadedTracks.count)"
+        case .liked: return container.likedTracks.isEmpty ? "" : "\(container.likedTracks.count)"
+        }
+    }
+
+    @ViewBuilder
+    private func categoryDestination(for category: LibraryCategoryID) -> some View {
+        switch category {
+        case .playlists:
+            PlaylistsListView()
+        case .artists:
+            ArtistsListView()
+        case .albums:
+            AlbumsListView()
+        case .songs:
+            SongsCollectionView(title: "Песни", sourceMode: .all)
+        case .downloaded:
+            SongsCollectionView(title: "Загруженная музыка", sourceMode: .downloaded)
+        case .liked:
+            SongsCollectionView(title: "Избранное", sourceMode: .liked)
+        }
+    }
+
+    private var recentlyAddedGrid: some View {
+        let columns = [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
+        let recentTracks = Array(container.tracks.prefix(12))
+
+        return VStack(alignment: .leading, spacing: 14) {
+            Text("Недавно добавленные")
+                .font(.system(size: 21, weight: .bold))
+                .foregroundStyle(.white)
+
+            LazyVGrid(columns: columns, spacing: 16) {
+                ForEach(container.playlists.prefix(4)) { playlist in
+                    NavigationLink {
+                        PlaylistDetailView(playlist: playlist)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(
+                                    LinearGradient(
+                                        colors: [theme.accentColor.opacity(0.45), theme.elevatedColor],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                )
+                                .aspectRatio(1, contentMode: .fit)
+                                .overlay(
+                                    VStack(spacing: 6) {
+                                        Image(systemName: "music.note.list")
+                                            .font(.system(size: 32, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                        Text("\(playlist.trackCount) треков")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.white.opacity(0.8))
+                                    }
+                                )
+
+                            Text(playlist.title)
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+
+                            Text("Плейлист • Офлайн: \(playlist.offlineCount)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                ForEach(Array(recentTracks.enumerated()), id: \.element.id) { idx, track in
+                    Button {
+                        player.playQueue(recentTracks, startIndex: idx)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Color.clear
+                                .aspectRatio(1, contentMode: .fit)
+                                .overlay(
+                                    GeometryReader { geo in
+                                        ArtworkView(
+                                            track: track,
+                                            cornerRadius: 10,
+                                            size: geo.size.width
+                                        )
+                                    }
+                                )
+
+                            Text(track.title)
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+
+                            Text(track.artist)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Songs Collection View (Songs / Downloaded / Liked)
+
+struct SongsCollectionView: View {
+    enum Mode { case all, downloaded, liked }
+
+    @EnvironmentObject private var container: AppContainer
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var theme: ThemeManager
+
+    let title: String
+    let sourceMode: Mode
+
+    @State private var query: String = ""
+
+    private var tracks: [Track] {
+        let base: [Track]
+        switch sourceMode {
+        case .all: base = container.tracks
+        case .downloaded: base = container.downloadedTracks
+        case .liked: base = container.likedTracks
+        }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return base }
+        return base.filter { $0.title.lowercased().contains(q) || $0.artist.lowercased().contains(q) }
+    }
+
+    var body: some View {
+        ZStack {
+            theme.backgroundColor.ignoresSafeArea()
+
+            List {
+                HStack(spacing: 12) {
+                    Button {
+                        player.playQueue(tracks, startIndex: 0)
+                    } label: {
+                        Label("Слушать", systemImage: "play.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(theme.elevatedColor)
+                            .foregroundStyle(theme.accentColor)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        player.playQueue(tracks.shuffled(), startIndex: 0)
+                    } label: {
+                        Label("Перемешать", systemImage: "shuffle")
+                            .font(.system(size: 15, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(theme.elevatedColor)
+                            .foregroundStyle(theme.accentColor)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+
+                ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
+                    TrackRowView(track: track) {
+                        player.playQueue(tracks, startIndex: idx)
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowSeparatorTint(Color.white.opacity(0.08))
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+        }
+        .navigationTitle(title)
+        .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+        .searchable(text: $query, prompt: "Найти в разделе")
+    }
+}
+
+// MARK: - Playlists List View
+
+struct PlaylistsListView: View {
+    @EnvironmentObject private var container: AppContainer
+    @EnvironmentObject private var theme: ThemeManager
+
+    var body: some View {
+        ZStack {
+            theme.backgroundColor.ignoresSafeArea()
+
+            List {
+                ForEach(container.playlists) { playlist in
+                    NavigationLink {
+                        PlaylistDetailView(playlist: playlist)
+                    } label: {
+                        HStack(spacing: 14) {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(theme.accentColor.opacity(0.2))
+                                .frame(width: 56, height: 56)
+                                .overlay(Image(systemName: "music.note.list").font(.title3).foregroundStyle(theme.accentColor))
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(playlist.title)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                Text("\(playlist.trackCount) треков • Офлайн: \(playlist.offlineCount)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .listRowBackground(Color.clear)
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            container.deletePlaylist(playlist)
+                        } label: {
+                            Label("Удалить", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+        }
+        .navigationTitle("Плейлисты")
+        .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    container.isShowingImportSheet = true
+                } label: {
+                    Image(systemName: "plus")
+                        .foregroundStyle(theme.accentColor)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Artists List & Detail
+
+struct ArtistsListView: View {
+    @EnvironmentObject private var container: AppContainer
+    @EnvironmentObject private var theme: ThemeManager
+
+    var body: some View {
+        ZStack {
+            theme.backgroundColor.ignoresSafeArea()
+
+            List {
+                ForEach(container.groupedArtists) { artistGroup in
+                    NavigationLink {
+                        ArtistDetailView(group: artistGroup)
+                    } label: {
+                        HStack(spacing: 14) {
+                            ArtworkView(track: artistGroup.representativeTrack, cornerRadius: 24, size: 48)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(artistGroup.name)
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(.white)
+                                Text("\(artistGroup.tracks.count) треков")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                    .listRowBackground(Color.clear)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+        }
+        .navigationTitle("Артисты")
+        .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+    }
+}
+
+struct ArtistDetailView: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var theme: ThemeManager
+    let group: ArtistGroup
+
+    var body: some View {
+        ZStack {
+            theme.backgroundColor.ignoresSafeArea()
+
+            List {
+                HStack(spacing: 12) {
+                    Button {
+                        player.playQueue(group.tracks, startIndex: 0)
+                    } label: {
+                        Label("Слушать", systemImage: "play.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(theme.elevatedColor)
+                            .foregroundStyle(theme.accentColor)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        player.playQueue(group.tracks.shuffled(), startIndex: 0)
+                    } label: {
+                        Label("Перемешать", systemImage: "shuffle")
+                            .font(.system(size: 15, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(theme.elevatedColor)
+                            .foregroundStyle(theme.accentColor)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+
+                ForEach(Array(group.tracks.enumerated()), id: \.element.id) { idx, track in
+                    TrackRowView(track: track) {
+                        player.playQueue(group.tracks, startIndex: idx)
+                    }
+                    .listRowBackground(Color.clear)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+        }
+        .navigationTitle(group.name)
+        .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+    }
+}
+
+// MARK: - Albums List & Detail
+
+struct AlbumsListView: View {
+    @EnvironmentObject private var container: AppContainer
+    @EnvironmentObject private var theme: ThemeManager
+
+    private let columns = [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
+
+    var body: some View {
+        ZStack {
+            theme.backgroundColor.ignoresSafeArea()
+
+            if container.groupedAlbums.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "square.stack")
+                        .font(.largeTitle)
+                        .foregroundStyle(.secondary)
+                    Text("Альбомы не найдены")
+                        .font(.headline)
+                    Text("Альбомы определяются автоматически из тегов импортированных треков")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding()
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: columns, spacing: 16) {
+                        ForEach(container.groupedAlbums) { album in
+                            NavigationLink {
+                                AlbumDetailView(album: album)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Color.clear
+                                        .aspectRatio(1, contentMode: .fit)
+                                        .overlay(
+                                            GeometryReader { geo in
+                                                ArtworkView(track: album.representativeTrack, cornerRadius: 10, size: geo.size.width)
+                                            }
+                                        )
+
+                                    Text(album.title)
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                    Text(album.artist)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+        }
+        .navigationTitle("Альбомы")
+        .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+    }
+}
+
+struct AlbumDetailView: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var theme: ThemeManager
+    let album: AlbumGroup
+
+    var body: some View {
+        ZStack {
+            theme.backgroundColor.ignoresSafeArea()
+
+            List {
+                VStack(spacing: 14) {
+                    ArtworkView(track: album.representativeTrack, cornerRadius: 14, size: 190)
+                        .shadow(color: .black.opacity(0.5), radius: 20, y: 10)
+
+                    Text(album.title)
+                        .font(.title3.bold())
+                        .multilineTextAlignment(.center)
+                    Text(album.artist)
+                        .font(.subheadline)
+                        .foregroundStyle(theme.accentColor)
+
+                    HStack(spacing: 12) {
+                        Button {
+                            player.playQueue(album.tracks, startIndex: 0)
+                        } label: {
+                            Label("Слушать", systemImage: "play.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(theme.elevatedColor)
+                                .foregroundStyle(theme.accentColor)
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            player.playQueue(album.tracks.shuffled(), startIndex: 0)
+                        } label: {
+                            Label("Перемешать", systemImage: "shuffle")
+                                .font(.system(size: 15, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(theme.elevatedColor)
+                                .foregroundStyle(theme.accentColor)
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+
+                ForEach(Array(album.tracks.enumerated()), id: \.element.id) { idx, track in
+                    TrackRowView(track: track, trackNumber: idx + 1) {
+                        player.playQueue(album.tracks, startIndex: idx)
+                    }
+                    .listRowBackground(Color.clear)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+        }
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+    }
+}

@@ -1,0 +1,204 @@
+import SwiftUI
+
+struct TrackRowView: View {
+    @EnvironmentObject private var container: AppContainer
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var theme: ThemeManager
+
+    let track: Track
+    var trackNumber: Int? = nil
+    var onTap: () -> Void
+
+    private var isCurrent: Bool {
+        player.currentTrack?.id == track.id
+    }
+
+    private var cfg: ThemeConfig {
+        theme.config
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button(action: onTap) {
+                HStack(spacing: 12) {
+                    if let num = trackNumber, !cfg.showRowArtwork {
+                        Text("\(num)")
+                            .font(.system(size: 14, weight: .medium, design: .monospaced))
+                            .foregroundStyle(isCurrent ? theme.accentColor : .secondary)
+                            .frame(width: 24, alignment: .trailing)
+                    }
+
+                    if cfg.showRowArtwork {
+                        let sz = cfg.rowDensity.artworkSize
+                        let rad = CGFloat(cfg.trackArtworkRadius)
+                        ZStack {
+                            ArtworkView(track: track, cornerRadius: rad, size: sz)
+                            if isCurrent {
+                                RoundedRectangle(cornerRadius: rad, style: .continuous)
+                                    .fill(Color.black.opacity(0.48))
+                                    .frame(width: sz, height: sz)
+                                Image(systemName: player.isPlaying ? "waveform" : "pause.fill")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundStyle(theme.accentColor)
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            if container.feedback(for: track.id) == .liked {
+                                Image(systemName: "star.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(theme.accentColor)
+                            }
+                            Text(track.title)
+                                .font(.system(size: 15, weight: isCurrent ? .semibold : .regular))
+                                .foregroundStyle(isCurrent ? theme.accentColor : .white)
+                                .lineLimit(1)
+                        }
+
+                        HStack(spacing: 5) {
+                            Text(track.artist)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+
+                            if cfg.showRowSourceBadge {
+                                Text("•")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary.opacity(0.55))
+                                Text(track.sourceBadge)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 6)
+
+                    HStack(spacing: 8) {
+                        if cfg.showRowOfflineBadge {
+                            statusIndicator
+                        }
+                        if cfg.showRowDuration {
+                            Text(track.formattedDuration)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(.vertical, cfg.rowDensity.verticalPadding)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if cfg.showRowMenuButton {
+                Menu {
+                    trackMenuItems
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 32)
+                        .contentShape(Rectangle())
+                }
+            }
+        }
+        .contextMenu {
+            trackMenuItems
+        }
+    }
+
+    @ViewBuilder
+    private var trackMenuItems: some View {
+        Button {
+            player.enqueueNext(track)
+            container.showToast("Играет следующим")
+        } label: {
+            Label("Играть следующим", systemImage: "text.insert")
+        }
+
+        Button {
+            container.addToPlaylistTrack = track
+        } label: {
+            Label("Добавить в плейлист...", systemImage: "text.badge.plus")
+        }
+
+        if track.isAvailableOffline && track.canStream {
+            Button(role: .destructive) {
+                downloads.removeOfflineCopy(for: track)
+            } label: {
+                Label("Удалить загрузку", systemImage: "trash")
+            }
+        } else if track.canStream {
+            Button {
+                downloads.enqueue([track])
+            } label: {
+                Label("Загрузить", systemImage: "arrow.down.circle")
+            }
+        }
+
+        Button {
+            container.toggleLike(trackID: track.id)
+        } label: {
+            let liked = container.feedback(for: track.id) == .liked
+            Label(liked ? "Убрать из избранного" : "В избранное", systemImage: liked ? "star.slash" : "star")
+        }
+
+        Button {
+            container.startWave(mode: .similar, seedTrack: track)
+        } label: {
+            Label("Создать станцию (Похожее)", systemImage: "dot.radiowaves.left.and.right")
+        }
+
+        Button {
+            container.inspectingTrack = track
+        } label: {
+            Label("Свойства и теги", systemImage: "info.circle")
+        }
+
+        Divider()
+
+        Button(role: .destructive) {
+            container.deleteTrack(track)
+        } label: {
+            Label("Удалить из медиатеки", systemImage: "trash")
+        }
+    }
+
+    @ViewBuilder
+    private var statusIndicator: some View {
+        if let progress = downloads.activeProgress[track.id] {
+            ZStack {
+                Circle()
+                    .stroke(Color.white.opacity(0.15), lineWidth: 2)
+                Circle()
+                    .trim(from: 0, to: CGFloat(progress))
+                    .stroke(theme.accentColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            }
+            .frame(width: 15, height: 15)
+        } else {
+            switch track.downloadState {
+            case .downloaded:
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary.opacity(0.85))
+            case .queued:
+                Image(systemName: "clock")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            case .downloading:
+                ProgressView()
+                    .controlSize(.mini)
+            case .failed:
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(theme.dangerColor)
+            case .notDownloaded:
+                EmptyView()
+            }
+        }
+    }
+}

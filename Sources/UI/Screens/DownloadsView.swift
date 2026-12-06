@@ -1,0 +1,238 @@
+import SwiftUI
+
+struct DownloadsView: View {
+    @EnvironmentObject private var container: AppContainer
+    @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var theme: ThemeManager
+
+    @State private var usedBytes: Int64 = 0
+    @State private var freeBytes: Int64 = 0
+
+    private var activeTracks: [Track] {
+        container.tracks.filter { $0.downloadState == .downloading }
+    }
+
+    private var queuedTracks: [Track] {
+        container.tracks.filter { $0.downloadState == .queued }
+    }
+
+    private var failedTracks: [Track] {
+        container.tracks.filter { $0.downloadState == .failed }
+    }
+
+    private var downloadedTracks: [Track] {
+        container.tracks.filter { $0.isAvailableOffline }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                theme.backgroundColor.ignoresSafeArea()
+
+                List {
+                    summaryCard
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+
+                    if let status = downloads.lastStatusMessage {
+                        HStack(spacing: 8) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundStyle(.orange)
+                            Text(status)
+                                .font(.footnote)
+                                .foregroundStyle(.white)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 12))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    }
+
+                    if !queuedTracks.isEmpty && !downloads.isPaused {
+                        Text("Совет: уже запущенные загрузки продолжаются в фоне. Для непрерывной загрузки плейлистов 400+ треков лучше держать воспроизведение активным или экран открытым — iOS ограничивает число тихих фоновых пробуждений.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    }
+
+                    if !activeTracks.isEmpty {
+                        Section("Скачиваются сейчас (\(activeTracks.count))") {
+                            ForEach(activeTracks) { track in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text(track.title)
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .lineLimit(1)
+                                        Spacer()
+                                        let p = downloads.activeProgress[track.id] ?? 0
+                                        Text("\(Int(p * 100))%")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(theme.accentColor)
+                                    }
+                                    ProgressView(value: downloads.activeProgress[track.id] ?? 0)
+                                        .tint(theme.accentColor)
+                                    Text("\(track.artist) • \(track.sourceBadge)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.vertical, 4)
+                                .listRowBackground(Color.clear)
+                            }
+                        }
+                    }
+
+                    if !queuedTracks.isEmpty {
+                        Section("В очереди (\(queuedTracks.count))") {
+                            ForEach(queuedTracks.prefix(60)) { track in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(track.title)
+                                            .font(.system(size: 14, weight: .medium))
+                                            .lineLimit(1)
+                                        Text(track.artist)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Text(track.sourceBadge)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .listRowBackground(Color.clear)
+                            }
+                            if queuedTracks.count > 60 {
+                                Text("И ещё \(queuedTracks.count - 60) треков в очереди...")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .listRowBackground(Color.clear)
+                            }
+                        }
+                    }
+
+                    if !failedTracks.isEmpty {
+                        Section("Ошибки (\(failedTracks.count))") {
+                            ForEach(failedTracks) { track in
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(track.title)
+                                            .font(.system(size: 14, weight: .medium))
+                                            .lineLimit(1)
+                                        Text(track.downloadError ?? "Неизвестная ошибка")
+                                            .font(.caption2)
+                                            .foregroundStyle(theme.dangerColor)
+                                            .lineLimit(2)
+                                    }
+                                    Spacer()
+                                    Button {
+                                        downloads.enqueue([track])
+                                    } label: {
+                                        Image(systemName: "arrow.clockwise.circle.fill")
+                                            .font(.system(size: 20))
+                                            .foregroundStyle(theme.accentColor)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .listRowBackground(Color.clear)
+                            }
+                        }
+                    }
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+            }
+            .navigationTitle("Загрузки")
+            .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+            .task(id: container.offlineTracksCount) {
+                await refreshDiskMetrics()
+            }
+        }
+    }
+
+    @MainActor
+    private func refreshDiskMetrics() async {
+        let metrics = await Task.detached(priority: .utility) {
+            let dirTotal = StorageManager.shared.totalMusicBytes()
+            let hlsTotal = DatabaseManager.shared.totalHLSBytes()
+            let free = StorageManager.shared.availableDeviceBytes()
+            return (dirTotal + hlsTotal, free)
+        }.value
+        usedBytes = metrics.0
+        freeBytes = metrics.1
+    }
+
+    private var summaryCard: some View {
+        let total = max(container.tracks.count, 1)
+        let ratio = Double(downloadedTracks.count) / Double(total)
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("\(downloadedTracks.count) из \(container.tracks.count) треков офлайн")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(.white)
+                    Text("Занято: \(StorageManager.formatBytes(usedBytes)) • Свободно: \(StorageManager.formatBytes(freeBytes))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            ProgressView(value: ratio)
+                .tint(theme.offlineGreen)
+
+            HStack(spacing: 10) {
+                Button {
+                    if downloads.isPaused {
+                        downloads.resumeAll()
+                    } else {
+                        downloads.pauseAll()
+                    }
+                } label: {
+                    Label(downloads.isPaused ? "Продолжить" : "Пауза", systemImage: downloads.isPaused ? "play.fill" : "pause.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(theme.accentColor)
+                        .foregroundStyle(theme.onAccentColor)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                if !failedTracks.isEmpty {
+                    Button {
+                        downloads.retryFailed()
+                    } label: {
+                        Label("Повторить (\(failedTracks.count))", systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(theme.elevatedColor)
+                            .foregroundStyle(.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if !queuedTracks.isEmpty || !activeTracks.isEmpty {
+                    Button {
+                        downloads.cancelAndClearQueue()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(theme.dangerColor.opacity(0.2))
+                            .foregroundStyle(theme.dangerColor)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(16)
+        .adaptiveCard()
+    }
+}

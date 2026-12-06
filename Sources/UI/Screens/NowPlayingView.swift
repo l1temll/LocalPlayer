@@ -1,0 +1,585 @@
+import SwiftUI
+import UIKit
+
+struct NowPlayingView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var container: AppContainer
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var theme: ThemeManager
+
+    @State private var isDraggingSlider = false
+    @State private var dragValue: Double = 0
+
+    // Local sheet states so nested sheets open reliably on iOS
+    @State private var showQueue = false
+    @State private var showCustomization = false
+    @State private var inspectingTrack: Track?
+    @State private var addToPlaylistTrack: Track?
+
+    private var cfg: ThemeConfig { theme.config }
+
+    var body: some View {
+        GeometryReader { geo in
+            let isCompactHeight = geo.size.height < 760
+            let vSpacing: CGFloat = isCompactHeight ? 12 : 17
+            let hPad: CGFloat = geo.size.width <= 375 ? 20 : 24
+            let maxArtWidth = geo.size.width - (hPad * 2) - 8
+            let heightBudgetFactor: CGFloat = cfg.showVolumeSlider ? 0.35 : 0.41
+            let artworkSize = max(185, min(315, min(maxArtWidth, geo.size.height * heightBudgetFactor)))
+
+            ZStack {
+                backdropLayer
+                    .ignoresSafeArea()
+
+                if let track = player.currentTrack {
+                    VStack(spacing: vSpacing) {
+                        HStack {
+                            Button { dismiss() } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.85))
+                                    .frame(width: 36, height: 36)
+                            }
+
+                            Spacer()
+
+                            VStack(spacing: 3) {
+                                Text(player.activeWaveMode?.rawValue.uppercased() ?? "СЕЙЧАС ИГРАЕТ")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .tracking(1.2)
+                                    .foregroundStyle(.white.opacity(0.65))
+
+                                if cfg.showQualityBadge {
+                                    Text(player.playbackBadge)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(track.isAvailableOffline ? theme.offlineGreen : .white)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 3)
+                                        .background(Color.white.opacity(0.14), in: Capsule())
+                                }
+                            }
+
+                            Spacer()
+
+                            Button {
+                                showCustomization = true
+                            } label: {
+                                Image(systemName: "paintbrush.pointed")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.8))
+                                    .frame(width: 36, height: 36)
+                            }
+                        }
+
+                        Spacer(minLength: 2)
+
+                        artworkStage(for: track, size: artworkSize)
+
+                        Spacer(minLength: 2)
+
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(track.title)
+                                    .font(.system(size: 21, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+
+                                Text(track.artist)
+                                    .font(.system(size: 16, weight: .regular))
+                                    .foregroundStyle(.white.opacity(0.72))
+                                    .lineLimit(1)
+                            }
+
+                            Spacer(minLength: 8)
+
+                            if cfg.showFeedbackButtons {
+                                Button {
+                                    container.toggleLike(trackID: track.id)
+                                } label: {
+                                    let liked = container.feedback(for: track.id) == .liked
+                                    Image(systemName: liked ? "star.fill" : "star")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(liked ? theme.accentColor : .white)
+                                        .frame(width: 34, height: 34)
+                                        .background(Color.white.opacity(0.14), in: Circle())
+                                }
+                            }
+
+                            Menu {
+                                Button {
+                                    addToPlaylistTrack = track
+                                } label: {
+                                    Label("Добавить в плейлист...", systemImage: "text.badge.plus")
+                                }
+
+                                if !track.isAvailableOffline && track.canStream {
+                                    Button {
+                                        downloads.enqueue([track])
+                                        container.showToast("Добавлено в загрузки")
+                                    } label: {
+                                        Label("Загрузить офлайн", systemImage: "arrow.down.circle")
+                                    }
+                                }
+
+                                Button {
+                                    container.startWave(mode: .similar, seedTrack: track)
+                                } label: {
+                                    Label("Создать станцию (Похожее)", systemImage: "dot.radiowaves.left.and.right")
+                                }
+
+                                if cfg.showFeedbackButtons {
+                                    Button {
+                                        container.toggleDislike(trackID: track.id)
+                                    } label: {
+                                        Label("Меньше такого", systemImage: "hand.thumbsdown")
+                                    }
+                                }
+
+                                Button {
+                                    inspectingTrack = track
+                                } label: {
+                                    Label("Свойства и теги", systemImage: "info.circle")
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 34, height: 34)
+                                    .background(Color.white.opacity(0.14), in: Circle())
+                            }
+                        }
+
+                        if let err = player.lastError {
+                            HStack(spacing: 8) {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(theme.dangerColor)
+                                    .lineLimit(1)
+                                Spacer()
+                                Button("Повторить") {
+                                    player.retryCurrentTrack()
+                                }
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(theme.dangerColor.opacity(0.3), in: Capsule())
+                            }
+                        }
+
+                        interactiveScrubber
+
+                        HStack(spacing: 42) {
+                            Button {
+                                player.previousTrack()
+                            } label: {
+                                Image(systemName: "backward.fill")
+                                    .font(.system(size: 30, weight: .semibold))
+                                    .foregroundStyle(.white)
+                            }
+
+                            Button {
+                                player.togglePlayPause()
+                            } label: {
+                                ZStack {
+                                    if player.isLoadingStream {
+                                        ProgressView()
+                                            .tint(.white)
+                                            .scaleEffect(1.35)
+                                    } else {
+                                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                                            .font(.system(size: 44, weight: .bold))
+                                            .foregroundStyle(.white)
+                                    }
+                                }
+                                .frame(width: 60, height: 60)
+                            }
+
+                            Button {
+                                player.nextTrack(userInitiated: true)
+                            } label: {
+                                Image(systemName: "forward.fill")
+                                    .font(.system(size: 30, weight: .semibold))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+
+                        if cfg.showVolumeSlider {
+                            HStack(spacing: 12) {
+                                Image(systemName: "speaker.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.white.opacity(0.6))
+                                SystemVolumeBar()
+                                    .frame(height: 26)
+                                Image(systemName: "speaker.wave.3.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.white.opacity(0.6))
+                            }
+                        }
+
+                        HStack {
+                            Button {
+                                inspectingTrack = track
+                            } label: {
+                                Image(systemName: "info.circle")
+                                    .font(.system(size: 19, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.8))
+                                    .frame(width: 44, height: 34)
+                            }
+
+                            Spacer()
+
+                            if cfg.showAirPlayButton {
+                                AirPlayRouteButton(tintColor: .white, activeTintColor: UIColor(theme.accentColor))
+                                    .frame(width: 44, height: 34)
+                                Spacer()
+                            }
+
+                            Button {
+                                showQueue = true
+                            } label: {
+                                ZStack(alignment: .topTrailing) {
+                                    Image(systemName: "list.bullet")
+                                        .font(.system(size: 19, weight: .semibold))
+                                        .foregroundStyle(player.isAutoplayEnabled ? theme.accentColor : .white.opacity(0.85))
+                                    if player.isAutoplayEnabled {
+                                        Image(systemName: "infinity")
+                                            .font(.system(size: 9, weight: .bold))
+                                            .foregroundStyle(theme.accentColor)
+                                            .offset(x: 9, y: -5)
+                                    }
+                                }
+                                .frame(width: 44, height: 34)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                    }
+                    .padding(.top, 14)
+                    .padding(.horizontal, hPad)
+                }
+            }
+        }
+        .sheet(isPresented: $showQueue) {
+            QueueSheetView()
+                .environmentObject(player)
+                .environmentObject(theme)
+        }
+        .sheet(isPresented: $showCustomization) {
+            CustomizationView()
+                .environmentObject(container)
+                .environmentObject(theme)
+        }
+        .sheet(item: $inspectingTrack) { track in
+            TrackInspectorSheet(track: track)
+                .environmentObject(container)
+                .environmentObject(theme)
+        }
+        .sheet(item: $addToPlaylistTrack) { track in
+            AddToPlaylistSheet(track: track)
+                .environmentObject(container)
+                .environmentObject(theme)
+        }
+    }
+
+    // MARK: - Backdrop Styles
+
+    @ViewBuilder
+    private var backdropLayer: some View {
+        switch cfg.nowPlayingBackground {
+        case .dynamicCoverMesh:
+            let c1 = player.artworkColors.first ?? theme.accentColor.opacity(0.5)
+            let c2 = player.artworkColors.last ?? Color(white: 0.1)
+            ZStack {
+                Color.black
+                RadialGradient(colors: [c1, .clear], center: .topLeading, startRadius: 20, endRadius: 460)
+                RadialGradient(colors: [c2, .clear], center: .bottomTrailing, startRadius: 30, endRadius: 500)
+                Color.black.opacity(0.32)
+            }
+            .animation(.easeInOut(duration: 0.8), value: player.currentTrack?.id)
+
+        case .blurredArtwork:
+            ZStack {
+                Color.black
+                if let img = player.currentArtworkImage {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .blur(radius: 55)
+                        .opacity(0.55)
+                } else {
+                    RadialGradient(colors: [theme.accentColor.opacity(0.35), .black], center: .top, startRadius: 20, endRadius: 500)
+                }
+                Color.black.opacity(0.38)
+            }
+
+        case .accentGlow:
+            ZStack {
+                Color.black
+                RadialGradient(colors: [theme.accentColor.opacity(0.35), .black], center: .top, startRadius: 20, endRadius: 520)
+            }
+
+        case .pureOLED:
+            Color.black
+        }
+    }
+
+    // MARK: - Responsive Artwork Styles
+
+    @ViewBuilder
+    private func artworkStage(for track: Track, size: CGFloat) -> some View {
+        let shouldShrink = cfg.animateArtworkScaleOnPause && !player.isPlaying
+
+        switch cfg.artworkPresentation {
+        case .appleSquare:
+            ArtworkView(
+                track: track,
+                cornerRadius: CGFloat(cfg.nowPlayingArtworkRadius),
+                size: size
+            )
+            .scaleEffect(shouldShrink ? 0.88 : 1.0)
+            .shadow(color: .black.opacity(0.55), radius: 24, y: 12)
+            .animation(theme.springAnimation, value: player.isPlaying)
+
+        case .vinylDisc:
+            VinylDiscStageView(track: track, size: size, isPlaying: player.isPlaying)
+
+        case .neonFrame:
+            ArtworkView(
+                track: track,
+                cornerRadius: CGFloat(cfg.nowPlayingArtworkRadius),
+                size: size
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: CGFloat(cfg.nowPlayingArtworkRadius), style: .continuous)
+                    .stroke(theme.accentColor.opacity(0.75), lineWidth: 2)
+            )
+            .shadow(color: theme.accentColor.opacity(0.42), radius: 22)
+            .scaleEffect(shouldShrink ? 0.89 : 1.0)
+            .animation(theme.springAnimation, value: player.isPlaying)
+        }
+    }
+
+    // MARK: - Interactive Scrubber
+
+    private var interactiveScrubber: some View {
+        let maxDur = max(player.duration, 1)
+        let current = isDraggingSlider ? dragValue : min(player.currentTime, maxDur)
+        let progress = min(max(current / maxDur, 0), 1)
+
+        return VStack(spacing: 6) {
+            GeometryReader { geo in
+                let barHeight: CGFloat = isDraggingSlider ? 9 : 5
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.22))
+                        .frame(height: barHeight)
+
+                    Capsule()
+                        .fill(isDraggingSlider ? Color.white : Color.white.opacity(0.88))
+                        .frame(width: max(barHeight, geo.size.width * progress), height: barHeight)
+                }
+                .frame(maxHeight: .infinity, alignment: .center)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            if !isDraggingSlider {
+                                withAnimation(.easeOut(duration: 0.15)) {
+                                    isDraggingSlider = true
+                                }
+                            }
+                            let ratio = min(max(value.location.x / geo.size.width, 0), 1)
+                            dragValue = ratio * maxDur
+                        }
+                        .onEnded { value in
+                            let ratio = min(max(value.location.x / geo.size.width, 0), 1)
+                            let target = ratio * maxDur
+                            player.seek(to: target)
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                isDraggingSlider = false
+                            }
+                        }
+                )
+            }
+            .frame(height: 22)
+
+            HStack {
+                Text(formatTime(current))
+                Spacer()
+                Text("-" + formatTime(max(0, maxDur - current)))
+            }
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .foregroundStyle(.white.opacity(0.58))
+        }
+    }
+
+    private func formatTime(_ sec: Double) -> String {
+        guard sec.isFinite && sec >= 0 else { return "0:00" }
+        let total = Int(sec)
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+// MARK: - Smooth TimelineView Vinyl Disc (freezes cleanly on pause, never stacks animations)
+
+private struct VinylDiscStageView: View {
+    let track: Track
+    let size: CGFloat
+    let isPlaying: Bool
+
+    @State private var accumulatedAngle: Double = 0
+    @State private var lastTick: Date?
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isPlaying)) { timeline in
+            discBody
+                .rotationEffect(.degrees(accumulatedAngle))
+                .onChange(of: timeline.date) { _, newDate in
+                    if let prev = lastTick, isPlaying {
+                        let dt = newDate.timeIntervalSince(prev)
+                        if dt > 0 && dt < 0.5 {
+                            accumulatedAngle = (accumulatedAngle + dt * 26.0).truncatingRemainder(dividingBy: 360.0)
+                        }
+                    }
+                    lastTick = newDate
+                }
+        }
+        .onChange(of: isPlaying) { _, playing in
+            lastTick = playing ? Date() : nil
+        }
+    }
+
+    private var discBody: some View {
+        ZStack {
+            Circle()
+                .fill(
+                    RadialGradient(
+                        colors: [Color(white: 0.16), Color(white: 0.05), Color(white: 0.14), Color(white: 0.04)],
+                        center: .center,
+                        startRadius: size * 0.13,
+                        endRadius: size * 0.5
+                    )
+                )
+                .frame(width: size, height: size)
+                .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 1))
+
+            ArtworkView(track: track, cornerRadius: size * 0.24, size: size * 0.48)
+
+            Circle()
+                .fill(Color.black)
+                .frame(width: 18, height: 18)
+                .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 1))
+        }
+        .shadow(color: .black.opacity(0.6), radius: 22, y: 10)
+    }
+}
+
+// MARK: - Apple Music Queue Sheet with Unique QueueItem IDs
+
+struct QueueSheetView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var theme: ThemeManager
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                theme.backgroundColor.ignoresSafeArea()
+
+                VStack(spacing: 12) {
+                    HStack(spacing: 10) {
+                        modePill(
+                            title: "Перемешать",
+                            icon: "shuffle",
+                            isActive: player.isShuffle
+                        ) {
+                            player.toggleShuffle()
+                        }
+
+                        modePill(
+                            title: player.repeatMode == .one ? "Повтор 1" : "Повтор",
+                            icon: player.repeatMode == .one ? "repeat.1" : "repeat",
+                            isActive: player.repeatMode != .off
+                        ) {
+                            player.cycleRepeatMode()
+                        }
+
+                        modePill(
+                            title: "Автоволна",
+                            icon: "infinity",
+                            isActive: player.isAutoplayEnabled
+                        ) {
+                            theme.triggerHaptic(.light)
+                            player.isAutoplayEnabled.toggle()
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+
+                    List {
+                        ForEach(Array(player.queueItems.enumerated()), id: \.element.id) { idx, item in
+                            Button {
+                                player.playQueueItem(at: idx)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    ArtworkView(track: item.track, cornerRadius: 8, size: 44)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.track.title)
+                                            .font(.system(size: 14, weight: idx == player.currentIndex ? .bold : .medium))
+                                            .foregroundStyle(idx == player.currentIndex ? theme.accentColor : .white)
+                                            .lineLimit(1)
+                                        Text(item.track.artist)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    if idx == player.currentIndex {
+                                        Image(systemName: "waveform")
+                                            .foregroundStyle(theme.accentColor)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .listRowBackground(Color.clear)
+                        }
+                        .onDelete { offsets in
+                            player.removeFromQueue(at: offsets)
+                        }
+                        .onMove { from, to in
+                            player.moveInQueue(from: from, to: to)
+                        }
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                }
+            }
+            .navigationTitle("Далее в очереди (\(player.queueItems.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { EditButton() }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func modePill(title: String, icon: String, isActive: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .background(isActive ? theme.accentColor : theme.elevatedColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .foregroundStyle(isActive ? theme.onAccentColor : .secondary)
+        }
+        .buttonStyle(.plain)
+    }
+}

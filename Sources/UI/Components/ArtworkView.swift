@@ -1,0 +1,101 @@
+import SwiftUI
+import UIKit
+
+actor ArtworkDownloadCoordinator {
+    static let shared = ArtworkDownloadCoordinator()
+    private var inFlight: [String: Task<String?, Never>] = [:]
+
+    func fetchAndCache(trackID: String, url: URL) async -> String? {
+        let key = "\(trackID)|\(url.absoluteString)"
+        if let existing = inFlight[key] {
+            return await existing.value
+        }
+        let task = Task.detached(priority: .utility) { () -> String? in
+            defer {
+                Task { await ArtworkDownloadCoordinator.shared.clear(key: key) }
+            }
+            guard !Task.isCancelled else { return nil }
+            guard let (data, _) = try? await URLSession.shared.data(from: url) else { return nil }
+            guard !Task.isCancelled else { return nil }
+            if let relPath = StorageManager.shared.saveDownsampledArtwork(data: data, trackID: trackID) {
+                DatabaseManager.shared.updateArtworkPath(trackID: trackID, relativeArtworkPath: relPath)
+                return relPath
+            }
+            return nil
+        }
+        inFlight[key] = task
+        return await task.value
+    }
+
+    private func clear(key: String) {
+        inFlight.removeValue(forKey: key)
+    }
+}
+
+struct ArtworkView: View {
+    @EnvironmentObject private var theme: ThemeManager
+
+    let track: Track?
+    var cornerRadius: CGFloat = 8
+    var size: CGFloat = 50
+
+    @State private var loadedImage: UIImage?
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            theme.accentColor.opacity(0.32),
+                            Color(red: 0.12, green: 0.12, blue: 0.15)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+
+            if let image = loadedImage {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: "music.note")
+                    .font(.system(size: max(14, size * 0.38), weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.65))
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .stroke(Color.white.opacity(0.09), lineWidth: 0.5)
+        )
+        .task(id: "\(track?.id ?? "")|\(track?.relativeArtworkPath ?? "")|\(track?.artworkRemoteURL ?? "")") {
+            await loadImage()
+        }
+    }
+
+    @MainActor
+    private func loadImage() async {
+        guard let track = track else {
+            loadedImage = nil
+            return
+        }
+        if let rel = track.relativeArtworkPath,
+           let local = StorageManager.shared.loadArtwork(relativePath: rel) {
+            loadedImage = local
+            return
+        }
+        guard let remoteStr = track.artworkRemoteURL,
+              let url = URL(string: remoteStr),
+              NetworkMonitor.shared.isConnected else {
+            loadedImage = nil
+            return
+        }
+        if let relPath = await ArtworkDownloadCoordinator.shared.fetchAndCache(trackID: track.id, url: url) {
+            guard !Task.isCancelled else { return }
+            loadedImage = StorageManager.shared.loadArtwork(relativePath: relPath)
+        }
+    }
+}

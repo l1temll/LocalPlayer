@@ -1,0 +1,482 @@
+import Foundation
+
+actor SoundCloudClientIDStore {
+    private var cachedID: String?
+    private var rejectedOverrideID: String?
+    private let defaultsKey = "lp_soundcloud_client_id"
+
+    init() {
+        self.cachedID = UserDefaults.standard.string(forKey: defaultsKey)
+    }
+
+    func get(forceRefresh: Bool = false) async throws -> String {
+        if let override = ProviderRegistry.shared.remoteConfig.soundCloudClientID,
+           !override.isEmpty,
+           override != rejectedOverrideID,
+           !forceRefresh {
+            return override
+        }
+        if !forceRefresh, let cached = cachedID, !cached.isEmpty {
+            return cached
+        }
+        let fresh = try await scrapeClientID()
+        cachedID = fresh
+        UserDefaults.standard.set(fresh, forKey: defaultsKey)
+        return fresh
+    }
+
+    func set(_ newID: String) {
+        rejectedOverrideID = nil
+        cachedID = newID
+        UserDefaults.standard.set(newID, forKey: defaultsKey)
+    }
+
+    func invalidate(failedID: String) {
+        if ProviderRegistry.shared.remoteConfig.soundCloudClientID == failedID {
+            rejectedOverrideID = failedID
+        }
+        if cachedID == failedID {
+            cachedID = nil
+            UserDefaults.standard.removeObject(forKey: defaultsKey)
+        }
+    }
+
+    private func scrapeClientID() async throws -> String {
+        guard let homeURL = URL(string: "https://soundcloud.com") else {
+            throw ProviderError.clientIDUnavailable
+        }
+        var req = URLRequest(url: homeURL)
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 15
+        let (htmlData, _) = try await URLSession.shared.data(for: req)
+        let html = String(decoding: htmlData, as: UTF8.self)
+
+        let scriptPattern = #"https://a-v2\.sndcdn\.com/assets/[A-Za-z0-9\-_.]+\.js"#
+        guard let scriptRegex = try? NSRegularExpression(pattern: scriptPattern) else {
+            throw ProviderError.clientIDUnavailable
+        }
+        let matches = scriptRegex.matches(in: html, range: NSRange(html.startIndex..., in: html))
+        let scriptURLs = matches.compactMap { match -> URL? in
+            guard let range = Range(match.range, in: html) else { return nil }
+            return URL(string: String(html[range]))
+        }
+
+        let cidPattern = #"client_id\s*[:=]\s*["']([a-zA-Z0-9]{32})["']"#
+        let cidRegex = try? NSRegularExpression(pattern: cidPattern)
+
+        for jsURL in scriptURLs.reversed() {
+            var jsReq = URLRequest(url: jsURL)
+            jsReq.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            jsReq.timeoutInterval = 15
+            guard let (jsData, _) = try? await URLSession.shared.data(for: jsReq) else { continue }
+            let jsText = String(decoding: jsData, as: UTF8.self)
+            if let match = cidRegex?.firstMatch(in: jsText, range: NSRange(jsText.startIndex..., in: jsText)),
+               let cidRange = Range(match.range(at: 1), in: jsText) {
+                return String(jsText[cidRange])
+            }
+        }
+        throw ProviderError.clientIDUnavailable
+    }
+}
+
+final class SoundCloudProvider: RemoteMediaProvider {
+    let id = "soundcloud"
+    let displayName = "SoundCloud"
+
+    private let clientIDStore = SoundCloudClientIDStore()
+    private let baseAPI = "https://api-v2.soundcloud.com"
+    private let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+
+    func overrideClientID(_ id: String) async {
+        await clientIDStore.set(id)
+    }
+
+    func canHandle(url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host.contains("soundcloud.com") || host.contains("snd.sc")
+    }
+
+    private func authorizedGet(baseURL: URL, extraQueryItems: [URLQueryItem] = []) async throws -> Data {
+        var forceRefresh = false
+        for attempt in 0..<3 {
+            try Task.checkCancellation()
+            let cid = try await clientIDStore.get(forceRefresh: forceRefresh)
+            forceRefresh = false
+
+            var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+            var items = components?.queryItems ?? []
+            items.removeAll { $0.name == "client_id" }
+            items.append(contentsOf: extraQueryItems)
+            items.append(URLQueryItem(name: "client_id", value: cid))
+            components?.queryItems = items
+            guard let finalURL = components?.url else { throw ProviderError.invalidURL }
+
+            var req = URLRequest(url: finalURL)
+            req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.timeoutInterval = 20
+
+            let (data, response) = try await URLSession.shared.data(for: req)
+            if let http = response as? HTTPURLResponse {
+                if (http.statusCode == 401 || http.statusCode == 403) && attempt == 0 {
+                    await clientIDStore.invalidate(failedID: cid)
+                    forceRefresh = true
+                    continue
+                }
+                if http.statusCode == 429 && attempt < 2 {
+                    let retryAfter = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? Double(attempt + 1) * 1.5
+                    let delaySec = min(max(retryAfter, 0.5), 8.0)
+                    try await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
+                    continue
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    throw ProviderError.httpStatus(http.statusCode, "SoundCloud API")
+                }
+            }
+            return data
+        }
+        throw ProviderError.clientIDUnavailable
+    }
+
+    private func apiGet(path: String, queryItems: [URLQueryItem] = []) async throws -> Data {
+        guard let url = URL(string: "\(baseAPI)\(path)") else {
+            throw ProviderError.invalidURL
+        }
+        return try await authorizedGet(baseURL: url, extraQueryItems: queryItems)
+    }
+
+    func search(query: String) async throws -> [RemoteTrack] {
+        let data = try await apiGet(
+            path: "/search/tracks",
+            queryItems: [
+                URLQueryItem(name: "q", value: query),
+                URLQueryItem(name: "limit", value: "30"),
+                URLQueryItem(name: "offset", value: "0")
+            ]
+        )
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let collection = json["collection"] as? [[String: Any]] else {
+            return []
+        }
+        return collection.compactMap { parseTrackJSON($0) }
+    }
+
+    func resolvePlaylist(url: URL) async throws -> RemotePlaylist {
+        let expanded = try await expandShortURLIfNeeded(url)
+        let resolveTarget = normalizeUserLikesURL(expanded)
+
+        let data = try await apiGet(
+            path: "/resolve",
+            queryItems: [URLQueryItem(name: "url", value: resolveTarget.absoluteString)]
+        )
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ProviderError.parseFailed("Пустой ответ SoundCloud")
+        }
+
+        let kind = json["kind"] as? String ?? ""
+        if kind == "track", let single = parseTrackJSON(json) {
+            return RemotePlaylist(
+                sourceID: id,
+                title: single.title,
+                sourceURL: expanded,
+                artworkURL: single.artworkURL,
+                tracks: [single]
+            )
+        }
+
+        if kind == "user", let userID = json["id"] as? Int {
+            let username = (json["username"] as? String) ?? "SoundCloud"
+            let tracks = try await fetchUserLikes(userID: userID)
+            return RemotePlaylist(
+                sourceID: id,
+                title: "Лайки \(username)",
+                sourceURL: expanded,
+                artworkURL: parseArtworkURL(json["avatar_url"] as? String),
+                tracks: tracks
+            )
+        }
+
+        let title = (json["title"] as? String) ?? "Плейлист SoundCloud"
+        let playlistID = json["id"] as? Int
+        let secretToken = json["secret_token"] as? String
+        let playlistArt = parseArtworkURL(json["artwork_url"] as? String)
+        let rawTracks = json["tracks"] as? [[String: Any]] ?? []
+
+        var orderedIDs: [Int] = []
+        var fullByID: [Int: RemoteTrack] = [:]
+        var missingIDs: [Int] = []
+
+        for item in rawTracks {
+            guard let tid = item["id"] as? Int else { continue }
+            orderedIDs.append(tid)
+            if item["title"] != nil, let parsed = parseTrackJSON(item) {
+                fullByID[tid] = parsed
+            } else {
+                missingIDs.append(tid)
+            }
+        }
+
+        let chunkSize = 50
+        var lastChunkError: Error?
+        for start in stride(from: 0, to: missingIDs.count, by: chunkSize) {
+            try Task.checkCancellation()
+            let end = min(start + chunkSize, missingIDs.count)
+            let chunk = missingIDs[start..<end]
+            let idsParam = chunk.map(String.init).joined(separator: ",")
+            var qItems = [URLQueryItem(name: "ids", value: idsParam)]
+            if let pid = playlistID {
+                qItems.append(URLQueryItem(name: "playlistId", value: "\(pid)"))
+            }
+            if let token = secretToken, !token.isEmpty {
+                qItems.append(URLQueryItem(name: "playlistSecretToken", value: token))
+            }
+
+            var chunkLoaded = false
+            for attempt in 0..<3 {
+                do {
+                    let chunkData = try await apiGet(path: "/tracks", queryItems: qItems)
+                    if let arr = try JSONSerialization.jsonObject(with: chunkData) as? [[String: Any]] {
+                        for obj in arr {
+                            if let tid = obj["id"] as? Int, let parsed = parseTrackJSON(obj) {
+                                fullByID[tid] = parsed
+                            }
+                        }
+                        chunkLoaded = true
+                        break
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    lastChunkError = error
+                    if attempt < 2 {
+                        let backoffNs = UInt64((attempt == 0 ? 500 : 1500) * 1_000_000)
+                        try? await Task.sleep(nanoseconds: backoffNs)
+                    }
+                }
+            }
+            if !chunkLoaded && start == 0 && fullByID.isEmpty, let err = lastChunkError {
+                throw err
+            }
+            if end < missingIDs.count {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+        }
+
+        let resolvedTracks = orderedIDs.compactMap { fullByID[$0] }
+        return RemotePlaylist(
+            sourceID: id,
+            title: title,
+            sourceURL: expanded,
+            artworkURL: playlistArt ?? resolvedTracks.first?.artworkURL,
+            tracks: resolvedTracks
+        )
+    }
+
+    private func normalizeUserLikesURL(_ url: URL) -> URL {
+        let parts = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+        if parts.count == 2 && parts[1].lowercased() == "likes" {
+            var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            comps?.path = "/\(parts[0])"
+            if let userURL = comps?.url {
+                return userURL
+            }
+        }
+        return url
+    }
+
+    private func fetchUserLikes(userID: Int) async throws -> [RemoteTrack] {
+        var collected: [RemoteTrack] = []
+        var seenTrackIDs = Set<String>()
+        var visitedHrefs = Set<String>()
+        var nextHref: String? = "\(baseAPI)/users/\(userID)/track_likes?limit=100"
+        var pages = 0
+
+        while let href = nextHref, pages < 80, !visitedHrefs.contains(href), let pageURL = URL(string: href) {
+            try Task.checkCancellation()
+            visitedHrefs.insert(href)
+            pages += 1
+
+            var pageData: Data?
+            for attempt in 0..<3 {
+                do {
+                    pageData = try await authorizedGet(baseURL: pageURL)
+                    break
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    if attempt == 2 {
+                        if collected.isEmpty { throw error }
+                    } else {
+                        try? await Task.sleep(nanoseconds: UInt64((attempt + 1) * 600_000_000))
+                    }
+                }
+            }
+
+            guard let data = pageData,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let collection = json["collection"] as? [[String: Any]] else {
+                break
+            }
+
+            for entry in collection {
+                if let trackObj = entry["track"] as? [String: Any],
+                   let parsed = parseTrackJSON(trackObj),
+                   !seenTrackIDs.contains(parsed.remoteID) {
+                    seenTrackIDs.insert(parsed.remoteID)
+                    collected.append(parsed)
+                }
+            }
+            nextHref = json["next_href"] as? String
+            if nextHref != nil {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+            }
+        }
+        return collected
+    }
+
+    func resolvePlaybackAsset(trackID: String, remoteURL: URL?) async throws -> PlaybackAsset {
+        let data = try await apiGet(path: "/tracks/\(trackID)")
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let media = json["media"] as? [String: Any],
+              let transcodings = media["transcodings"] as? [[String: Any]],
+              !transcodings.isEmpty else {
+            throw ProviderError.streamUnavailable("Транскодинги SoundCloud не найдены")
+        }
+
+        let trackAuth = json["track_authorization"] as? String
+
+        func score(_ t: [String: Any]) -> Int {
+            let format = t["format"] as? [String: Any]
+            let proto = ((format?["protocol"] as? String) ?? "").lowercased()
+            let mime = ((format?["mime_type"] as? String) ?? "").lowercased()
+            let quality = ((t["quality"] as? String) ?? "").lowercased()
+            let preset = ((t["preset"] as? String) ?? "").lowercased()
+
+            if mime.contains("opus") || mime.contains("ogg") || preset.contains("opus") {
+                return -500
+            }
+            var s = 0
+            if proto == "hls" && (mime.contains("mp4") || mime.contains("aac") || preset.contains("aac")) {
+                s += 300
+                if preset.contains("160") || quality == "hq" { s += 50 }
+            } else if proto == "progressive" && (mime.contains("mpeg") || mime.contains("mp4") || mime.contains("aac")) {
+                s += 250
+            } else if proto == "hls" && mime.contains("mpeg") {
+                s += 180
+            }
+            return s
+        }
+
+        let fullTranscodings = transcodings.filter { ($0["snipped"] as? Bool) != true }
+        guard !fullTranscodings.isEmpty else {
+            throw ProviderError.streamUnavailable("Доступно только 30-сек. превью SoundCloud Go+")
+        }
+
+        let compatible = fullTranscodings
+            .filter { score($0) > 0 }
+            .sorted { score($0) > score($1) }
+
+        guard !compatible.isEmpty else {
+            throw ProviderError.streamUnavailable("Трек доступен только в неподдерживаемом iOS формате (Opus/OGG)")
+        }
+
+        var lastError: Error = ProviderError.streamUnavailable("Не удалось получить подписанный URL потока")
+        for chosen in compatible {
+            guard let transcodingURLString = chosen["url"] as? String,
+                  let resolveURL = URL(string: transcodingURLString) else {
+                continue
+            }
+
+            var extraItems: [URLQueryItem] = []
+            if let auth = trackAuth, !auth.isEmpty {
+                extraItems.append(URLQueryItem(name: "track_authorization", value: auth))
+            }
+
+            do {
+                let streamData = try await authorizedGet(baseURL: resolveURL, extraQueryItems: extraItems)
+                guard let streamJSON = try JSONSerialization.jsonObject(with: streamData) as? [String: Any],
+                      let finalURLString = streamJSON["url"] as? String,
+                      let finalURL = URL(string: finalURLString) else {
+                    continue
+                }
+
+                let formatDict = chosen["format"] as? [String: Any]
+                let proto = ((formatDict?["protocol"] as? String) ?? "hls").lowercased()
+                let mime = ((formatDict?["mime_type"] as? String) ?? "").lowercased()
+                let headers = ["User-Agent": userAgent]
+
+                if proto == "progressive" {
+                    let fmtLabel = (mime.contains("mp4") || mime.contains("aac")) ? "M4A" : "MP3"
+                    return PlaybackAsset(kind: .remoteDirect(url: finalURL, headers: headers, format: fmtLabel))
+                } else {
+                    let fmtLabel = mime.contains("mpeg") ? "HLS MP3" : "HLS AAC"
+                    return PlaybackAsset(kind: .remoteHLS(url: finalURL, headers: headers, format: fmtLabel))
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+            }
+        }
+
+        throw lastError
+    }
+
+    func relatedTracks(trackID: String) async throws -> [RemoteTrack] {
+        let data = try await apiGet(
+            path: "/tracks/\(trackID)/related",
+            queryItems: [URLQueryItem(name: "limit", value: "20")]
+        )
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let collection = json["collection"] as? [[String: Any]] else {
+            return []
+        }
+        return collection.compactMap { parseTrackJSON($0) }
+    }
+
+    private func expandShortURLIfNeeded(_ url: URL) async throws -> URL {
+        guard let host = url.host?.lowercased(), host.hasPrefix("on.") || host == "snd.sc" else {
+            return url
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 15
+        let (_, response) = try await URLSession.shared.data(for: req)
+        return response.url ?? url
+    }
+
+    private func parseTrackJSON(_ json: [String: Any]) -> RemoteTrack? {
+        guard let rawID = json["id"] else { return nil }
+        let tid = "\(rawID)"
+        guard let title = json["title"] as? String, !title.isEmpty else { return nil }
+
+        let user = json["user"] as? [String: Any]
+        let artist = (user?["username"] as? String) ?? "SoundCloud Artist"
+        let durationMs = (json["duration"] as? Double) ?? Double((json["duration"] as? Int) ?? 0)
+        let genre = (json["genre"] as? String) ?? ""
+        let tagList = (json["tag_list"] as? String) ?? ""
+        let permalink = (json["permalink_url"] as? String).flatMap { URL(string: $0) }
+        let rawArt = (json["artwork_url"] as? String) ?? (user?["avatar_url"] as? String)
+        let artworkURL = parseArtworkURL(rawArt)
+
+        return RemoteTrack(
+            sourceID: id,
+            remoteID: tid,
+            title: title,
+            artist: artist,
+            album: "",
+            duration: durationMs / 1000.0,
+            genre: genre,
+            tags: tagList,
+            remoteURL: permalink,
+            artworkURL: artworkURL
+        )
+    }
+
+    private func parseArtworkURL(_ raw: String?) -> URL? {
+        guard let raw = raw, !raw.isEmpty else { return nil }
+        let highRes = raw.replacingOccurrences(of: "-large.", with: "-t500x500.")
+        return URL(string: highRes)
+    }
+}

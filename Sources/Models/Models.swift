@@ -1,0 +1,208 @@
+import Foundation
+
+enum DownloadState: String, Codable, Sendable {
+    case notDownloaded
+    case queued
+    case downloading
+    case downloaded
+    case failed
+}
+
+enum TrackFeedbackStatus: Int, Codable, Sendable {
+    case disliked = -1
+    case neutral = 0
+    case liked = 1
+}
+
+enum RepeatMode: String, Codable, CaseIterable, Sendable {
+    case off
+    case all
+    case one
+}
+
+enum WaveMode: String, CaseIterable, Identifiable, Sendable {
+    case myWave = "Моя волна"
+    case forgotten = "Забытое"
+    case discovery = "Новое для меня"
+    case similar = "Похожее"
+
+    var id: String { rawValue }
+
+    var subtitle: String {
+        switch self {
+        case .myWave: return "Бесконечный микс на основе вкуса"
+        case .forgotten: return "Любимое, что давно не звучало"
+        case .discovery: return "Мало прослушанное из медиатеки"
+        case .similar: return "Похожее на текущий трек"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .myWave: return "waveform.path.ecg"
+        case .forgotten: return "clock.arrow.circlepath"
+        case .discovery: return "sparkles"
+        case .similar: return "dot.radiowaves.left.and.right"
+        }
+    }
+}
+
+struct Track: Identifiable, Hashable, Codable, Sendable {
+    let id: String
+    var title: String
+    var artist: String
+    var album: String
+    var duration: Double
+    var genre: String
+    var tags: String
+    var sourceID: String               // "local", "soundcloud", "youtube"
+    var remoteID: String
+    var remoteURL: String?
+    var artworkRemoteURL: String?
+    var relativeArtworkPath: String?
+    var relativeAudioPath: String?     // relative to Application Support/LocalPlayer/Music
+    var hlsBookmarkData: Data?         // bookmark for AVAssetDownloadTask .movpkg
+    var hlsRelativePath: String? = nil // fallback relative path inside app sandbox home
+    var contentHash: String?
+    var format: String
+    var fileSize: Int64
+    var downloadState: DownloadState
+    var downloadError: String?
+    var dateAdded: TimeInterval
+
+    var isAvailableOffline: Bool {
+        downloadState == .downloaded && (relativeAudioPath != nil || hlsBookmarkData != nil || hlsRelativePath != nil)
+    }
+
+    var canStream: Bool {
+        sourceID != "local"
+    }
+
+    var sourceBadge: String {
+        switch sourceID {
+        case "soundcloud": return "SC"
+        case "youtube": return "YT"
+        default: return "Локально"
+        }
+    }
+
+    var formattedDuration: String {
+        guard duration.isFinite && duration > 0 else { return "--:--" }
+        let total = Int(duration)
+        let mins = total / 60
+        let secs = total % 60
+        return String(format: "%d:%02d", mins, secs)
+    }
+}
+
+struct QueueItem: Identifiable, Hashable, Sendable {
+    let id: UUID
+    var track: Track
+
+    init(id: UUID = UUID(), track: Track) {
+        self.id = id
+        self.track = track
+    }
+}
+
+struct PersistedQueueState: Codable, Sendable {
+    let queueIDs: [String]
+    let originalQueueIDs: [String]
+    let currentIndex: Int
+    let currentTime: Double
+    let isShuffle: Bool
+    let repeatMode: RepeatMode
+}
+
+struct Playlist: Identifiable, Hashable, Codable, Sendable {
+    let id: String
+    var title: String
+    var sourceURL: String?
+    var artworkPath: String?
+    var createdAt: TimeInterval
+    var trackCount: Int = 0
+    var offlineCount: Int = 0
+}
+
+struct ListeningEvent: Identifiable, Codable, Sendable {
+    let id: Int64
+    let trackID: String
+    let startedAt: TimeInterval
+    let listenedDuration: Double
+    let completionRatio: Double
+    let wasSkipped: Bool
+}
+
+struct RemoteTrack: Identifiable, Hashable, Sendable {
+    let sourceID: String
+    let remoteID: String
+    let title: String
+    let artist: String
+    let album: String
+    let duration: Double
+    let genre: String
+    let tags: String
+    let remoteURL: URL?
+    let artworkURL: URL?
+
+    var id: String { "\(sourceID):\(remoteID)" }
+
+    func toTrack() -> Track {
+        Track(
+            id: UUID().uuidString,
+            title: title.isEmpty ? "Без названия" : title,
+            artist: artist.isEmpty ? "Неизвестный исполнитель" : artist,
+            album: album,
+            duration: duration,
+            genre: genre,
+            tags: tags,
+            sourceID: sourceID,
+            remoteID: remoteID,
+            remoteURL: remoteURL?.absoluteString,
+            artworkRemoteURL: artworkURL?.absoluteString,
+            relativeArtworkPath: nil,
+            relativeAudioPath: nil,
+            hlsBookmarkData: nil,
+            hlsRelativePath: nil,
+            contentHash: nil,
+            format: "",
+            fileSize: 0,
+            downloadState: .notDownloaded,
+            downloadError: nil,
+            dateAdded: Date().timeIntervalSince1970
+        )
+    }
+}
+
+struct RemotePlaylist: Sendable {
+    let sourceID: String
+    let title: String
+    let sourceURL: URL
+    let artworkURL: URL?
+    let tracks: [RemoteTrack]
+}
+
+enum PlaybackAssetKind: Sendable {
+    case localFile(URL)
+    case localHLSBookmark(Data)
+    case remoteDirect(url: URL, headers: [String: String], format: String)
+    case remoteHLS(url: URL, headers: [String: String], format: String)
+}
+
+struct PlaybackAsset: Sendable {
+    let kind: PlaybackAssetKind
+}
+
+struct LibraryBackupPayload: Codable, Sendable {
+    let exportedAt: TimeInterval
+    let tracks: [Track]
+    let playlists: [PlaylistBackup]
+    let feedback: [String: Int]
+    let feedbackBySourcePair: [String: Int]?
+
+    struct PlaylistBackup: Codable, Sendable {
+        let title: String
+        let sourceURL: String?
+        let trackSourcePairs: [String]
+    }
+}
