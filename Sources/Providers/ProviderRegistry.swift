@@ -25,7 +25,9 @@ final class ProviderRegistry: Sendable {
     }
 
     private let configLock = OSAllocatedUnfairLock(initialState: RemoteExtractorConfig())
+    private let qualityLock = OSAllocatedUnfairLock(initialState: AudioQualitySettings())
     private static let defaultsKey = "lp_remote_extractor_config"
+    private static let qualityDefaultsKey = "lp_audio_quality_settings_v1"
     private static let cookieKeychainAccount = "youtube_cookie"
     private static let poTokenKeychainAccount = "youtube_po_token"
 
@@ -33,8 +35,27 @@ final class ProviderRegistry: Sendable {
         configLock.withLock { $0 }
     }
 
+    var audioQualitySettings: AudioQualitySettings {
+        qualityLock.withLock { $0 }
+    }
+
     private init() {
         loadCachedRemoteConfig()
+        loadCachedAudioQualitySettings()
+    }
+
+    func updateAudioQualitySettings(_ settings: AudioQualitySettings) {
+        qualityLock.withLock { $0 = settings }
+        if let data = try? JSONEncoder().encode(settings) {
+            UserDefaults.standard.set(data, forKey: Self.qualityDefaultsKey)
+        }
+    }
+
+    private func loadCachedAudioQualitySettings() {
+        if let data = UserDefaults.standard.data(forKey: Self.qualityDefaultsKey),
+           let decoded = try? JSONDecoder().decode(AudioQualitySettings.self, from: data) {
+            qualityLock.withLock { $0 = decoded }
+        }
     }
 
     func provider(for id: String) -> (any RemoteMediaProvider)? {

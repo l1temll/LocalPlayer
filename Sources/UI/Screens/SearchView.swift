@@ -14,8 +14,11 @@ struct SearchView: View {
     @State private var scope: SearchScope = .soundcloud
     @State private var query: String = ""
     @State private var remoteResults: [RemoteTrack] = []
+    @State private var nextCursor: String? = nil
     @State private var isSearching: Bool = false
+    @State private var isLoadingMore: Bool = false
     @State private var searchError: String?
+    @State private var activeSearchToken = UUID()
 
     private var localMatches: [Track] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -32,41 +35,53 @@ struct SearchView: View {
             ZStack {
                 theme.backgroundColor.ignoresSafeArea()
 
-                VStack(spacing: 12) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundStyle(.secondary)
-                        TextField("Артисты, песни, ссылки...", text: $query)
-                            .submitLabel(.search)
-                            .onSubmit { performSearch() }
-                        if !query.isEmpty {
-                            Button {
-                                query = ""
-                                remoteResults = []
-                                searchError = nil
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.secondary)
+                VStack(spacing: 0) {
+                    VStack(spacing: 10) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .foregroundStyle(.secondary)
+                            TextField("Артисты, песни, ссылки...", text: $query)
+                                .submitLabel(.search)
+                                .onSubmit { performSearch() }
+                            if !query.isEmpty {
+                                Button {
+                                    query = ""
+                                    remoteResults = []
+                                    nextCursor = nil
+                                    searchError = nil
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(theme.elevatedColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
+                        )
+
+                        Picker("Источник", selection: $scope) {
+                            ForEach(SearchScope.allCases, id: \.self) { s in
+                                Text(s.rawValue).tag(s)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .onChange(of: scope) { _, _ in
+                            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && scope != .local {
+                                performSearch()
                             }
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(theme.elevatedColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 10)
+                    .background(theme.backgroundColor)
 
-                    Picker("Источник", selection: $scope) {
-                        ForEach(SearchScope.allCases, id: \.self) { s in
-                            Text(s.rawValue).tag(s)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, 16)
-                    .onChange(of: scope) { _, _ in
-                        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && scope != .local {
-                            performSearch()
-                        }
-                    }
+                    Divider()
+                        .background(Color.white.opacity(0.08))
 
                     if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         appleMusicBrowseGrid
@@ -98,7 +113,7 @@ struct SearchView: View {
                 }
             }
             .navigationTitle("Поиск")
-            .navigationBarTitleDisplayMode(.large)
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
         }
     }
@@ -106,90 +121,110 @@ struct SearchView: View {
     private var appleMusicBrowseGrid: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Обзор")
-                    .font(.system(size: 20, weight: .bold))
+                Text("Быстрый доступ")
+                    .font(.system(size: 19, weight: .bold))
                     .foregroundStyle(.white)
 
                 LazyVGrid(columns: browseColumns, spacing: 12) {
                     browseCard(
                         title: "Моя волна",
+                        subtitle: "Под ваш вкус",
                         icon: "infinity",
-                        colors: [theme.accentColor, Color(red: 0.45, green: 0.05, blue: 0.16)]
+                        tint: theme.accentColor
                     ) {
                         container.startWave(mode: .myWave)
                     }
 
                     browseCard(
                         title: "Импорт плейлиста",
+                        subtitle: "Spotify, SC, YT",
                         icon: "link.badge.plus",
-                        colors: [Color(red: 0.52, green: 0.22, blue: 0.96), Color(red: 0.22, green: 0.08, blue: 0.48)]
+                        tint: Color(red: 0.25, green: 0.78, blue: 0.45)
                     ) {
                         container.isShowingImportSheet = true
                     }
 
                     browseCard(
                         title: "Перемешать всё",
+                        subtitle: "\(container.tracks.count) треков",
                         icon: "shuffle",
-                        colors: [Color(red: 0.95, green: 0.38, blue: 0.14), Color(red: 0.48, green: 0.14, blue: 0.04)]
+                        tint: Color(red: 0.95, green: 0.48, blue: 0.18)
                     ) {
                         container.playRandomAll()
                     }
 
                     browseCard(
                         title: "Забытое",
+                        subtitle: "Давно не играло",
                         icon: "clock.arrow.circlepath",
-                        colors: [Color(red: 0.16, green: 0.48, blue: 0.94), Color(red: 0.06, green: 0.18, blue: 0.44)]
+                        tint: Color(red: 0.28, green: 0.56, blue: 0.96)
                     ) {
                         container.startWave(mode: .forgotten)
                     }
 
                     browseCard(
                         title: "Новое для меня",
+                        subtitle: "Редкие треки",
                         icon: "sparkles",
-                        colors: [Color(red: 0.14, green: 0.72, blue: 0.48), Color(red: 0.05, green: 0.32, blue: 0.20)]
+                        tint: Color(red: 0.65, green: 0.36, blue: 0.96)
                     ) {
                         container.startWave(mode: .discovery)
                     }
 
                     browseCard(
-                        title: "Кастомизация UI",
+                        title: "Оформление",
+                        subtitle: "Темы и макет",
                         icon: "paintbrush.pointed.fill",
-                        colors: [Color(red: 0.85, green: 0.18, blue: 0.55), Color(red: 0.36, green: 0.06, blue: 0.24)]
+                        tint: Color(red: 0.94, green: 0.28, blue: 0.58)
                     ) {
                         container.isShowingCustomization = true
                     }
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.top, 4)
+            .padding(.top, 14)
             .padding(.bottom, 20)
         }
     }
 
-    private func browseCard(title: String, icon: String, colors: [Color], action: @escaping () -> Void) -> some View {
+    private func browseCard(title: String, subtitle: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            ZStack(alignment: .bottomLeading) {
-                LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
-
-                VStack(alignment: .leading) {
-                    HStack {
-                        Spacer()
-                        Image(systemName: icon)
-                            .font(.system(size: 22, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.85))
-                    }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Image(systemName: icon)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(tint)
+                        .frame(width: 32, height: 32)
+                        .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     Spacer()
-                    Text(title)
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
                 }
-                .padding(14)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
-            .frame(height: 102)
+            .padding(14)
+            .frame(maxWidth: .infinity, minHeight: 96, alignment: .leading)
+            .background(
+                LinearGradient(
+                    colors: [tint.opacity(0.14), theme.elevatedColor],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            )
             .clipShape(RoundedRectangle(cornerRadius: CGFloat(theme.config.cardCornerRadius), style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: CGFloat(theme.config.cardCornerRadius), style: .continuous)
+                    .stroke(Color.white.opacity(0.10), lineWidth: 0.7)
+            )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pressScale)
     }
 
     private var localResultsList: some View {
@@ -207,6 +242,14 @@ struct SearchView: View {
 
     private var remoteResultsList: some View {
         List {
+            if !remoteResults.isEmpty {
+                Text("Найдено треков: \(remoteResults.count)\(nextCursor != nil ? "+" : "")")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+            }
+
             ForEach(remoteResults) { remote in
                 HStack(spacing: 12) {
                     AsyncImage(url: remote.artworkURL) { phase in
@@ -226,10 +269,16 @@ struct SearchView: View {
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(.white)
                             .lineLimit(1)
-                        Text(remote.artist)
-                            .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        HStack(spacing: 5) {
+                            Text(remote.artist)
+                                .lineLimit(1)
+                            if remote.duration > 0 {
+                                Text("•")
+                                Text(formatDuration(remote.duration))
+                            }
+                        }
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
                     }
 
                     Spacer(minLength: 8)
@@ -248,12 +297,43 @@ struct SearchView: View {
                 .onTapGesture {
                     _ = container.saveRemoteTrack(remote, playImmediately: true, download: false)
                 }
+                .onAppear {
+                    if remote.id == remoteResults.last?.id, nextCursor != nil {
+                        loadMoreResults()
+                    }
+                }
                 .listRowBackground(Color.clear)
                 .listRowSeparatorTint(Color.white.opacity(0.08))
+            }
+
+            if nextCursor != nil {
+                HStack {
+                    Spacer()
+                    if isLoadingMore {
+                        ProgressView("Загружаем ещё...")
+                            .tint(theme.accentColor)
+                    } else {
+                        Button("Загрузить ещё") {
+                            loadMoreResults()
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(theme.accentColor)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 8)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+    }
+
+    private func formatDuration(_ seconds: Double) -> String {
+        guard seconds.isFinite && seconds > 0 else { return "" }
+        let total = Int(seconds)
+        return String(format: "%d:%02d", total / 60, total % 60)
     }
 
     private func performSearch() {
@@ -268,7 +348,11 @@ struct SearchView: View {
         }
         guard scope != .local else { return }
 
+        let token = UUID()
+        activeSearchToken = token
         isSearching = true
+        isLoadingMore = false
+        nextCursor = nil
         searchError = nil
         let provider: RemoteMediaProvider = (scope == .soundcloud)
             ? ProviderRegistry.shared.soundCloud
@@ -276,15 +360,50 @@ struct SearchView: View {
 
         Task {
             do {
-                let items = try await provider.search(query: q)
+                let page = try await provider.searchPage(query: q, cursor: nil)
                 await MainActor.run {
-                    self.remoteResults = items
+                    guard self.activeSearchToken == token else { return }
+                    self.remoteResults = page.tracks
+                    self.nextCursor = page.nextCursor
                     self.isSearching = false
                 }
             } catch {
                 await MainActor.run {
+                    guard self.activeSearchToken == token else { return }
                     self.searchError = error.localizedDescription
                     self.isSearching = false
+                }
+            }
+        }
+    }
+
+    private func loadMoreResults() {
+        guard let cursor = nextCursor, !isLoadingMore, !isSearching, scope != .local else { return }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+
+        let token = activeSearchToken
+        isLoadingMore = true
+        let provider: RemoteMediaProvider = (scope == .soundcloud)
+            ? ProviderRegistry.shared.soundCloud
+            : ProviderRegistry.shared.youtubeMusic
+
+        Task {
+            do {
+                let page = try await provider.searchPage(query: q, cursor: cursor)
+                await MainActor.run {
+                    guard self.activeSearchToken == token else { return }
+                    var seen = Set(self.remoteResults.map(\.id))
+                    for item in page.tracks where seen.insert(item.id).inserted {
+                        self.remoteResults.append(item)
+                    }
+                    self.nextCursor = page.nextCursor
+                    self.isLoadingMore = false
+                }
+            } catch {
+                await MainActor.run {
+                    guard self.activeSearchToken == token else { return }
+                    self.isLoadingMore = false
                 }
             }
         }

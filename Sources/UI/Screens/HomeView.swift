@@ -107,7 +107,9 @@ struct HomeView: View {
     private func sectionView(for section: HomeSectionID) -> some View {
         switch section {
         case .statusPill:
-            statusPill
+            if !network.isConnected || container.pendingDownloadsCount > 0 {
+                statusPill
+            }
         case .topPicks:
             topPicksSection
         case .quickImport:
@@ -128,28 +130,27 @@ struct HomeView: View {
     private var statusPill: some View {
         HStack(spacing: 8) {
             Circle()
-                .fill(network.isConnected ? theme.offlineGreen : .orange)
+                .fill(network.isConnected ? theme.accentColor : .orange)
                 .frame(width: 7, height: 7)
 
-            Text(network.isConnected ? "Онлайн" : "Офлайн")
+            Text(network.isConnected
+                 ? "Загружается треков: \(container.pendingDownloadsCount)"
+                 : "Офлайн • доступно \(container.offlineTracksCount)")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.9))
 
-            Text("•")
-                .foregroundStyle(.secondary)
-
-            Text("Скачано: \(container.offlineTracksCount) из \(container.tracks.count)")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
-
             Spacer()
 
-            Button {
-                container.isShowingCustomization = true
-            } label: {
-                Text("Дизайн")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(theme.accentColor)
+            if container.pendingDownloadsCount > 0 {
+                Button {
+                    withAnimation(theme.springAnimation) {
+                        container.selectedTab = .downloads
+                    }
+                } label: {
+                    Text("Открыть")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(theme.accentColor)
+                }
             }
         }
         .padding(.horizontal, 14)
@@ -172,13 +173,13 @@ struct HomeView: View {
                             eyebrow: "ПЕРСОНАЛЬНАЯ СТАНЦИЯ",
                             title: "Моя волна",
                             subtitle: container.tracks.isEmpty
-                                ? "Импортируйте треки для запуска"
-                                : "Бесконечный микс на основе вашего вкуса",
-                            colors: [theme.accentColor, Color(red: 0.45, green: 0.05, blue: 0.18), Color(red: 0.10, green: 0.06, blue: 0.10)],
+                                ? "Добавьте треки для запуска"
+                                : "Бесконечный поток под ваш вкус",
+                            colors: [theme.accentColor, Color(red: 0.36, green: 0.06, blue: 0.16), Color(red: 0.08, green: 0.07, blue: 0.10)],
                             icon: (player.activeWaveMode == .myWave && player.isPlaying) ? "waveform" : "infinity"
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pressScale)
 
                     Button {
                         if container.likedTracks.isEmpty {
@@ -191,13 +192,13 @@ struct HomeView: View {
                             eyebrow: "ИЗБРАННОЕ",
                             title: "Любимый микс",
                             subtitle: container.likedTracks.isEmpty
-                                ? "Ставьте звёздочки любимым песням"
-                                : "\(container.likedTracks.count) треков, которые вы отметили",
-                            colors: [Color(red: 0.96, green: 0.28, blue: 0.42), Color(red: 0.35, green: 0.08, blue: 0.25), Color(red: 0.09, green: 0.07, blue: 0.12)],
+                                ? "Отмечайте любимые треки звёздочкой"
+                                : "\(container.likedTracks.count) любимых треков",
+                            colors: [Color(red: 0.88, green: 0.22, blue: 0.38), Color(red: 0.28, green: 0.08, blue: 0.22), Color(red: 0.08, green: 0.07, blue: 0.11)],
                             icon: "star.fill"
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pressScale)
 
                     Button {
                         container.startWave(mode: .forgotten)
@@ -205,12 +206,12 @@ struct HomeView: View {
                         editorialCard(
                             eyebrow: "НОСТАЛЬГИЯ",
                             title: "Забытое",
-                            subtitle: "Треки, которые нравились раньше, но давно не играли",
-                            colors: [Color(red: 0.25, green: 0.46, blue: 0.95), Color(red: 0.10, green: 0.16, blue: 0.42), Color(red: 0.07, green: 0.08, blue: 0.14)],
+                            subtitle: "Давно не звучавшие любимые треки",
+                            colors: [Color(red: 0.22, green: 0.42, blue: 0.86), Color(red: 0.09, green: 0.14, blue: 0.36), Color(red: 0.07, green: 0.08, blue: 0.12)],
                             icon: "clock.arrow.circlepath"
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pressScale)
                 }
             }
         }
@@ -225,44 +226,47 @@ struct HomeView: View {
                 .foregroundStyle(.secondary)
                 .padding(.bottom, 6)
 
-            ZStack(alignment: .bottomLeading) {
-                LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
-
+            VStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("LOCALPLAYER")
-                            .font(.system(size: 10, weight: .bold))
-                            .tracking(1.1)
-                            .foregroundStyle(.white.opacity(0.65))
+                        Text("LPLAY")
+                            .font(.system(size: 10, weight: .heavy))
+                            .tracking(1.4)
+                            .foregroundStyle(.white.opacity(0.68))
                         Spacer()
                         Image(systemName: icon)
-                            .font(.system(size: 26, weight: .bold))
+                            .font(.system(size: 24, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.92))
                     }
-                    Spacer()
+                    Spacer(minLength: 16)
                     Text(title)
-                        .font(.system(size: 24, weight: .bold))
+                        .font(.system(size: 23, weight: .bold))
                         .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.85)
                 }
                 .padding(16)
-                .padding(.bottom, 54)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(subtitle)
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.92))
+                        .foregroundStyle(.white.opacity(0.88))
                         .lineLimit(2)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
                 .background(.ultraThinMaterial)
             }
-            .frame(width: 235, height: 265)
+            .background(
+                LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+            )
+            .frame(width: 232, height: 256)
             .clipShape(RoundedRectangle(cornerRadius: r, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: r, style: .continuous)
-                    .stroke(Color.white.opacity(0.12), lineWidth: 0.6)
+                    .stroke(Color.white.opacity(0.14), lineWidth: 0.7)
             )
         }
     }
@@ -284,7 +288,7 @@ struct HomeView: View {
                 .padding(.vertical, 13)
                 .adaptiveCard(radius: 12)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.pressScale)
 
             Menu {
                 Button {
@@ -355,7 +359,7 @@ struct HomeView: View {
                             }
                             .frame(width: cardSize, alignment: .leading)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressScale)
                     }
                 }
             }
@@ -392,7 +396,7 @@ struct HomeView: View {
                             .padding(14)
                             .adaptiveCard()
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressScale)
                     }
                 }
             }
@@ -457,7 +461,7 @@ struct HomeView: View {
             Text("Медиатека пока пуста")
                 .font(.headline)
                 .foregroundStyle(.white)
-            Text("Нажмите «Плейлист по ссылке», чтобы импортировать плейлист из SoundCloud или YouTube Music (включая 400+ треков), либо добавьте локальные файлы через «Импорт файлов».")
+            Text("Нажмите «Плейлист по ссылке», чтобы импортировать плейлист из Spotify, SoundCloud или YouTube Music, либо добавьте локальные файлы через «Импорт файлов».")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }

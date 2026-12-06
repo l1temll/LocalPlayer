@@ -250,14 +250,36 @@ final class AppContainer: ObservableObject {
         showToast("Добавлено в «\(playlist.title)»")
     }
 
-    func importPlaylist(from urlString: String, autoDownload: Bool, playImmediately: Bool) async throws -> (Playlist, [Track]) {
+    func importPlaylist(
+        from urlString: String,
+        autoDownload: Bool,
+        playImmediately: Bool,
+        spotifySource: SpotifyMatchSource = .auto,
+        onProgress: (@Sendable (Int, Int, String) -> Void)? = nil
+    ) async throws -> (Playlist, [Track]) {
         let cleaned = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: cleaned),
-              let provider = ProviderRegistry.shared.provider(for: url) else {
-            throw ProviderError.invalidURL
+
+        let remotePlaylist: RemotePlaylist
+        var customToast: String?
+
+        if SpotifyImportService.shared.canHandle(urlString: cleaned) {
+            let spotifyRes = try await SpotifyImportService.shared.resolveAndMatchPlaylist(
+                from: cleaned,
+                preferredSource: spotifySource,
+                onProgress: { done, total, msg in
+                    onProgress?(done, total, msg)
+                }
+            )
+            remotePlaylist = spotifyRes.playlist
+            customToast = "Spotify: найдено \(spotifyRes.matchedCount) из \(spotifyRes.totalCount) треков"
+        } else {
+            guard let url = URL(string: cleaned),
+                  let provider = ProviderRegistry.shared.provider(for: url) else {
+                throw ProviderError.invalidURL
+            }
+            remotePlaylist = try await provider.resolvePlaylist(url: url)
         }
 
-        let remotePlaylist = try await provider.resolvePlaylist(url: url)
         guard !remotePlaylist.tracks.isEmpty else {
             throw ProviderError.parseFailed("В плейлисте не найдено треков")
         }
@@ -287,7 +309,7 @@ final class AppContainer: ObservableObject {
         if autoDownload {
             downloads.enqueue(storedTracks)
         }
-        showToast("Импортировано: \(storedTracks.count) треков")
+        showToast(customToast ?? "Импортировано: \(storedTracks.count) треков")
         return (playlist, storedTracks)
     }
 

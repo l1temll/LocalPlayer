@@ -387,6 +387,21 @@ struct AdaptiveCardModifier: ViewModifier {
     }
 }
 
+struct PressScaleButtonStyle: ButtonStyle {
+    var scale: CGFloat = 0.97
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? scale : 1.0)
+            .opacity(configuration.isPressed ? 0.9 : 1.0)
+            .animation(.spring(response: 0.24, dampingFraction: 0.78), value: configuration.isPressed)
+    }
+}
+
+extension ButtonStyle where Self == PressScaleButtonStyle {
+    static var pressScale: PressScaleButtonStyle { PressScaleButtonStyle() }
+}
+
 extension View {
     func adaptiveCard(radius: CGFloat? = nil) -> some View {
         modifier(AdaptiveCardModifier(customRadius: radius))

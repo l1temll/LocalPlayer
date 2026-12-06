@@ -1,5 +1,62 @@
 import Foundation
 
+enum AudioQualityTier: String, CaseIterable, Identifiable, Codable, Sendable {
+    case maximum = "Максимум"
+    case high = "Высокое"
+    case standard = "Экономия"
+
+    var id: String { rawValue }
+
+    var subtitle: String {
+        switch self {
+        case .maximum: return "Лучший доступный битрейт (HQ / 160–256k+)"
+        case .high: return "Сбалансированное (128–192 kbps)"
+        case .standard: return "Экономия трафика и памяти (до 96–128 kbps)"
+        }
+    }
+
+    var targetHLSBitrateBps: Int {
+        switch self {
+        case .maximum: return 320_000
+        case .high: return 192_000
+        case .standard: return 96_000
+        }
+    }
+
+    var preferredPeakBitRate: Double {
+        switch self {
+        case .maximum: return 0 // 0 = unlimited highest variant
+        case .high: return 192_000
+        case .standard: return 96_000
+        }
+    }
+}
+
+enum StreamingQualityMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case maximum = "Максимум"
+    case high = "Высокое"
+    case standard = "Экономия"
+    case autoNetwork = "Авто (Wi-Fi Макс / 4G Эконом)"
+
+    var id: String { rawValue }
+}
+
+struct AudioQualitySettings: Codable, Equatable, Sendable {
+    var downloadQuality: AudioQualityTier = .maximum
+    var dependStreamQualityOnSettings: Bool = false
+    var streamingMode: StreamingQualityMode = .autoNetwork
+
+    func effectiveStreamingTier(isWiFi: Bool) -> AudioQualityTier {
+        guard dependStreamQualityOnSettings else { return .maximum }
+        switch streamingMode {
+        case .maximum: return .maximum
+        case .high: return .high
+        case .standard: return .standard
+        case .autoNetwork: return isWiFi ? .maximum : .standard
+        }
+    }
+}
+
 enum DownloadState: String, Codable, Sendable {
     case notDownloaded
     case queued
@@ -174,6 +231,11 @@ struct RemoteTrack: Identifiable, Hashable, Sendable {
     }
 }
 
+struct RemoteSearchPage: Sendable {
+    let tracks: [RemoteTrack]
+    let nextCursor: String?
+}
+
 struct RemotePlaylist: Sendable {
     let sourceID: String
     let title: String
@@ -191,6 +253,12 @@ enum PlaybackAssetKind: Sendable {
 
 struct PlaybackAsset: Sendable {
     let kind: PlaybackAssetKind
+    let bitrateKbps: Int?
+
+    init(kind: PlaybackAssetKind, bitrateKbps: Int? = nil) {
+        self.kind = kind
+        self.bitrateKbps = bitrateKbps
+    }
 }
 
 struct LibraryBackupPayload: Codable, Sendable {

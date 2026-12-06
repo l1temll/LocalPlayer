@@ -29,11 +29,20 @@ protocol RemoteMediaProvider: Sendable {
 
     func canHandle(url: URL) -> Bool
     func search(query: String) async throws -> [RemoteTrack]
+    func searchPage(query: String, cursor: String?) async throws -> RemoteSearchPage
     func resolvePlaylist(url: URL) async throws -> RemotePlaylist
     func resolvePlaybackAsset(trackID: String, remoteURL: URL?) async throws -> PlaybackAsset
+    func resolvePlaybackAsset(trackID: String, remoteURL: URL?, preferredQuality: AudioQualityTier) async throws -> PlaybackAsset
     func relatedTracks(trackID: String) async throws -> [RemoteTrack]
 }
 
 extension RemoteMediaProvider {
     func relatedTracks(trackID: String) async throws -> [RemoteTrack] { [] }
+    func searchPage(query: String, cursor: String?) async throws -> RemoteSearchPage {
+        let items = try await search(query: query)
+        return RemoteSearchPage(tracks: items, nextCursor: nil)
+    }
+    func resolvePlaybackAsset(trackID: String, remoteURL: URL?, preferredQuality: AudioQualityTier) async throws -> PlaybackAsset {
+        try await resolvePlaybackAsset(trackID: trackID, remoteURL: remoteURL)
+    }
 }

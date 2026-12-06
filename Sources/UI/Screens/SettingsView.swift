@@ -68,6 +68,30 @@ struct SettingsView: View {
                     }
                 }
 
+                Section {
+                    Picker("Качество скачивания", selection: $player.audioQualitySettings.downloadQuality) {
+                        ForEach(AudioQualityTier.allCases) { tier in
+                            Text(tier.rawValue).tag(tier)
+                        }
+                    }
+
+                    Toggle("Отдельное качество для потока (без скачивания)", isOn: $player.audioQualitySettings.dependStreamQualityOnSettings)
+
+                    if player.audioQualitySettings.dependStreamQualityOnSettings {
+                        Picker("Качество онлайн-потока", selection: $player.audioQualitySettings.streamingMode) {
+                            ForEach(StreamingQualityMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Качество аудио")
+                } footer: {
+                    Text(player.audioQualitySettings.dependStreamQualityOnSettings
+                         ? "Онлайн-поток использует выбранный режим независимо от качества скачивания в офлайн."
+                         : "Онлайн-поток всегда играет в максимальном доступном качестве независимо от типа сети.")
+                }
+
                 Section("Загрузки и «Моя волна»") {
                     Toggle("Скачивать только по Wi-Fi", isOn: $downloads.wifiOnly)
 
@@ -202,12 +226,13 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    LabeledContent("Приложение", value: "lplay")
                     LabeledContent("Версия", value: appVersion)
                     LabeledContent("Bundle ID", value: bundleID)
                 } header: {
-                    Text("Приложение и SideStore")
+                    Text("Приложение и обновления")
                 } footer: {
-                    Text("Обновляйте .ipa через SideStore поверх установленного приложения (не удаляя его), чтобы вся скачанная музыка, база и история сохранились.")
+                    Text("Устанавливайте новый .ipa поверх установленного приложения (не удаляя его), чтобы вся скачанная музыка, база и история сохранились.")
                 }
             }
             .scrollContentBackground(.hidden)

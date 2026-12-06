@@ -17,6 +17,8 @@ struct MiniPlayerBar: View {
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
                     ArtworkView(track: track, cornerRadius: isCompact ? 18 : 8, size: artSize)
+                        .id(track.id)
+                        .transition(.opacity)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(track.title)
@@ -29,7 +31,7 @@ struct MiniPlayerBar: View {
                                 if track.isAvailableOffline {
                                     Image(systemName: "arrow.down.circle.fill")
                                         .font(.system(size: 10))
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(theme.offlineGreen)
                                 }
                                 Text(player.isLoadingStream ? "Загрузка потока..." : track.artist)
                                     .font(.system(size: 12))
@@ -38,6 +40,8 @@ struct MiniPlayerBar: View {
                             }
                         }
                     }
+                    .id(track.id)
+                    .transition(.opacity)
 
                     Spacer(minLength: 6)
 

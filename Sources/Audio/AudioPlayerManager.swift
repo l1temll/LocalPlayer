@@ -27,9 +27,18 @@ final class AudioPlayerManager: ObservableObject {
             UserDefaults.standard.set(mixOnlineRecommendations, forKey: "lp_mix_online_recs")
         }
     }
+    @Published var audioQualitySettings: AudioQualitySettings = ProviderRegistry.shared.audioQualitySettings {
+        didSet {
+            ProviderRegistry.shared.updateAudioQualitySettings(audioQualitySettings)
+            prefetchedNext = nil
+            let peak = audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi).preferredPeakBitRate
+            player.currentItem?.preferredPeakBitRate = peak
+        }
+    }
     @Published private(set) var playbackBadge: String = ""
     @Published private(set) var lastError: String?
     @Published private(set) var activeWaveMode: WaveMode?
+    @Published private(set) var discoveredTrackIDs: Set<String> = []
     @Published private(set) var currentArtworkImage: UIImage?
     @Published private(set) var artworkColors: [Color] = [Color(hex: "#FA243C").opacity(0.45), Color(white: 0.08)]
 
@@ -56,7 +65,8 @@ final class AudioPlayerManager: ObservableObject {
     private var loadTask: Task<Void, Never>?
     private var autoSkipTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
-    private var prefetchedNext: (trackID: String, asset: AVURLAsset, badge: String)?
+    private var waveEnrichTask: Task<Void, Never>?
+    private var prefetchedNext: (trackID: String, asset: AVURLAsset, badge: String, peakBitRate: Double)?
 
     private var consecutiveErrors: Int = 0
     private var pendingRestoreTime: Double?
@@ -241,6 +251,10 @@ final class AudioPlayerManager: ObservableObject {
 
         persistQueueState()
         loadAndPlayCurrent(autoPlay: true)
+
+        if waveMode == .myWave && NetworkMonitor.shared.isConnected && mixOnlineRecommendations {
+            enrichMyWaveOnline(generation: queueGeneration, seed: currentTrack)
+        }
     }
 
     func playQueueItem(at index: Int) {
@@ -253,6 +267,10 @@ final class AudioPlayerManager: ObservableObject {
         currentIndex = index
         persistQueueState()
         loadAndPlayCurrent(autoPlay: true)
+
+        if waveMode == .myWave && NetworkMonitor.shared.isConnected && mixOnlineRecommendations {
+            enrichMyWaveOnline(generation: queueGeneration, seed: currentTrack)
+        }
     }
 
     func enqueueNext(_ track: Track) {
@@ -449,19 +467,59 @@ final class AudioPlayerManager: ObservableObject {
             currentIndex += 1
             persistQueueState()
             loadAndPlayCurrent(autoPlay: true)
+            if (activeWaveMode != nil || isAutoplayEnabled) && (queueItems.count - currentIndex) <= 4 {
+                refillEndlessWave(advanceOnFinish: false)
+            }
         } else if repeatMode == .all {
             currentIndex = 0
             persistQueueState()
             loadAndPlayCurrent(autoPlay: true)
         } else if activeWaveMode != nil || isAutoplayEnabled {
-            refillEndlessWave()
+            refillEndlessWave(advanceOnFinish: true)
         } else {
             pause()
             seek(to: 0)
         }
     }
 
-    private func refillEndlessWave() {
+    private func enrichMyWaveOnline(generation: UUID, seed: Track?) {
+        waveEnrichTask?.cancel()
+        waveEnrichTask = Task { [weak self] in
+            guard let self = self else { return }
+            let allTracks = DatabaseManager.shared.fetchAllTracks()
+            let profile = RecommendationEngine.shared.buildTasteProfile(allTracks: allTracks, seedTrack: seed)
+            let remoteDiscoveries = await RecommendationEngine.shared.fetchOnlineDiscoveries(profile: profile, limit: 16)
+            guard !Task.isCancelled, !remoteDiscoveries.isEmpty else { return }
+
+            let stored = DatabaseManager.shared.batchUpsertTracks(remoteDiscoveries.map { $0.toTrack() })
+            await MainActor.run {
+                guard self.queueGeneration == generation, !self.queueItems.isEmpty else { return }
+                self.onLibraryDiscoveredTracks?()
+
+                let existingIDs = Set(self.queueItems.map(\.track.id))
+                let freshOnly = stored.filter { !existingIDs.contains($0.id) }
+                guard !freshOnly.isEmpty else { return }
+
+                for t in freshOnly { self.discoveredTrackIDs.insert(t.id) }
+
+                var insertAt = min(self.currentIndex + 2, self.queueItems.count)
+                for track in freshOnly {
+                    let item = QueueItem(track: track)
+                    if insertAt <= self.queueItems.count {
+                        self.queueItems.insert(item, at: insertAt)
+                        self.originalQueue.append(item)
+                        insertAt = min(insertAt + 2, self.queueItems.count)
+                    } else {
+                        self.queueItems.append(item)
+                        self.originalQueue.append(item)
+                    }
+                }
+                self.persistQueueState()
+            }
+        }
+    }
+
+    private func refillEndlessWave(advanceOnFinish: Bool = true) {
         guard !isRefillingWave else { return }
         isRefillingWave = true
 
@@ -476,11 +534,14 @@ final class AudioPlayerManager: ObservableObject {
                     self?.isRefillingWave = false
                 }
             }
-            if isOnline && mixOnlineRecommendations, let seed = seed, seed.canStream,
-               let provider = ProviderRegistry.shared.provider(for: seed.sourceID) {
-                if let related = try? await provider.relatedTracks(trackID: seed.remoteID), !related.isEmpty {
-                    let candidates = related.shuffled().prefix(4).map { $0.toTrack() }
-                    _ = DatabaseManager.shared.batchUpsertTracks(candidates)
+
+            var storedOnline: [Track] = []
+            if isOnline && mixOnlineRecommendations {
+                let allTracksNow = DatabaseManager.shared.fetchAllTracks()
+                let profile = RecommendationEngine.shared.buildTasteProfile(allTracks: allTracksNow, seedTrack: seed)
+                let discoveries = await RecommendationEngine.shared.fetchOnlineDiscoveries(profile: profile, limit: 14)
+                if !discoveries.isEmpty {
+                    storedOnline = DatabaseManager.shared.batchUpsertTracks(discoveries.map { $0.toTrack() })
                     await MainActor.run {
                         self.onLibraryDiscoveredTracks?()
                     }
@@ -491,26 +552,51 @@ final class AudioPlayerManager: ObservableObject {
                 guard self.queueGeneration == generation, !self.queueItems.isEmpty else { return }
 
                 let allTracks = DatabaseManager.shared.fetchAllTracks()
-                let fresh = RecommendationEngine.shared.buildQueue(
+                let localFresh = RecommendationEngine.shared.buildQueue(
                     mode: mode,
                     allTracks: allTracks,
                     seedTrack: seed,
                     offlineOnly: !NetworkMonitor.shared.isConnected,
-                    limit: 30
+                    limit: 24
                 )
-                let recentIDs = Set(self.queueItems.suffix(25).map(\.track.id))
-                let filtered = fresh.filter { !recentIDs.contains($0.id) }
-                let additions = (filtered.isEmpty ? fresh : filtered).map { QueueItem(track: $0) }
+
+                let existingQueueIDs = Set(self.queueItems.suffix(30).map(\.track.id))
+                let onlineFiltered = storedOnline.filter { !existingQueueIDs.contains($0.id) }
+                let localFiltered = localFresh.filter { !existingQueueIDs.contains($0.id) }
+
+                for t in onlineFiltered { self.discoveredTrackIDs.insert(t.id) }
+
+                // Interleave 50/50 online discoveries + library favorites
+                var blended: [Track] = []
+                var seen = Set<String>()
+                let maxCount = max(onlineFiltered.count, localFiltered.count)
+                for idx in 0..<maxCount {
+                    if idx < onlineFiltered.count {
+                        let t = onlineFiltered[idx]
+                        if seen.insert(t.id).inserted { blended.append(t) }
+                    }
+                    if idx < localFiltered.count {
+                        let t = localFiltered[idx]
+                        if seen.insert(t.id).inserted { blended.append(t) }
+                    }
+                }
+
+                let finalTracks = blended.isEmpty ? localFresh : blended
+                let additions = finalTracks.map { QueueItem(track: $0) }
                 if !additions.isEmpty {
                     self.queueItems.append(contentsOf: additions)
                     self.originalQueue.append(contentsOf: additions)
-                    let nextIdx = self.currentIndex + 1
-                    if self.queueItems.indices.contains(nextIdx) {
-                        self.currentIndex = nextIdx
+                    if advanceOnFinish {
+                        let nextIdx = self.currentIndex + 1
+                        if self.queueItems.indices.contains(nextIdx) {
+                            self.currentIndex = nextIdx
+                            self.persistQueueState()
+                            self.loadAndPlayCurrent(autoPlay: true)
+                        }
+                    } else {
                         self.persistQueueState()
-                        self.loadAndPlayCurrent(autoPlay: true)
                     }
-                } else {
+                } else if advanceOnFinish {
                     self.pause()
                 }
             }
@@ -539,6 +625,10 @@ final class AudioPlayerManager: ObservableObject {
         }
         persistQueueState()
         loadAndPlayCurrent(autoPlay: true)
+
+        if waveMode == .myWave && NetworkMonitor.shared.isConnected && mixOnlineRecommendations {
+            enrichMyWaveOnline(generation: queueGeneration, seed: currentTrack)
+        }
     }
 
     func toggleShuffle() {
@@ -639,17 +729,20 @@ final class AudioPlayerManager: ObservableObject {
             }
             do {
                 let remoteURL = nextTrack.remoteURL.flatMap { URL(string: $0) }
-                let resolved = try await provider.resolvePlaybackAsset(trackID: nextTrack.remoteID, remoteURL: remoteURL)
+                let streamTier = ProviderRegistry.shared.audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi)
+                let resolved = try await provider.resolvePlaybackAsset(trackID: nextTrack.remoteID, remoteURL: remoteURL, preferredQuality: streamTier)
                 try Task.checkCancellation()
 
                 await MainActor.run {
+                    let kbpsSuffix = resolved.bitrateKbps.map { " \($0)k" } ?? ""
+                    let peak = streamTier.preferredPeakBitRate
                     switch resolved.kind {
                     case .remoteDirect(let url, let headers, let fmt):
                         let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-                        self.prefetchedNext = (nextTrack.id, asset, "Поток • \(nextTrack.sourceBadge) \(fmt)")
+                        self.prefetchedNext = (nextTrack.id, asset, "Поток • \(nextTrack.sourceBadge) \(fmt)\(kbpsSuffix)", peak)
                     case .remoteHLS(let url, let headers, _):
                         let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-                        self.prefetchedNext = (nextTrack.id, asset, "Поток • \(nextTrack.sourceBadge) HLS")
+                        self.prefetchedNext = (nextTrack.id, asset, "Поток • \(nextTrack.sourceBadge) HLS\(kbpsSuffix)", peak)
                     default:
                         break
                     }
@@ -705,7 +798,7 @@ final class AudioPlayerManager: ObservableObject {
                     )
                 }
             }
-            playbackBadge = "Офлайн • HLS"
+            playbackBadge = track.format.isEmpty ? "Офлайн • HLS" : "Офлайн • \(track.format)"
             attachAndPlay(asset: AVURLAsset(url: resolved.url), track: track, autoPlay: autoPlay)
             return
         }
@@ -713,7 +806,7 @@ final class AudioPlayerManager: ObservableObject {
         if let cached = prefetchedNext, cached.trackID == track.id {
             prefetchedNext = nil
             playbackBadge = cached.badge
-            attachAndPlay(asset: cached.asset, track: track, autoPlay: autoPlay)
+            attachAndPlay(asset: cached.asset, track: track, autoPlay: autoPlay, preferredPeakBitRate: cached.peakBitRate)
             return
         }
 
@@ -753,20 +846,23 @@ final class AudioPlayerManager: ObservableObject {
         loadTask = Task {
             do {
                 let remoteURL = track.remoteURL.flatMap { URL(string: $0) }
-                let playbackAsset = try await provider.resolvePlaybackAsset(trackID: track.remoteID, remoteURL: remoteURL)
+                let streamTier = ProviderRegistry.shared.audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi)
+                let playbackAsset = try await provider.resolvePlaybackAsset(trackID: track.remoteID, remoteURL: remoteURL, preferredQuality: streamTier)
                 try Task.checkCancellation()
 
                 await MainActor.run {
                     self.isLoadingStream = false
+                    let kbpsSuffix = playbackAsset.bitrateKbps.map { " \($0)k" } ?? ""
+                    let peak = streamTier.preferredPeakBitRate
                     switch playbackAsset.kind {
                     case .remoteDirect(let url, let headers, let fmt):
-                        self.playbackBadge = "Поток • \(track.sourceBadge) \(fmt)"
+                        self.playbackBadge = "Поток • \(track.sourceBadge) \(fmt)\(kbpsSuffix)"
                         let avAsset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-                        self.attachAndPlay(asset: avAsset, track: track, autoPlay: true)
+                        self.attachAndPlay(asset: avAsset, track: track, autoPlay: true, preferredPeakBitRate: peak)
                     case .remoteHLS(let url, let headers, _):
-                        self.playbackBadge = "Поток • \(track.sourceBadge) HLS"
+                        self.playbackBadge = "Поток • \(track.sourceBadge) HLS\(kbpsSuffix)"
                         let avAsset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-                        self.attachAndPlay(asset: avAsset, track: track, autoPlay: true)
+                        self.attachAndPlay(asset: avAsset, track: track, autoPlay: true, preferredPeakBitRate: peak)
                     case .localFile(let url):
                         self.playbackBadge = "Офлайн"
                         self.attachAndPlay(asset: AVURLAsset(url: url), track: track, autoPlay: true)
@@ -864,9 +960,10 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
-    private func attachAndPlay(asset: AVURLAsset, track: Track, autoPlay: Bool) {
+    private func attachAndPlay(asset: AVURLAsset, track: Track, autoPlay: Bool, preferredPeakBitRate: Double = 0) {
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 12.0
+        item.preferredPeakBitRate = preferredPeakBitRate
 
         itemStatusObserver = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
             let st = observedItem.status

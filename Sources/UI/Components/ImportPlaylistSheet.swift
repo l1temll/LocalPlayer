@@ -9,8 +9,16 @@ struct ImportPlaylistSheet: View {
     @State private var urlText: String = ""
     @State private var autoDownload: Bool = true
     @State private var playImmediately: Bool = true
+    @State private var spotifySource: SpotifyMatchSource = .auto
     @State private var isLoading: Bool = false
+    @State private var progressCompleted: Int = 0
+    @State private var progressTotal: Int = 0
+    @State private var progressText: String = ""
     @State private var errorMessage: String?
+
+    private var isSpotifyLink: Bool {
+        SpotifyImportService.shared.canHandle(urlString: urlText)
+    }
 
     var body: some View {
         NavigationStack {
@@ -25,7 +33,7 @@ struct ImportPlaylistSheet: View {
                                 .foregroundStyle(.secondary)
 
                             HStack(spacing: 8) {
-                                TextField("https://soundcloud.com/... или music.youtube.com/...", text: $urlText)
+                                TextField("SoundCloud, YouTube Music или Spotify...", text: $urlText)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                                     .keyboardType(.URL)
@@ -47,6 +55,27 @@ struct ImportPlaylistSheet: View {
                             }
                         }
 
+                        if isSpotifyLink {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("Источник поиска треков для Spotify")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+
+                                Picker("Источник Spotify", selection: $spotifySource) {
+                                    ForEach(SpotifyMatchSource.allCases) { src in
+                                        Text(src.rawValue).tag(src)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+
+                                Text("Треки ищутся по названию, артисту и длительности в максимальном качестве.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(14)
+                            .adaptiveCard()
+                        }
+
                         VStack(spacing: 12) {
                             Toggle("Скачать весь плейлист офлайн", isOn: $autoDownload)
                             Divider().background(Color.white.opacity(0.1))
@@ -55,9 +84,22 @@ struct ImportPlaylistSheet: View {
                         .padding(16)
                         .adaptiveCard()
 
+                        if isLoading && progressTotal > 0 {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ProgressView(value: Double(progressCompleted), total: Double(max(progressTotal, 1)))
+                                    .tint(theme.accentColor)
+                                Text(progressText)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(14)
+                            .adaptiveCard()
+                        }
+
                         VStack(alignment: .leading, spacing: 6) {
                             Label("SoundCloud (плейлисты 400+ треков, лайки профиля, треки)", systemImage: "checkmark.circle.fill")
                             Label("YouTube Music / YouTube (плейлисты и треки)", systemImage: "checkmark.circle.fill")
+                            Label("Spotify (публичные плейлисты, альбомы, треки — умный подбор)", systemImage: "checkmark.circle.fill")
                             Label("Музыка играет сразу, пока весь список качается в фоне", systemImage: "bolt.fill")
                         }
                         .font(.caption)
@@ -119,13 +161,25 @@ struct ImportPlaylistSheet: View {
 
     private func runImport() {
         isLoading = true
+        progressCompleted = 0
+        progressTotal = 0
+        progressText = ""
         errorMessage = nil
+        let selectedSpotifySource = spotifySource
         Task {
             do {
                 _ = try await container.importPlaylist(
                     from: urlText,
                     autoDownload: autoDownload,
-                    playImmediately: playImmediately
+                    playImmediately: playImmediately,
+                    spotifySource: selectedSpotifySource,
+                    onProgress: { done, total, msg in
+                        Task { @MainActor in
+                            self.progressCompleted = done
+                            self.progressTotal = total
+                            self.progressText = msg
+                        }
+                    }
                 )
                 await MainActor.run {
                     isLoading = false

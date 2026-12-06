@@ -45,15 +45,22 @@ struct NowPlayingView: View {
                             Spacer()
 
                             VStack(spacing: 3) {
-                                Text(player.activeWaveMode?.rawValue.uppercased() ?? "СЕЙЧАС ИГРАЕТ")
+                                let headerLabel = player.discoveredTrackIDs.contains(track.id)
+                                    ? "МОЯ ВОЛНА • НОВОЕ"
+                                    : (player.activeWaveMode?.rawValue.uppercased() ?? "СЕЙЧАС ИГРАЕТ")
+                                Text(headerLabel)
                                     .font(.system(size: 10, weight: .bold))
-                                    .tracking(1.2)
-                                    .foregroundStyle(.white.opacity(0.65))
+                                    .tracking(1.1)
+                                    .foregroundStyle(.white.opacity(0.68))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
 
                                 if cfg.showQualityBadge {
                                     Text(player.playbackBadge)
                                         .font(.system(size: 11, weight: .semibold))
                                         .foregroundStyle(track.isAvailableOffline ? theme.offlineGreen : .white)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.8)
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 3)
                                         .background(Color.white.opacity(0.14), in: Capsule())

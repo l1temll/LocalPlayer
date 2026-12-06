@@ -146,16 +146,91 @@ final class SoundCloudProvider: RemoteMediaProvider {
     }
 
     func search(query: String) async throws -> [RemoteTrack] {
-        let data = try await apiGet(
-            path: "/search/tracks",
+        try await searchPage(query: query, cursor: nil).tracks
+    }
+
+    func searchPage(query: String, cursor: String?) async throws -> RemoteSearchPage {
+        if let cursor = cursor, !cursor.isEmpty, let nextURL = URL(string: cursor) {
+            let data = try await authorizedGet(baseURL: nextURL)
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let collection = json["collection"] as? [[String: Any]] else {
+                return RemoteSearchPage(tracks: [], nextCursor: nil)
+            }
+            let tracks = collection.compactMap { parseTrackJSON($0) }
+            let nextHref = json["next_href"] as? String
+            return RemoteSearchPage(tracks: tracks, nextCursor: nextHref)
+        }
+
+        async let trackSearchTask: (tracks: [RemoteTrack], nextHref: String?) = {
+            let data = try await apiGet(
+                path: "/search/tracks",
+                queryItems: [
+                    URLQueryItem(name: "q", value: query),
+                    URLQueryItem(name: "limit", value: "50"),
+                    URLQueryItem(name: "offset", value: "0"),
+                    URLQueryItem(name: "linked_partitioning", value: "1")
+                ]
+            )
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let collection = json["collection"] as? [[String: Any]] else {
+                return ([], nil)
+            }
+            let tracks = collection.compactMap { parseTrackJSON($0) }
+            let nextHref = json["next_href"] as? String
+            return (tracks, nextHref)
+        }()
+
+        async let artistTracksTask: [RemoteTrack] = fetchMatchingArtistTracks(query: query)
+
+        let searchResult = try await trackSearchTask
+        let artistTracks = await artistTracksTask
+
+        var seen = Set<String>()
+        var merged: [RemoteTrack] = []
+        for t in artistTracks + searchResult.tracks {
+            if seen.insert(t.remoteID).inserted {
+                merged.append(t)
+            }
+        }
+        return RemoteSearchPage(tracks: merged, nextCursor: searchResult.nextHref)
+    }
+
+    private func fetchMatchingArtistTracks(query: String) async -> [RemoteTrack] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return [] }
+        guard let userData = try? await apiGet(
+            path: "/search/users",
             queryItems: [
-                URLQueryItem(name: "q", value: query),
-                URLQueryItem(name: "limit", value: "30"),
-                URLQueryItem(name: "offset", value: "0")
+                URLQueryItem(name: "q", value: trimmed),
+                URLQueryItem(name: "limit", value: "3")
             ]
-        )
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let collection = json["collection"] as? [[String: Any]] else {
+        ),
+        let userJSON = try? JSONSerialization.jsonObject(with: userData) as? [String: Any],
+        let users = userJSON["collection"] as? [[String: Any]] else {
+            return []
+        }
+
+        let normQuery = trimmed.lowercased()
+        guard let matchedUser = users.first(where: { u in
+            let name = ((u["username"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let perm = ((u["permalink"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let trackCount = (u["track_count"] as? Int) ?? 0
+            guard trackCount > 0 else { return false }
+            return name == normQuery || perm == normQuery || name.contains(normQuery) || normQuery.contains(name)
+        }),
+        let userID = matchedUser["id"] as? Int else {
+            return []
+        }
+
+        guard let tracksData = try? await apiGet(
+            path: "/users/\(userID)/tracks",
+            queryItems: [
+                URLQueryItem(name: "limit", value: "50"),
+                URLQueryItem(name: "linked_partitioning", value: "1")
+            ]
+        ),
+        let tracksJSON = try? JSONSerialization.jsonObject(with: tracksData) as? [String: Any],
+        let collection = tracksJSON["collection"] as? [[String: Any]] else {
             return []
         }
         return collection.compactMap { parseTrackJSON($0) }
@@ -335,6 +410,14 @@ final class SoundCloudProvider: RemoteMediaProvider {
     }
 
     func resolvePlaybackAsset(trackID: String, remoteURL: URL?) async throws -> PlaybackAsset {
+        try await resolvePlaybackAsset(
+            trackID: trackID,
+            remoteURL: remoteURL,
+            preferredQuality: ProviderRegistry.shared.audioQualitySettings.downloadQuality
+        )
+    }
+
+    func resolvePlaybackAsset(trackID: String, remoteURL: URL?, preferredQuality: AudioQualityTier) async throws -> PlaybackAsset {
         let data = try await apiGet(path: "/tracks/\(trackID)")
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let media = json["media"] as? [String: Any],
@@ -344,6 +427,28 @@ final class SoundCloudProvider: RemoteMediaProvider {
         }
 
         let trackAuth = json["track_authorization"] as? String
+
+        func inferredBitrateKbps(_ t: [String: Any]) -> Int {
+            let format = t["format"] as? [String: Any]
+            let mime = ((format?["mime_type"] as? String) ?? "").lowercased()
+            let quality = ((t["quality"] as? String) ?? "").lowercased()
+            let preset = ((t["preset"] as? String) ?? "").lowercased()
+
+            if let match = preset.range(of: #"\d{2,3}"#, options: .regularExpression),
+               let parsed = Int(preset[match]), parsed >= 48 && parsed <= 1411 {
+                return parsed
+            }
+            if quality == "hq" {
+                return (mime.contains("mp4") || mime.contains("aac")) ? 256 : 320
+            }
+            if preset.contains("aac") {
+                return quality == "lq" ? 96 : 160
+            }
+            if mime.contains("mpeg") || preset.contains("mp3") {
+                return quality == "lq" ? 96 : 128
+            }
+            return quality == "lq" ? 96 : 128
+        }
 
         func score(_ t: [String: Any]) -> Int {
             let format = t["format"] as? [String: Any]
@@ -355,14 +460,39 @@ final class SoundCloudProvider: RemoteMediaProvider {
             if mime.contains("opus") || mime.contains("ogg") || preset.contains("opus") {
                 return -500
             }
+            let isAAC = mime.contains("mp4") || mime.contains("aac") || preset.contains("aac")
+            let isMP3 = mime.contains("mpeg") || preset.contains("mp3")
+            let isABR = mime.contains("mpegurl") || preset.contains("abr")
+            guard isAAC || isMP3 || isABR else { return -500 }
+
+            let kbps = inferredBitrateKbps(t)
             var s = 0
-            if proto == "hls" && (mime.contains("mp4") || mime.contains("aac") || preset.contains("aac")) {
-                s += 300
-                if preset.contains("160") || quality == "hq" { s += 50 }
-            } else if proto == "progressive" && (mime.contains("mpeg") || mime.contains("mp4") || mime.contains("aac")) {
-                s += 250
-            } else if proto == "hls" && mime.contains("mpeg") {
-                s += 180
+
+            switch preferredQuality {
+            case .maximum:
+                if quality == "hq" { s += 1000 }
+                else if quality == "sq" { s += 200 }
+                if isAAC { s += 420 }
+                else if isMP3 { s += 300 }
+                else if isABR { s += 120 }
+                if proto == "progressive" { s += 60 }
+                s += kbps * 3
+
+            case .high:
+                if quality == "hq" { s += 400 }
+                else if quality == "sq" { s += 300 }
+                if isAAC { s += 380 }
+                else if isMP3 { s += 280 }
+                else if isABR { s += 120 }
+                if proto == "progressive" { s += 50 }
+                s += min(kbps, 192) * 3
+
+            case .standard:
+                if quality == "lq" || kbps <= 128 { s += 500 }
+                if isAAC { s += 300 }
+                else if isMP3 { s += 250 }
+                else if isABR { s += 120 }
+                s -= abs(kbps - 96)
             }
             return s
         }
@@ -403,14 +533,15 @@ final class SoundCloudProvider: RemoteMediaProvider {
                 let formatDict = chosen["format"] as? [String: Any]
                 let proto = ((formatDict?["protocol"] as? String) ?? "hls").lowercased()
                 let mime = ((formatDict?["mime_type"] as? String) ?? "").lowercased()
+                let kbps = inferredBitrateKbps(chosen)
                 let headers = ["User-Agent": userAgent]
 
                 if proto == "progressive" {
                     let fmtLabel = (mime.contains("mp4") || mime.contains("aac")) ? "M4A" : "MP3"
-                    return PlaybackAsset(kind: .remoteDirect(url: finalURL, headers: headers, format: fmtLabel))
+                    return PlaybackAsset(kind: .remoteDirect(url: finalURL, headers: headers, format: fmtLabel), bitrateKbps: kbps)
                 } else {
                     let fmtLabel = mime.contains("mpeg") ? "HLS MP3" : "HLS AAC"
-                    return PlaybackAsset(kind: .remoteHLS(url: finalURL, headers: headers, format: fmtLabel))
+                    return PlaybackAsset(kind: .remoteHLS(url: finalURL, headers: headers, format: fmtLabel), bitrateKbps: kbps)
                 }
             } catch is CancellationError {
                 throw CancellationError()

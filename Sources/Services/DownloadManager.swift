@@ -26,12 +26,13 @@ private final class DirectDownloadDelegate: NSObject, URLSessionDownloadDelegate
         super.init()
     }
 
-    private func parseDescription(_ task: URLSessionTask) -> (trackID: String, ext: String)? {
+    private func parseDescription(_ task: URLSessionTask) -> (trackID: String, ext: String, bitrateKbps: Int?)? {
         guard let desc = task.taskDescription else { return nil }
-        let parts = desc.split(separator: "|", maxSplits: 1).map(String.init)
+        let parts = desc.split(separator: "|", maxSplits: 2).map(String.init)
         guard !parts.isEmpty, !parts[0].isEmpty else { return nil }
         let ext = parts.count > 1 && !parts[1].isEmpty ? parts[1] : "m4a"
-        return (parts[0], ext)
+        let kbps = parts.count > 2 ? Int(parts[2]) : nil
+        return (parts[0], ext, kbps)
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
@@ -66,7 +67,8 @@ private final class DirectDownloadDelegate: NSObject, URLSessionDownloadDelegate
 
         do {
             let saved = try StorageManager.shared.saveAudioFile(from: location, preferredExtension: validatedExt)
-            onFinished(meta.trackID, saved.relativePath, saved.fileSize, validatedExt.uppercased())
+            let label = meta.bitrateKbps.map { "\(validatedExt.uppercased()) \($0)k" } ?? validatedExt.uppercased()
+            onFinished(meta.trackID, saved.relativePath, saved.fileSize, label)
         } catch {
             onFailed(meta.trackID, error.localizedDescription, nil)
         }
@@ -98,13 +100,13 @@ private final class HLSDownloadDelegate: NSObject, AVAssetDownloadDelegate, Send
     private let savedByTaskID = OSAllocatedUnfairLock(initialState: [Int: SavedHLSMeta]())
 
     let onProgress: @Sendable (String, Double) -> Void
-    let onFinished: @Sendable (String, Data, String?, Int64) -> Void
+    let onFinished: @Sendable (String, Data, String?, Int64, String) -> Void
     let onFailed: @Sendable (String, String, Int?) -> Void
     let onSessionEventsFinished: @Sendable (String) -> Void
 
     init(
         onProgress: @escaping @Sendable (String, Double) -> Void,
-        onFinished: @escaping @Sendable (String, Data, String?, Int64) -> Void,
+        onFinished: @escaping @Sendable (String, Data, String?, Int64, String) -> Void,
         onFailed: @escaping @Sendable (String, String, Int?) -> Void,
         onSessionEventsFinished: @escaping @Sendable (String) -> Void
     ) {
@@ -117,7 +119,16 @@ private final class HLSDownloadDelegate: NSObject, AVAssetDownloadDelegate, Send
 
     private func trackID(from task: URLSessionTask) -> String? {
         guard let desc = task.taskDescription, !desc.isEmpty else { return nil }
-        return desc.split(separator: "|", maxSplits: 1).first.map(String.init)
+        return desc.split(separator: "|", maxSplits: 2).first.map(String.init)
+    }
+
+    private func formatLabel(from task: URLSessionTask) -> String {
+        guard let desc = task.taskDescription else { return "HLS" }
+        let parts = desc.split(separator: "|", maxSplits: 2).map(String.init)
+        if parts.count > 2, let kbps = Int(parts[2]), kbps > 0 {
+            return "HLS \(kbps)k"
+        }
+        return "HLS"
     }
 
     func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, didLoad timeRange: CMTimeRange, totalTimeRangesLoaded loadedTimeRanges: [NSValue], timeRangeExpectedToLoad: CMTimeRange) {
@@ -153,7 +164,7 @@ private final class HLSDownloadDelegate: NSObject, AVAssetDownloadDelegate, Send
             return
         }
         if let saved = saved {
-            onFinished(tid, saved.bookmark, saved.relativeHomePath, saved.size)
+            onFinished(tid, saved.bookmark, saved.relativeHomePath, saved.size, formatLabel(from: task))
         } else {
             onFailed(tid, "HLS пакет не сохранён", nil)
         }
@@ -282,9 +293,9 @@ final class DownloadManager: ObservableObject {
                     self.activeProgress[trackID] = progress
                 }
             },
-            onFinished: { [weak self] trackID, bookmark, relHomePath, size in
+            onFinished: { [weak self] trackID, bookmark, relHomePath, size, format in
                 Task { @MainActor [weak self] in
-                    self?.completeHLSDownload(trackID: trackID, bookmark: bookmark, relativeHomePath: relHomePath, size: size)
+                    self?.completeHLSDownload(trackID: trackID, bookmark: bookmark, relativeHomePath: relHomePath, size: size, format: format)
                 }
             },
             onFailed: { [weak self] trackID, reason, statusCode in
@@ -543,7 +554,8 @@ final class DownloadManager: ObservableObject {
 
             do {
                 let remoteURL = track.remoteURL.flatMap { URL(string: $0) }
-                let asset = try await provider.resolvePlaybackAsset(trackID: track.remoteID, remoteURL: remoteURL)
+                let dlQuality = ProviderRegistry.shared.audioQualitySettings.downloadQuality
+                let asset = try await provider.resolvePlaybackAsset(trackID: track.remoteID, remoteURL: remoteURL, preferredQuality: dlQuality)
                 try Task.checkCancellation()
 
                 await MainActor.run {
@@ -600,6 +612,9 @@ final class DownloadManager: ObservableObject {
     }
 
     private func dispatchResolvedDownload(track: Track, asset: PlaybackAsset) {
+        let dlQuality = ProviderRegistry.shared.audioQualitySettings.downloadQuality
+        let kbpsTag = asset.bitrateKbps.map(String.init) ?? ""
+
         switch asset.kind {
         case .remoteDirect(let url, let headers, let format):
             var req = URLRequest(url: url)
@@ -615,7 +630,7 @@ final class DownloadManager: ObservableObject {
             } else {
                 ext = "m4a"
             }
-            task.taskDescription = "\(track.id)|\(ext)"
+            task.taskDescription = kbpsTag.isEmpty ? "\(track.id)|\(ext)" : "\(track.id)|\(ext)|\(kbpsTag)"
             activeTasks[track.id] = task
             task.resume()
 
@@ -627,9 +642,10 @@ final class DownloadManager: ObservableObject {
                     AVURLAssetAllowsCellularAccessKey: !wifiOnly
                 ]
             )
-            let dlOptions: [String: Any]? = (track.sourceID == "youtube")
-                ? [AVAssetDownloadTaskMinimumRequiredMediaBitrateKey: 128_000]
-                : nil
+            let targetBitrate = (track.sourceID == "youtube")
+                ? min(dlQuality.targetHLSBitrateBps, 256_000)
+                : dlQuality.targetHLSBitrateBps
+            let dlOptions: [String: Any] = [AVAssetDownloadTaskMinimumRequiredMediaBitrateKey: targetBitrate]
             guard let task = hlsSession.makeAssetDownloadTask(
                 asset: avAsset,
                 assetTitle: track.title,
@@ -639,7 +655,7 @@ final class DownloadManager: ObservableObject {
                 failDownload(trackID: track.id, reason: "Не удалось создать HLS-задачу")
                 return
             }
-            task.taskDescription = "\(track.id)|hls"
+            task.taskDescription = kbpsTag.isEmpty ? "\(track.id)|hls" : "\(track.id)|hls|\(kbpsTag)"
             activeTasks[track.id] = task
             task.resume()
 
@@ -674,7 +690,7 @@ final class DownloadManager: ObservableObject {
         pumpQueue()
     }
 
-    private func completeHLSDownload(trackID: String, bookmark: Data, relativeHomePath: String?, size: Int64) {
+    private func completeHLSDownload(trackID: String, bookmark: Data, relativeHomePath: String?, size: Int64, format: String) {
         activeTasks.removeValue(forKey: trackID)
         activeProgress.removeValue(forKey: trackID)
         retriedExpiredIDs.remove(trackID)
@@ -692,7 +708,7 @@ final class DownloadManager: ObservableObject {
             state: .downloaded,
             hlsBookmarkData: bookmark,
             hlsRelativePath: relativeHomePath,
-            format: "HLS",
+            format: format,
             fileSize: size,
             error: nil
         )

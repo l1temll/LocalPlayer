@@ -321,6 +321,21 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
     }
 
     func search(query: String) async throws -> [RemoteTrack] {
+        try await searchPage(query: query, cursor: nil).tracks
+    }
+
+    func searchPage(query: String, cursor: String?) async throws -> RemoteSearchPage {
+        if let cursor = cursor, !cursor.isEmpty {
+            let json = try await innertubePost(
+                endpoint: "search",
+                sendWebCookie: true,
+                body: ["continuation": cursor]
+            )
+            let tracks = extractTracksRecursively(from: json)
+            let nextToken = extractContinuationToken(from: json)
+            return RemoteSearchPage(tracks: tracks, nextCursor: nextToken)
+        }
+
         let json = try await innertubePost(
             endpoint: "search",
             sendWebCookie: true,
@@ -329,7 +344,25 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
                 "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
             ]
         )
-        return extractTracksRecursively(from: json)
+        var tracks = extractTracksRecursively(from: json)
+        var nextToken = extractContinuationToken(from: json)
+
+        // Automatically fetch 1 continuation page if initial results are small
+        if tracks.count < 25, let cont = nextToken {
+            if let contJSON = try? await innertubePost(
+                endpoint: "search",
+                sendWebCookie: true,
+                body: ["continuation": cont]
+            ) {
+                let extra = extractTracksRecursively(from: contJSON)
+                var seen = Set(tracks.map(\.remoteID))
+                for t in extra where seen.insert(t.remoteID).inserted {
+                    tracks.append(t)
+                }
+                nextToken = extractContinuationToken(from: contJSON)
+            }
+        }
+        return RemoteSearchPage(tracks: tracks, nextCursor: nextToken)
     }
 
     func resolvePlaylist(url: URL) async throws -> RemotePlaylist {
@@ -482,9 +515,25 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
     }
 
     func resolvePlaybackAsset(trackID: String, remoteURL: URL?) async throws -> PlaybackAsset {
+        try await resolvePlaybackAsset(
+            trackID: trackID,
+            remoteURL: remoteURL,
+            preferredQuality: ProviderRegistry.shared.audioQualitySettings.downloadQuality
+        )
+    }
+
+    func resolvePlaybackAsset(trackID: String, remoteURL: URL?, preferredQuality: AudioQualityTier) async throws -> PlaybackAsset {
         var lastReason: String = "Не найден совместимый с iOS формат (M4A/HLS)"
         var fallbackHLS: PlaybackAsset?
         var fallbackMuxed: PlaybackAsset?
+
+        func audioQualityRank(_ fmt: [String: Any]) -> Int {
+            let q = ((fmt["audioQuality"] as? String) ?? "").uppercased()
+            if q.contains("HIGH") { return 3 }
+            if q.contains("MEDIUM") { return 2 }
+            if q.contains("LOW") { return 1 }
+            return 0
+        }
 
         for spec in playerClientSpecs() {
             try Task.checkCancellation()
@@ -540,26 +589,51 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
                     let lDefault = isDefaultAudioTrack(lhs)
                     let rDefault = isDefaultAudioTrack(rhs)
                     if lDefault != rDefault { return lDefault }
-                    return (lhs["bitrate"] as? Int ?? 0) > (rhs["bitrate"] as? Int ?? 0)
+
+                    let lb = lhs["bitrate"] as? Int ?? 0
+                    let rb = rhs["bitrate"] as? Int ?? 0
+
+                    switch preferredQuality {
+                    case .standard:
+                        let lTarget = abs(lb - 70_000)
+                        let rTarget = abs(rb - 70_000)
+                        if lTarget != rTarget { return lTarget < rTarget }
+                    case .high:
+                        let lCap = lb <= 192_000
+                        let rCap = rb <= 192_000
+                        if lCap != rCap { return lCap }
+                        if lb != rb { return lb > rb }
+                    case .maximum:
+                        let lq = audioQualityRank(lhs)
+                        let rq = audioQualityRank(rhs)
+                        if lq != rq { return lq > rq }
+                        if lb != rb { return lb > rb }
+                    }
+
+                    let lsr = Int(lhs["audioSampleRate"] as? String ?? "") ?? 0
+                    let rsr = Int(rhs["audioSampleRate"] as? String ?? "") ?? 0
+                    return lsr > rsr
                 }
 
             for fmt in mp4Candidates {
                 if let streamURL = await resolveFormatURL(fmt) {
-                    return PlaybackAsset(kind: .remoteDirect(url: streamURL, headers: headers, format: "M4A"))
+                    let bps = fmt["bitrate"] as? Int
+                    let kbps = bps.map { max(1, $0 / 1000) }
+                    return PlaybackAsset(kind: .remoteDirect(url: streamURL, headers: headers, format: "M4A"), bitrateKbps: kbps)
                 }
             }
 
             if fallbackHLS == nil,
                let hlsStr = streamingData["hlsManifestUrl"] as? String,
                let hlsURL = URL(string: hlsStr) {
-                fallbackHLS = PlaybackAsset(kind: .remoteHLS(url: hlsURL, headers: headers, format: "HLS"))
+                fallbackHLS = PlaybackAsset(kind: .remoteHLS(url: hlsURL, headers: headers, format: "HLS"), bitrateKbps: nil)
             }
 
             if fallbackMuxed == nil {
                 let formats = streamingData["formats"] as? [[String: Any]] ?? []
                 for fmt in formats where ((fmt["mimeType"] as? String) ?? "").lowercased().contains("mp4") {
                     if let streamURL = await resolveFormatURL(fmt) {
-                        fallbackMuxed = PlaybackAsset(kind: .remoteDirect(url: streamURL, headers: headers, format: "MP4"))
+                        fallbackMuxed = PlaybackAsset(kind: .remoteDirect(url: streamURL, headers: headers, format: "MP4"), bitrateKbps: nil)
                         break
                     }
                 }
