@@ -231,6 +231,13 @@ struct LibraryView: View {
                     }
                 }
             }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 5).onChanged { v in
+                    if abs(v.translation.width) > abs(v.translation.height) {
+                        container.suppressTabSwipeBriefly()
+                    }
+                }
+            )
         }
     }
 

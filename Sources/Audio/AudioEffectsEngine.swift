@@ -109,7 +109,6 @@ final class AudioEffectsEngine: ObservableObject {
         } else {
             self.config = EqualizerPreset.flat.defaultConfig
         }
-        setupEngineGraph()
         observeConfigurationChanges()
     }
 
@@ -131,7 +130,7 @@ final class AudioEffectsEngine: ObservableObject {
         config = EqualizerPreset.flat.defaultConfig
     }
 
-    private func setupEngineGraph() {
+    private func ensureEngineGraphConfigured() {
         guard !isEngineConfigured else { return }
         isEngineConfigured = true
 
@@ -157,10 +156,10 @@ final class AudioEffectsEngine: ObservableObject {
         let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)
         engine.connect(nodeA, to: subMixer, format: stereoFormat)
         engine.connect(nodeB, to: subMixer, format: stereoFormat)
-        engine.connect(subMixer, to: timePitch, format: stereoFormat)
-        engine.connect(timePitch, to: eq, format: stereoFormat)
-        engine.connect(eq, to: reverb, format: stereoFormat)
-        engine.connect(reverb, to: engine.mainMixerNode, format: stereoFormat)
+        engine.connect(subMixer, to: timePitch, format: nil)
+        engine.connect(timePitch, to: eq, format: nil)
+        engine.connect(eq, to: reverb, format: nil)
+        engine.connect(reverb, to: engine.mainMixerNode, format: nil)
 
         applyEffectsParameters()
     }
@@ -201,6 +200,7 @@ final class AudioEffectsEngine: ObservableObject {
     }
 
     func loadAndPlay(url: URL, startTime: Double = 0, autoPlay: Bool = true, fadeInDuration: Double = 0) throws {
+        ensureEngineGraphConfigured()
         crossfadeTask?.cancel()
         fadeTask?.cancel()
         stopBothNodes()
@@ -236,6 +236,7 @@ final class AudioEffectsEngine: ObservableObject {
     }
 
     func crossfadeTo(url: URL, duration fadeDuration: Double) throws {
+        ensureEngineGraphConfigured()
         crossfadeTask?.cancel()
         fadeTask?.cancel()
 
@@ -316,6 +317,7 @@ final class AudioEffectsEngine: ObservableObject {
 
     func play(fadeDuration: Double = 0.25) {
         guard activeFile != nil else { return }
+        ensureEngineGraphConfigured()
         fadeTask?.cancel()
         do {
             try ensureEngineRunning()

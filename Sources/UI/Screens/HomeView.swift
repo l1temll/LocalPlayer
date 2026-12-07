@@ -313,6 +313,13 @@ struct HomeView: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 16)
                 }
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 5).onChanged { v in
+                        if abs(v.translation.width) > abs(v.translation.height) {
+                            container.suppressTabSwipeBriefly()
+                        }
+                    }
+                )
             }
         }
         .frame(height: 270)
@@ -378,6 +385,13 @@ struct HomeView: View {
                     }
                 }
             }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 5).onChanged { v in
+                    if abs(v.translation.width) > abs(v.translation.height) {
+                        container.suppressTabSwipeBriefly()
+                    }
+                }
+            )
         }
     }
 
@@ -430,6 +444,13 @@ struct HomeView: View {
                     }
                 }
             }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 5).onChanged { v in
+                    if abs(v.translation.width) > abs(v.translation.height) {
+                        container.suppressTabSwipeBriefly()
+                    }
+                }
+            )
         }
     }
 

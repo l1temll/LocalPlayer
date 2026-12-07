@@ -7,7 +7,16 @@ struct RootTabView: View {
     @EnvironmentObject private var effects: AudioEffectsEngine
     @EnvironmentObject private var theme: ThemeManager
 
+    private enum TabDragAxis {
+        case undecided
+        case horizontal
+        case vertical
+    }
+
     @Namespace private var tabPillNamespace
+    @State private var tabSwipeOffsetX: CGFloat = 0
+    @State private var isDraggingTabs: Bool = false
+    @State private var tabDragAxis: TabDragAxis = .undecided
 
     private var pendingDownloadsCount: Int {
         container.pendingDownloadsCount
@@ -20,15 +29,24 @@ struct RootTabView: View {
         ZStack(alignment: .bottom) {
             theme.backgroundColor.ignoresSafeArea()
 
-            TabView(selection: $container.selectedTab) {
-                ForEach(tabs) { tab in
-                    tabDestination(for: tab)
-                        .tag(tab)
+            GeometryReader { geo in
+                let pageWidth = max(geo.size.width, 1)
+                let currentIdx = tabs.firstIndex(of: container.selectedTab) ?? 0
+                let baseOffset = -CGFloat(currentIdx) * pageWidth
+
+                HStack(spacing: 0) {
+                    ForEach(tabs) { tab in
+                        tabDestination(for: tab)
+                            .frame(width: pageWidth, height: geo.size.height)
+                            .clipped()
+                    }
                 }
+                .offset(x: baseOffset + tabSwipeOffsetX)
+                .animation(isDraggingTabs ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: container.selectedTab)
+                .animation(isDraggingTabs ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: tabSwipeOffsetX)
+                .simultaneousGesture(tabSwipeGesture(tabs: tabs, currentIdx: currentIdx, pageWidth: pageWidth))
             }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .ignoresSafeArea(.container, edges: .top)
-            .animation(theme.springAnimation, value: container.selectedTab)
+            .clipped()
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: isFloatingBar ? 8 : 0) {
                     if player.currentTrack != nil {
@@ -91,6 +109,66 @@ struct RootTabView: View {
         .sheet(item: $container.addToPlaylistTrack) { track in
             AddToPlaylistSheet(track: track)
         }
+    }
+
+    private func tabSwipeGesture(tabs: [AppTabID], currentIdx: Int, pageWidth: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 16, coordinateSpace: .local)
+            .onChanged { value in
+                if tabDragAxis == .undecided {
+                    if Date() < container.suppressTabSwipeUntil {
+                        tabDragAxis = .vertical
+                        return
+                    }
+                    let dx = abs(value.translation.width)
+                    let dy = abs(value.translation.height)
+                    guard dx > 14 || dy > 14 else { return }
+                    if dx > dy * 1.45 {
+                        tabDragAxis = .horizontal
+                        isDraggingTabs = true
+                    } else {
+                        tabDragAxis = .vertical
+                        return
+                    }
+                }
+
+                guard tabDragAxis == .horizontal else { return }
+                let rawDx = value.translation.width
+                let isPushingLeftEdge = (currentIdx == 0 && rawDx > 0)
+                let isPushingRightEdge = (currentIdx >= tabs.count - 1 && rawDx < 0)
+                if isPushingLeftEdge || isPushingRightEdge {
+                    tabSwipeOffsetX = rawDx * 0.24
+                } else {
+                    tabSwipeOffsetX = max(min(rawDx, pageWidth * 0.92), -pageWidth * 0.92)
+                }
+            }
+            .onEnded { value in
+                let activeAxis = tabDragAxis
+                tabDragAxis = .undecided
+                guard activeAxis == .horizontal else {
+                    if isDraggingTabs || tabSwipeOffsetX != 0 {
+                        isDraggingTabs = false
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                            tabSwipeOffsetX = 0
+                        }
+                    }
+                    return
+                }
+
+                let dx = value.translation.width
+                let predicted = value.predictedEndTranslation.width
+                let shouldAdvance = abs(dx) > pageWidth * 0.22 || abs(predicted) > pageWidth * 0.45
+
+                isDraggingTabs = false
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                    if shouldAdvance {
+                        let targetIdx = dx < 0 ? currentIdx + 1 : currentIdx - 1
+                        if tabs.indices.contains(targetIdx) {
+                            container.selectedTab = tabs[targetIdx]
+                        }
+                    }
+                    tabSwipeOffsetX = 0
+                }
+            }
     }
 
     private func estimatedBottomHeight(isFloatingBar: Bool) -> CGFloat {

@@ -40,6 +40,15 @@ final class AppContainer: ObservableObject {
     @Published var addToPlaylistTrack: Track?
     @Published var toastMessage: String?
 
+    var suppressTabSwipeUntil: Date = .distantPast
+
+    func suppressTabSwipeBriefly(duration: TimeInterval = 0.35) {
+        let candidate = Date().addingTimeInterval(duration)
+        if candidate > suppressTabSwipeUntil {
+            suppressTabSwipeUntil = candidate
+        }
+    }
+
     let player = AudioPlayerManager.shared
     let downloads = DownloadManager.shared
     let network = NetworkMonitor.shared

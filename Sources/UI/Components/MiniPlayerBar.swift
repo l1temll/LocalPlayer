@@ -114,6 +114,7 @@ struct MiniPlayerBar: View {
                 DragGesture(minimumDistance: 16)
                     .onChanged { value in
                         guard abs(value.translation.width) > abs(value.translation.height) * 1.2 else { return }
+                        container.suppressTabSwipeBriefly()
                         let clamped = min(max(value.translation.width * 0.65, -80), 80)
                         dragOffsetX = clamped
                     }
