@@ -263,7 +263,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Импорт Spotify 400+ треков")
                 } footer: {
-                    Text("Укажите Client ID + Secret (из developer.spotify.com) или cookie sp_dc, чтобы загружать плейлисты на 400+ треков без лимита embed в 100 треков.")
+                    Text("Опционально: публичные плейлисты до 2000 треков теперь загружаются автоматически и без ключей. Client ID + Secret (из developer.spotify.com) нужны только как резерв.")
                 }
 
                 Section {

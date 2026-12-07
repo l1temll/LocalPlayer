@@ -31,6 +31,69 @@ struct SpotifyImportResult: Sendable {
     let isPotentiallyTruncated: Bool
 }
 
+private actor SpotifyPathfinderHashStore {
+    static let shared = SpotifyPathfinderHashStore()
+
+    private let defaultsKey = "lp_spotify_playlist_hash_v1"
+    private let defaultHash = "9d10e82a075b6d371a5a8161fc8b1b802ca55971d52bb79d127a0251a432c57e"
+    private var cachedHash: String?
+    private let userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+    func currentHash() -> String {
+        if let cachedHash, !cachedHash.isEmpty {
+            return cachedHash
+        }
+        if let stored = UserDefaults.standard.string(forKey: defaultsKey), stored.count == 64 {
+            cachedHash = stored
+            return stored
+        }
+        cachedHash = defaultHash
+        return defaultHash
+    }
+
+    func refreshHashFromWebPlayer(playlistID: String) async -> String? {
+        guard let pageURL = URL(string: "https://open.spotify.com/playlist/\(playlistID)") else { return nil }
+        var pageReq = URLRequest(url: pageURL)
+        pageReq.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        pageReq.timeoutInterval = 15
+
+        guard let (pageData, _) = try? await URLSession.shared.data(for: pageReq),
+              let html = String(data: pageData, encoding: .utf8) else {
+            return nil
+        }
+
+        let jsPattern = #"https://open\.spotifycdn\.com/cdn/build/web-player/web-player\.[A-Za-z0-9_-]+\.js"#
+        guard let jsRegex = try? NSRegularExpression(pattern: jsPattern),
+              let jsMatch = jsRegex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+              let jsRange = Range(jsMatch.range(at: 0), in: html),
+              let jsURL = URL(string: String(html[jsRange])) else {
+            return nil
+        }
+
+        var jsReq = URLRequest(url: jsURL)
+        jsReq.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        jsReq.timeoutInterval = 25
+
+        guard let (jsData, _) = try? await URLSession.shared.data(for: jsReq),
+              let js = String(data: jsData, encoding: .utf8) else {
+            return nil
+        }
+
+        let hashPattern = #""(?:fetchPlaylistContents|fetchPlaylist)","query","([a-f0-9]{64})""#
+        guard let hashRegex = try? NSRegularExpression(pattern: hashPattern),
+              let hashMatch = hashRegex.firstMatch(in: js, range: NSRange(js.startIndex..., in: js)),
+              hashMatch.numberOfRanges > 1,
+              let hashRange = Range(hashMatch.range(at: 1), in: js) else {
+            return nil
+        }
+
+        let newHash = String(js[hashRange])
+        cachedHash = newHash
+        UserDefaults.standard.set(newHash, forKey: defaultsKey)
+        return newHash
+    }
+}
+
 final class SpotifyImportService: Sendable {
     static let shared = SpotifyImportService()
 
@@ -79,7 +142,7 @@ final class SpotifyImportService: Sendable {
         var indexedResults = Array<RemoteTrack?>(repeating: nil, count: total)
         var completed = 0
         var matched = 0
-        let batchSize = 4
+        let batchSize = 6
 
         var start = 0
         while start < total {
@@ -156,17 +219,207 @@ final class SpotifyImportService: Sendable {
             return apiStub
         }
 
-        // 3. Embed HTML + optional anonymous token pagination attempt
+        // 3. Embed HTML + Pathfinder v2 full pagination (works up to 2000 tracks without API key/cookie)
         let embedResult = try await fetchViaEmbed(entityType: entityType, entityID: entityID, sourceURL: expandedURL)
         if entityType == "playlist",
            let anonToken = embedResult.anonymousToken,
-           embedResult.stub.tracks.count >= 90 || embedResult.isExcessive {
-            if let fullAPI = try? await fetchViaSpotifyWebAPI(entityType: entityType, entityID: entityID, sourceURL: expandedURL, token: anonToken),
+           !anonToken.isEmpty {
+            if let pathfinderStub = await fetchPlaylistViaPathfinder(
+                entityID: entityID,
+                embedStub: embedResult.stub,
+                anonymousToken: anonToken
+            ), !pathfinderStub.tracks.isEmpty {
+                return pathfinderStub
+            }
+            if embedResult.stub.tracks.count >= 90 || embedResult.isExcessive,
+               let fullAPI = try? await fetchViaSpotifyWebAPI(entityType: entityType, entityID: entityID, sourceURL: expandedURL, token: anonToken),
                fullAPI.tracks.count > embedResult.stub.tracks.count {
                 return fullAPI
             }
         }
         return embedResult.stub
+    }
+
+    private func fetchPlaylistViaPathfinder(
+        entityID: String,
+        embedStub: SpotifyPlaylistStub,
+        anonymousToken: String
+    ) async -> SpotifyPlaylistStub? {
+        var currentHash = await SpotifyPathfinderHashStore.shared.currentHash()
+        var refreshedHash = false
+        var tracks: [SpotifyTrackStub] = []
+        var offset = 0
+        var expectedTotal = Int.max
+
+        while tracks.count < maxSpotifyTracks && offset < expectedTotal {
+            if Task.isCancelled { return nil }
+
+            let result = await queryPathfinderPlaylistPage(
+                entityID: entityID,
+                offset: offset,
+                limit: 100,
+                sha256Hash: currentHash,
+                token: anonymousToken
+            )
+
+            switch result {
+            case .success(let totalCount, let pageTracks, let rawItemCount):
+                if let totalCount, totalCount > 0 {
+                    expectedTotal = min(totalCount, maxSpotifyTracks)
+                }
+                tracks.append(contentsOf: pageTracks)
+                if rawItemCount == 0 || rawItemCount < 100 {
+                    offset = expectedTotal
+                } else {
+                    offset += rawItemCount
+                }
+
+            case .persistedQueryNotFound:
+                if !refreshedHash,
+                   let fresh = await SpotifyPathfinderHashStore.shared.refreshHashFromWebPlayer(playlistID: entityID) {
+                    refreshedHash = true
+                    currentHash = fresh
+                    continue
+                }
+                return nil
+
+            case .failed:
+                return tracks.isEmpty ? nil : SpotifyPlaylistStub(
+                    title: embedStub.title,
+                    sourceURL: embedStub.sourceURL,
+                    artworkURL: embedStub.artworkURL,
+                    tracks: Array(tracks.prefix(maxSpotifyTracks)),
+                    usedEmbedFallback: false,
+                    isPotentiallyTruncated: tracks.count < expectedTotal
+                )
+            }
+        }
+
+        guard !tracks.isEmpty else { return nil }
+        return SpotifyPlaylistStub(
+            title: embedStub.title,
+            sourceURL: embedStub.sourceURL,
+            artworkURL: embedStub.artworkURL,
+            tracks: Array(tracks.prefix(maxSpotifyTracks)),
+            usedEmbedFallback: false,
+            isPotentiallyTruncated: false
+        )
+    }
+
+    private enum PathfinderPageResult {
+        case success(totalCount: Int?, tracks: [SpotifyTrackStub], rawItemCount: Int)
+        case persistedQueryNotFound
+        case failed
+    }
+
+    private func queryPathfinderPlaylistPage(
+        entityID: String,
+        offset: Int,
+        limit: Int,
+        sha256Hash: String,
+        token: String
+    ) async -> PathfinderPageResult {
+        guard let url = URL(string: "https://api-partner.spotify.com/pathfinder/v2/query") else {
+            return .failed
+        }
+        let payload: [String: Any] = [
+            "variables": [
+                "uri": "spotify:playlist:\(entityID)",
+                "offset": offset,
+                "limit": limit,
+                "enableWatchFeedEntrypoint": false
+            ],
+            "operationName": "fetchPlaylistContents",
+            "extensions": [
+                "persistedQuery": [
+                    "version": 1,
+                    "sha256Hash": sha256Hash
+                ]
+            ]
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+            return .failed
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = bodyData
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("WebPlayer", forHTTPHeaderField: "app-platform")
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 20
+
+        guard let (data, response) = try? await URLSession.shared.data(for: req),
+              let http = response as? HTTPURLResponse else {
+            return .failed
+        }
+
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let errors = json["errors"] as? [[String: Any]],
+               errors.contains(where: { ($0["message"] as? String)?.localizedCaseInsensitiveContains("PersistedQueryNotFound") == true }) {
+                return .persistedQueryNotFound
+            }
+            guard (200...299).contains(http.statusCode),
+                  let dataObj = json["data"] as? [String: Any],
+                  let playlistV2 = dataObj["playlistV2"] as? [String: Any],
+                  let content = playlistV2["content"] as? [String: Any] else {
+                return .failed
+            }
+
+            let totalCount = content["totalCount"] as? Int
+            let items = (content["items"] as? [[String: Any]]) ?? []
+            let parsed = items.compactMap { parsePathfinderPlaylistItem($0) }
+            return .success(totalCount: totalCount, tracks: parsed, rawItemCount: items.count)
+        }
+        return .failed
+    }
+
+    private func parsePathfinderPlaylistItem(_ entry: [String: Any]) -> SpotifyTrackStub? {
+        guard let itemV2 = entry["itemV2"] as? [String: Any],
+              let data = itemV2["data"] as? [String: Any] else {
+            return nil
+        }
+
+        let typename = (data["__typename"] as? String) ?? (itemV2["__typename"] as? String) ?? ""
+        if typename.contains("LocalTrack") {
+            guard let rawName = data["name"] as? String, !rawName.isEmpty else { return nil }
+            let rawArtist = cleanSpotifySubtitle((data["artistName"] as? String) ?? "")
+            let durMs = ((data["localTrackDuration"] as? [String: Any])?["totalMilliseconds"] as? Double)
+                ?? Double(((data["localTrackDuration"] as? [String: Any])?["totalMilliseconds"] as? Int) ?? 0)
+            let cleanedName = stripDomainTagFromLocalTrack(rawName)
+            if rawArtist.isEmpty {
+                for sep in [" — ", " – ", " - "] {
+                    if let range = cleanedName.range(of: sep) {
+                        let artistPart = String(cleanedName[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let titlePart = String(cleanedName[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !artistPart.isEmpty && !titlePart.isEmpty {
+                            return SpotifyTrackStub(title: titlePart, artist: artistPart, durationSec: durMs / 1000.0)
+                        }
+                    }
+                }
+            }
+            return SpotifyTrackStub(title: cleanedName, artist: rawArtist, durationSec: durMs / 1000.0)
+        }
+
+        guard let tTitle = data["name"] as? String, !tTitle.isEmpty else { return nil }
+        let artistItems = ((data["artists"] as? [String: Any])?["items"] as? [[String: Any]]) ?? []
+        let artists = artistItems
+            .compactMap { ($0["profile"] as? [String: Any])?["name"] as? String }
+            .joined(separator: ", ")
+        let durMs = ((data["trackDuration"] as? [String: Any])?["totalMilliseconds"] as? Double)
+            ?? Double(((data["trackDuration"] as? [String: Any])?["totalMilliseconds"] as? Int) ?? 0)
+        return SpotifyTrackStub(title: tTitle, artist: artists, durationSec: durMs / 1000.0)
+    }
+
+    private func stripDomainTagFromLocalTrack(_ text: String) -> String {
+        let pattern = #"\s*\((?:www\.|[a-z0-9-]+\.(?:ru|com|net|org|me|su|cc))[^)]*\)\s*$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return text
+        }
+        let range = NSRange(text.startIndex..., in: text)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func fetchClientCredentialsToken(clientID: String, clientSecret: String) async -> String? {
@@ -282,20 +535,31 @@ final class SpotifyImportService: Sendable {
         }
 
         // Playlist pagination: limit=100, offset = 0, 100, 200... up to 2000
-        let meta = try await apiGet("https://api.spotify.com/v1/playlists/\(entityID)?fields=name,images,tracks.total")
+        let meta = try await apiGet("https://api.spotify.com/v1/playlists/\(entityID)?fields=name,images")
         let title = (meta["name"] as? String) ?? "Spotify Плейлист"
         let images = (meta["images"] as? [[String: Any]]) ?? []
         let artURL = (images.first?["url"] as? String).flatMap { URL(string: $0) }
 
         var tracks: [SpotifyTrackStub] = []
         var offset = 0
+        var useItemsEndpoint = false
         while tracks.count < maxSpotifyTracks {
             try Task.checkCancellation()
-            let page = try await apiGet("https://api.spotify.com/v1/playlists/\(entityID)/tracks?limit=100&offset=\(offset)&fields=items(track(name,duration_ms,artists(name),is_local)),next,total")
+            let page: [String: Any]
+            if useItemsEndpoint {
+                page = try await apiGet("https://api.spotify.com/v1/playlists/\(entityID)/items?limit=100&offset=\(offset)")
+            } else {
+                do {
+                    page = try await apiGet("https://api.spotify.com/v1/playlists/\(entityID)/tracks?limit=100&offset=\(offset)&fields=items(track(name,duration_ms,artists(name),is_local)),next,total")
+                } catch {
+                    useItemsEndpoint = true
+                    page = try await apiGet("https://api.spotify.com/v1/playlists/\(entityID)/items?limit=100&offset=\(offset)")
+                }
+            }
             let items = (page["items"] as? [[String: Any]]) ?? []
             if items.isEmpty { break }
             for entry in items {
-                guard let track = entry["track"] as? [String: Any],
+                guard let track = (entry["track"] as? [String: Any]) ?? (entry["item"] as? [String: Any]),
                       let tTitle = track["name"] as? String, !tTitle.isEmpty else { continue }
                 let artists = (track["artists"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: ", ")
                 let durMs = (track["duration_ms"] as? Double) ?? Double((track["duration_ms"] as? Int) ?? 0)

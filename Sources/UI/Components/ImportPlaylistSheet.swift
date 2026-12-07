@@ -75,21 +75,9 @@ struct ImportPlaylistSheet: View {
                                 }
                                 .pickerStyle(.segmented)
 
-                                Text("Треки ищутся по названию, артисту и длительности в максимальном качестве.")
+                                Text("Публичные плейлисты загружаются целиком (до 2000 треков). Треки ищутся по названию, артисту и длительности.")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
-
-                                if !hasSpotifyFullCredentials {
-                                    HStack(alignment: .top, spacing: 6) {
-                                        Image(systemName: "info.circle.fill")
-                                            .font(.caption)
-                                            .foregroundStyle(.orange)
-                                        Text("Внимание: без Spotify Client ID/Secret или sp_dc в Настройках доступен только embed-режим (до 100 треков).")
-                                            .font(.caption2)
-                                            .foregroundStyle(.orange)
-                                    }
-                                    .padding(.top, 2)
-                                }
                             }
                             .padding(14)
                             .adaptiveCard()
