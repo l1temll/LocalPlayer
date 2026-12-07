@@ -161,5 +161,6 @@ struct SmartPlaylistDetailView: View {
             .scrollContentBackground(.hidden)
         }
         .navigationBarTitleDisplayMode(.inline)
+        .trackPushedDetail(container)
     }
 }

@@ -137,6 +137,7 @@ struct PlaylistDetailView: View {
             .scrollContentBackground(.hidden)
         }
         .navigationBarTitleDisplayMode(.inline)
+        .trackPushedDetail(container)
         .toolbar {
             if let src = playlist.sourceURL, !src.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {

@@ -187,7 +187,8 @@ final class SoundCloudProvider: RemoteMediaProvider {
 
         var seen = Set<String>()
         var merged: [RemoteTrack] = []
-        for t in artistTracks + searchResult.tracks {
+        // Put SoundCloud's own relevance-ranked track search results FIRST, then append artist tracks
+        for t in searchResult.tracks + artistTracks {
             if seen.insert(t.remoteID).inserted {
                 merged.append(t)
             }
@@ -211,12 +212,15 @@ final class SoundCloudProvider: RemoteMediaProvider {
         }
 
         let normQuery = trimmed.lowercased()
+        let isSingleWord = !normQuery.contains(" ")
         guard let matchedUser = users.first(where: { u in
             let name = ((u["username"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let perm = ((u["permalink"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let trackCount = (u["track_count"] as? Int) ?? 0
-            guard trackCount > 0 else { return false }
-            return name == normQuery || perm == normQuery || name.contains(normQuery) || normQuery.contains(name)
+            guard trackCount > 0, !name.isEmpty else { return false }
+            if name == normQuery || perm == normQuery { return true }
+            if normQuery.count >= 4 && (name.contains(normQuery) || perm.contains(normQuery)) { return true }
+            return isSingleWord && name.count >= 4 && normQuery.contains(name)
         }),
         let userID = matchedUser["id"] as? Int else {
             return []

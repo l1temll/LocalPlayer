@@ -417,6 +417,7 @@ struct SongsCollectionView: View {
         .navigationTitle(title)
         .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
         .searchable(text: $query, prompt: "Найти в разделе")
+        .trackPushedDetail(container)
     }
 }
 
@@ -477,6 +478,7 @@ struct PlaylistsListView: View {
                 }
             }
         }
+        .trackPushedDetail(container)
     }
 }
 
@@ -589,6 +591,7 @@ struct ArtistDetailView: View {
         }
         .navigationTitle(group.name)
         .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+        .trackPushedDetail(container)
     }
 }
 
@@ -738,5 +741,6 @@ struct AlbumDetailView: View {
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+        .trackPushedDetail(container)
     }
 }

@@ -19,6 +19,8 @@ struct SearchView: View {
     @State private var isLoadingMore: Bool = false
     @State private var searchError: String?
     @State private var activeSearchToken = UUID()
+    @State private var debounceTask: Task<Void, Never>?
+    @State private var recentQueries: [String] = UserDefaults.standard.stringArray(forKey: "lp_recent_search_queries_v1") ?? []
 
     private var localMatches: [Track] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -41,10 +43,19 @@ struct SearchView: View {
                             Image(systemName: "magnifyingglass")
                                 .foregroundStyle(.secondary)
                             TextField("Артисты, песни, ссылки...", text: $query)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
                                 .submitLabel(.search)
-                                .onSubmit { performSearch() }
+                                .onSubmit {
+                                    debounceTask?.cancel()
+                                    performSearch(recordHistory: true)
+                                }
+                                .onChange(of: query) { _, newValue in
+                                    scheduleLiveSearch(for: newValue)
+                                }
                             if !query.isEmpty {
                                 Button {
+                                    debounceTask?.cancel()
                                     query = ""
                                     remoteResults = []
                                     nextCursor = nil
@@ -121,6 +132,54 @@ struct SearchView: View {
     private var appleMusicBrowseGrid: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 14) {
+                if !recentQueries.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Недавние запросы")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Очистить") {
+                                recentQueries = []
+                                UserDefaults.standard.removeObject(forKey: "lp_recent_search_queries_v1")
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(theme.accentColor)
+                        }
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(recentQueries, id: \.self) { hist in
+                                    Button {
+                                        query = hist
+                                        performSearch(recordHistory: false)
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "clock.arrow.circlepath")
+                                                .font(.system(size: 11))
+                                            Text(hist)
+                                                .font(.system(size: 13, weight: .medium))
+                                                .lineLimit(1)
+                                        }
+                                        .foregroundStyle(theme.primaryTextColor)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(theme.elevatedColor, in: Capsule())
+                                    }
+                                    .buttonStyle(.pressScale)
+                                }
+                            }
+                        }
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 5).onChanged { v in
+                                if abs(v.translation.width) > abs(v.translation.height) {
+                                    container.suppressTabSwipeBriefly()
+                                }
+                            }
+                        )
+                    }
+                }
+
                 Text("Быстрый доступ")
                     .font(.system(size: 19, weight: .bold))
                     .foregroundStyle(theme.primaryTextColor)
@@ -284,18 +343,53 @@ struct SearchView: View {
                     Spacer(minLength: 8)
 
                     Button {
+                        let saved = container.saveRemoteTrack(remote, playImmediately: false, download: false)
+                        container.addToPlaylistTrack = saved
+                    } label: {
+                        Image(systemName: "plus.circle")
+                            .font(.system(size: 21))
+                            .foregroundStyle(theme.secondaryTextColor)
+                    }
+                    .buttonStyle(.plain)
+
+                    let alreadyOffline = container.tracks.contains {
+                        $0.id == "\(remote.sourceID):\(remote.remoteID)" && $0.isAvailableOffline
+                    }
+                    Button {
                         _ = container.saveRemoteTrack(remote, playImmediately: false, download: true)
                         container.showToast("Добавлено в загрузки")
                     } label: {
-                        Image(systemName: "arrow.down.circle.fill")
+                        Image(systemName: alreadyOffline ? "checkmark.circle.fill" : "arrow.down.circle.fill")
                             .font(.system(size: 22))
-                            .foregroundStyle(theme.accentColor)
+                            .foregroundStyle(alreadyOffline ? theme.offlineGreen : theme.accentColor)
                     }
                     .buttonStyle(.plain)
                 }
                 .contentShape(Rectangle())
                 .onTapGesture {
+                    recordSearchQueryIfNeeded(query)
                     _ = container.saveRemoteTrack(remote, playImmediately: true, download: false)
+                }
+                .contextMenu {
+                    Button {
+                        let saved = container.saveRemoteTrack(remote, playImmediately: false, download: false)
+                        container.addToPlaylistTrack = saved
+                    } label: {
+                        Label("Добавить в плейлист", systemImage: "text.badge.plus")
+                    }
+                    Button {
+                        let saved = container.saveRemoteTrack(remote, playImmediately: false, download: false)
+                        player.enqueueNext(saved)
+                        container.showToast("Играет следующим")
+                    } label: {
+                        Label("Играть следующим", systemImage: "text.line.first.and.arrowtriangle.forward")
+                    }
+                    Button {
+                        _ = container.saveRemoteTrack(remote, playImmediately: false, download: true)
+                        container.showToast("Добавлено в загрузки")
+                    } label: {
+                        Label("Скачать офлайн", systemImage: "arrow.down.circle")
+                    }
                 }
                 .onAppear {
                     if remote.id == remoteResults.last?.id, nextCursor != nil {
@@ -336,7 +430,43 @@ struct SearchView: View {
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 
-    private func performSearch() {
+    private func scheduleLiveSearch(for text: String) {
+        debounceTask?.cancel()
+        let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if q.isEmpty {
+            activeSearchToken = UUID()
+            remoteResults = []
+            nextCursor = nil
+            searchError = nil
+            isSearching = false
+            return
+        }
+        guard scope != .local else { return }
+        if q.lowercased().hasPrefix("http://") || q.lowercased().hasPrefix("https://") {
+            return
+        }
+        guard q.count >= 2 else { return }
+
+        debounceTask = Task {
+            try? await Task.sleep(nanoseconds: 420_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                performSearch(recordHistory: false)
+            }
+        }
+    }
+
+    private func recordSearchQueryIfNeeded(_ raw: String) {
+        let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard q.count >= 2, !q.lowercased().hasPrefix("http") else { return }
+        var updated = recentQueries.filter { $0.caseInsensitiveCompare(q) != .orderedSame }
+        updated.insert(q, at: 0)
+        if updated.count > 6 { updated = Array(updated.prefix(6)) }
+        recentQueries = updated
+        UserDefaults.standard.set(updated, forKey: "lp_recent_search_queries_v1")
+    }
+
+    private func performSearch(recordHistory: Bool = false) {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
 
@@ -345,6 +475,9 @@ struct SearchView: View {
             query = ""
             container.isShowingImportSheet = true
             return
+        }
+        if recordHistory {
+            recordSearchQueryIfNeeded(q)
         }
         guard scope != .local else { return }
 

@@ -79,13 +79,6 @@ struct DownloadsView: View {
                                 }
                                 .padding(.vertical, 4)
                                 .listRowBackground(Color.clear)
-                                .swipeActions(edge: .trailing) {
-                                    Button(role: .destructive) {
-                                        downloads.removeFromQueue(trackID: track.id)
-                                    } label: {
-                                        Label("Отменить", systemImage: "xmark.circle")
-                                    }
-                                }
                             }
                         }
                     }
@@ -107,15 +100,16 @@ struct DownloadsView: View {
                                     Text(track.sourceBadge)
                                         .font(.caption2.weight(.semibold))
                                         .foregroundStyle(.secondary)
-                                }
-                                .listRowBackground(Color.clear)
-                                .swipeActions(edge: .trailing) {
-                                    Button(role: .destructive) {
+                                    Button {
                                         downloads.removeFromQueue(trackID: track.id)
                                     } label: {
-                                        Label("Убрать", systemImage: "trash")
+                                        Image(systemName: "xmark.circle")
+                                            .font(.system(size: 17))
+                                            .foregroundStyle(.secondary)
                                     }
+                                    .buttonStyle(.plain)
                                 }
+                                .listRowBackground(Color.clear)
                             }
                             if queuedTracks.count > 60 {
                                 Text("И ещё \(queuedTracks.count - 60) треков в очереди...")
@@ -148,15 +142,17 @@ struct DownloadsView: View {
                                             .foregroundStyle(theme.accentColor)
                                     }
                                     .buttonStyle(.plain)
-                                }
-                                .listRowBackground(Color.clear)
-                                .swipeActions(edge: .trailing) {
-                                    Button(role: .destructive) {
+
+                                    Button {
                                         downloads.removeFromQueue(trackID: track.id)
                                     } label: {
-                                        Label("Убрать", systemImage: "trash")
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 16))
+                                            .foregroundStyle(theme.dangerColor)
                                     }
+                                    .buttonStyle(.plain)
                                 }
+                                .listRowBackground(Color.clear)
                             }
                         }
                     }

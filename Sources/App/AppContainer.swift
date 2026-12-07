@@ -41,6 +41,19 @@ final class AppContainer: ObservableObject {
     @Published var toastMessage: String?
 
     var suppressTabSwipeUntil: Date = .distantPast
+    private var pushedDetailIDs: Set<UUID> = []
+
+    var isShowingPushedDetail: Bool {
+        !pushedDetailIDs.isEmpty
+    }
+
+    func registerPushedDetail(_ id: UUID) {
+        pushedDetailIDs.insert(id)
+    }
+
+    func unregisterPushedDetail(_ id: UUID) {
+        pushedDetailIDs.remove(id)
+    }
 
     func suppressTabSwipeBriefly(duration: TimeInterval = 0.35) {
         let candidate = Date().addingTimeInterval(duration)
@@ -446,5 +459,26 @@ final class AppContainer: ObservableObject {
         player.removeTrack(id: track.id)
         DatabaseManager.shared.deleteTrack(id: track.id)
         reloadLibrary()
+    }
+}
+
+private struct PushedDetailTrackerModifier: ViewModifier {
+    let container: AppContainer
+    @State private var detailID = UUID()
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                container.registerPushedDetail(detailID)
+            }
+            .onDisappear {
+                container.unregisterPushedDetail(detailID)
+            }
+    }
+}
+
+extension View {
+    func trackPushedDetail(_ container: AppContainer) -> some View {
+        modifier(PushedDetailTrackerModifier(container: container))
     }
 }

@@ -115,7 +115,7 @@ struct RootTabView: View {
         DragGesture(minimumDistance: 16, coordinateSpace: .local)
             .onChanged { value in
                 if tabDragAxis == .undecided {
-                    if Date() < container.suppressTabSwipeUntil {
+                    if container.isShowingPushedDetail || Date() < container.suppressTabSwipeUntil {
                         tabDragAxis = .vertical
                         return
                     }
