@@ -119,6 +119,8 @@ final class AudioPlayerManager: ObservableObject {
     private var isRefillingWave: Bool = false
     private var wasPlayingBeforeInterruption: Bool = false
     private var scFallbackStreamAttemptedKeys: Set<String> = []
+    private var currentLoadIsOfflineHLS: Bool = false
+    private var brokenHLSRecoveredKeys: Set<String> = []
 
     private var trackStartedAt: TimeInterval = 0
     private var accumulatedListenTime: Double = 0
@@ -1230,6 +1232,7 @@ final class AudioPlayerManager: ObservableObject {
         if let relAudio = track.relativeAudioPath {
             let fileURL = StorageManager.shared.resolveAudioURL(relativePath: relAudio)
             if FileManager.default.fileExists(atPath: fileURL.path) {
+                currentLoadIsOfflineHLS = false
                 let fmt = track.format.isEmpty ? fileURL.pathExtension.uppercased() : track.format
                 if shouldUseEffectsEngine(for: track) {
                     activePlayer.pause()
@@ -1282,9 +1285,12 @@ final class AudioPlayerManager: ObservableObject {
                 }
             }
             playbackBadge = track.format.isEmpty ? "Офлайн • HLS" : "Офлайн • \(track.format)"
+            currentLoadIsOfflineHLS = true
             attachAndPlay(asset: AVURLAsset(url: resolved.url), track: track, autoPlay: autoPlay)
             return
         }
+
+        currentLoadIsOfflineHLS = false
 
         // 3. Instant pickup from 4-track pre-warmed cache
         if let cached = validPrefetchedEntry(for: track.id) {
@@ -1502,6 +1508,9 @@ final class AudioPlayerManager: ObservableObject {
                 guard let self = self, !self.isUsingEffectsEngine else { return }
                 if st == .failed {
                     self.isLoadingStream = false
+                    if self.recoverFromBrokenOfflineHLSIfNeeded() {
+                        return
+                    }
                     if !self.trySoundCloudFallbackAfterItemFailure() {
                         self.handlePlaybackFailure(message: errMsg ?? "Не удалось загрузить аудиопоток")
                     }
@@ -1536,10 +1545,42 @@ final class AudioPlayerManager: ObservableObject {
             let err = notif.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
             Task { @MainActor [weak self] in
                 guard let self = self, !self.isUsingEffectsEngine else { return }
+                if self.recoverFromBrokenOfflineHLSIfNeeded() {
+                    return
+                }
                 if !self.trySoundCloudFallbackAfterItemFailure() {
                     self.handlePlaybackFailure(message: err?.localizedDescription ?? "Ошибка воспроизведения")
                 }
             }
+        }
+    }
+
+    private func recoverFromBrokenOfflineHLSIfNeeded() -> Bool {
+        guard currentLoadIsOfflineHLS, let track = currentTrack else { return false }
+        currentLoadIsOfflineHLS = false
+
+        let key = "\(queueGeneration.uuidString)::\(track.id)"
+        guard !brokenHLSRecoveredKeys.contains(key) else { return false }
+        brokenHLSRecoveredKeys.insert(key)
+
+        // Remove broken .movpkg bookmark and reset download state
+        StorageManager.shared.deleteAudio(for: track)
+        DatabaseManager.shared.updateDownloadState(trackID: track.id, state: .notDownloaded, clearMediaPaths: true)
+        var cleanedTrack = track
+        cleanedTrack.relativeAudioPath = nil
+        cleanedTrack.hlsBookmarkData = nil
+        cleanedTrack.hlsRelativePath = nil
+        cleanedTrack.downloadState = .notDownloaded
+        queueItems[currentIndex].track = cleanedTrack
+        onLibraryDiscoveredTracks?()
+
+        if NetworkMonitor.shared.isConnected && cleanedTrack.canStream {
+            DownloadManager.shared.enqueue([cleanedTrack])
+            loadAndPlayCurrent(autoPlay: true)
+            return true
+        } else {
+            handlePlaybackFailure(message: "Повреждённый HLS-кэш — перекачается при сети")
+            return true
         }
     }
 

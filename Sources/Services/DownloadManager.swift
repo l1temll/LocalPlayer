@@ -428,6 +428,27 @@ final class DownloadManager: ObservableObject {
         }
     }
 
+    @discardableResult
+    func requeueLegacyHLSTracks() -> Int {
+        let legacy = DatabaseManager.shared.fetchAllTracks().filter {
+            ($0.hlsBookmarkData != nil || $0.hlsRelativePath != nil) && $0.relativeAudioPath == nil
+        }
+        guard !legacy.isEmpty else { return 0 }
+        for t in legacy {
+            StorageManager.shared.deleteAudio(for: t)
+            cancelledIDs.remove(t.id)
+            retryCounts.removeValue(forKey: t.id)
+            inProcessFallbackIDs.remove(t.id)
+            scFallbackTriedIDs.remove(t.id)
+            retryWaitTasks.removeValue(forKey: t.id)?.cancel()
+            DatabaseManager.shared.updateDownloadState(trackID: t.id, state: .queued, clearMediaPaths: true)
+        }
+        onBatchLibraryChanged?()
+        isPaused = false
+        pumpQueue()
+        return legacy.count
+    }
+
     func pauseAll() {
         isPaused = true
         let activeIDs = Array(Set(Array(activeTasks.keys) + Array(resolvingTasks.keys) + Array(inProcessTasks.keys)))
@@ -722,29 +743,14 @@ final class DownloadManager: ObservableObject {
             task.resume()
 
         case .remoteHLS(let url, let headers, _):
-            let avAsset = AVURLAsset(
+            startInProcessHLSAssembly(
+                track: track,
                 url: url,
-                options: [
-                    "AVURLAssetHTTPHeaderFieldsKey": headers,
-                    AVURLAssetAllowsCellularAccessKey: !wifiOnly
-                ]
+                headers: headers,
+                dlQuality: dlQuality,
+                bitrateKbps: asset.bitrateKbps,
+                kbpsTag: kbpsTag
             )
-            let targetBitrate = (track.sourceID == "youtube")
-                ? min(dlQuality.targetHLSBitrateBps, 256_000)
-                : dlQuality.targetHLSBitrateBps
-            let dlOptions: [String: Any] = [AVAssetDownloadTaskMinimumRequiredMediaBitrateKey: targetBitrate]
-            guard let task = hlsSession.makeAssetDownloadTask(
-                asset: avAsset,
-                assetTitle: track.title,
-                assetArtworkData: nil,
-                options: dlOptions
-            ) else {
-                failDownload(trackID: track.id, reason: "Не удалось создать HLS-задачу")
-                return
-            }
-            task.taskDescription = kbpsTag.isEmpty ? "\(track.id)|hls" : "\(track.id)|hls|\(kbpsTag)"
-            activeTasks[track.id] = task
-            task.resume()
 
         case .localFile, .localHLSBookmark:
             DatabaseManager.shared.updateDownloadState(trackID: track.id, state: .downloaded)
@@ -1094,6 +1100,236 @@ final class DownloadManager: ObservableObject {
         }
 
         return offset > 0 ? .success(offset) : .failed(nil, "Пустой файл")
+    }
+
+    private func startAppleHLSDownloadTask(
+        track: Track,
+        url: URL,
+        headers: [String: String],
+        dlQuality: AudioQualityTier,
+        kbpsTag: String
+    ) {
+        let avAsset = AVURLAsset(
+            url: url,
+            options: [
+                "AVURLAssetHTTPHeaderFieldsKey": headers,
+                AVURLAssetAllowsCellularAccessKey: !wifiOnly
+            ]
+        )
+        let targetBitrate = (track.sourceID == "youtube")
+            ? min(dlQuality.targetHLSBitrateBps, 256_000)
+            : dlQuality.targetHLSBitrateBps
+        let dlOptions: [String: Any] = [AVAssetDownloadTaskMinimumRequiredMediaBitrateKey: targetBitrate]
+        guard let task = hlsSession.makeAssetDownloadTask(
+            asset: avAsset,
+            assetTitle: track.title,
+            assetArtworkData: nil,
+            options: dlOptions
+        ) else {
+            failDownload(trackID: track.id, reason: "Не удалось создать HLS-задачу")
+            return
+        }
+        task.taskDescription = kbpsTag.isEmpty ? "\(track.id)|hls" : "\(track.id)|hls|\(kbpsTag)"
+        activeTasks[track.id] = task
+        task.resume()
+    }
+
+    private func startInProcessHLSAssembly(
+        track: Track,
+        url: URL,
+        headers: [String: String],
+        dlQuality: AudioQualityTier,
+        bitrateKbps: Int?,
+        kbpsTag: String
+    ) {
+        let trackID = track.id
+        inProcessTasks[trackID]?.cancel()
+        let wifiRequired = wifiOnly
+
+        let task = Task { [weak self] in
+            let config = URLSessionConfiguration.default
+            config.allowsCellularAccess = !wifiRequired
+            config.timeoutIntervalForRequest = 25
+            let session = URLSession(configuration: config)
+            defer { session.invalidateAndCancel() }
+
+            func fetchText(_ targetURL: URL) async throws -> (String, Int) {
+                var req = URLRequest(url: targetURL)
+                req.allowsCellularAccess = !wifiRequired
+                for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+                let (data, resp) = try await session.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
+                guard (200...299).contains(code) else {
+                    throw ProviderError.httpStatus(code, "HLS HTTP \(code)")
+                }
+                return (String(decoding: data, as: UTF8.self), code)
+            }
+
+            do {
+                let (rootText, _) = try await fetchText(url)
+                var mediaURL = url
+                var mediaText = rootText
+
+                if rootText.contains("#EXT-X-STREAM-INF") {
+                    let lines = rootText.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+                    var variants: [(bw: Int, url: URL)] = []
+                    for (idx, line) in lines.enumerated() where line.hasPrefix("#EXT-X-STREAM-INF") {
+                        var bw = 128_000
+                        if let r = line.range(of: #"BANDWIDTH=(\d+)"#, options: .regularExpression) {
+                            let num = line[r].replacingOccurrences(of: "BANDWIDTH=", with: "")
+                            bw = Int(num) ?? 128_000
+                        }
+                        if idx + 1 < lines.count {
+                            let next = lines[idx + 1]
+                            if !next.isEmpty && !next.hasPrefix("#"),
+                               let resolved = URL(string: next, relativeTo: url)?.absoluteURL {
+                                variants.append((bw, resolved))
+                            }
+                        }
+                    }
+                    if let best = variants.sorted(by: { lhs, rhs in
+                        switch dlQuality {
+                        case .maximum: return lhs.bw > rhs.bw
+                        case .high, .standard:
+                            return abs(lhs.bw - dlQuality.targetHLSBitrateBps) < abs(rhs.bw - dlQuality.targetHLSBitrateBps)
+                        }
+                    }).first {
+                        mediaURL = best.url
+                        (mediaText, _) = try await fetchText(best.url)
+                    }
+                }
+
+                let mediaLines = mediaText.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+                var initURL: URL?
+                var segmentURLs: [URL] = []
+
+                for line in mediaLines where !line.isEmpty {
+                    if line.hasPrefix("#EXT-X-MAP:") {
+                        if let rx = try? NSRegularExpression(pattern: #"URI="([^"]+)""#),
+                           let m = rx.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+                           let r = Range(m.range(at: 1), in: line),
+                           let u = URL(string: String(line[r]), relativeTo: mediaURL)?.absoluteURL {
+                            initURL = u
+                        }
+                    } else if !line.hasPrefix("#") {
+                        if let u = URL(string: line, relativeTo: mediaURL)?.absoluteURL {
+                            segmentURLs.append(u)
+                        }
+                    }
+                }
+
+                guard !segmentURLs.isEmpty else {
+                    await MainActor.run {
+                        guard let self = self else { return }
+                        self.inProcessTasks.removeValue(forKey: trackID)
+                        self.startAppleHLSDownloadTask(track: track, url: url, headers: headers, dlQuality: dlQuality, kbpsTag: kbpsTag)
+                    }
+                    return
+                }
+
+                let tempURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("hls_asm_\(UUID().uuidString).m4a")
+                defer { try? FileManager.default.removeItem(at: tempURL) }
+                FileManager.default.createFile(atPath: tempURL.path, contents: nil)
+                let handle = try FileHandle(forWritingTo: tempURL)
+
+                var totalWritten: Int64 = 0
+                var fallbackToAppleHLS = false
+
+                do {
+                    if let initU = initURL {
+                        var req = URLRequest(url: initU)
+                        req.allowsCellularAccess = !wifiRequired
+                        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+                        let (initData, initResp) = try await session.data(for: req)
+                        if let http = initResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                            throw ProviderError.httpStatus(http.statusCode, "HLS init HTTP \(http.statusCode)")
+                        }
+                        try handle.write(contentsOf: initData)
+                        totalWritten += Int64(initData.count)
+                    }
+
+                    let totalSegs = max(segmentURLs.count, 1)
+                    for (idx, segURL) in segmentURLs.enumerated() {
+                        try Task.checkCancellation()
+                        var req = URLRequest(url: segURL)
+                        req.allowsCellularAccess = !wifiRequired
+                        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+                        let (segData, segResp) = try await session.data(for: req)
+                        if let http = segResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                            throw ProviderError.httpStatus(http.statusCode, "HLS segment HTTP \(http.statusCode)")
+                        }
+                        if idx == 0 && initURL == nil, let first = segData.first, first == 0x47 {
+                            // MPEG-TS segments require AVAssetDownloadTask
+                            fallbackToAppleHLS = true
+                            break
+                        }
+                        try handle.write(contentsOf: segData)
+                        totalWritten += Int64(segData.count)
+
+                        let ratio = min(max(Double(idx + 1) / Double(totalSegs), 0.05), 0.99)
+                        await MainActor.run {
+                            guard let self = self, !self.cancelledIDs.contains(trackID) else { return }
+                            self.activeProgress[trackID] = ratio
+                        }
+                    }
+                    try handle.close()
+                } catch {
+                    try? handle.close()
+                    throw error
+                }
+
+                if fallbackToAppleHLS {
+                    await MainActor.run {
+                        guard let self = self else { return }
+                        self.inProcessTasks.removeValue(forKey: trackID)
+                        self.startAppleHLSDownloadTask(track: track, url: url, headers: headers, dlQuality: dlQuality, kbpsTag: kbpsTag)
+                    }
+                    return
+                }
+
+                guard totalWritten >= 4096,
+                      let validatedExt = StorageManager.shared.validateAudioFileHeader(at: tempURL, expectedExtension: initURL != nil ? "m4a" : "mp3") else {
+                    await MainActor.run {
+                        guard let self = self else { return }
+                        self.inProcessTasks.removeValue(forKey: trackID)
+                        self.startAppleHLSDownloadTask(track: track, url: url, headers: headers, dlQuality: dlQuality, kbpsTag: kbpsTag)
+                    }
+                    return
+                }
+
+                let saved = try StorageManager.shared.saveAudioFile(from: tempURL, preferredExtension: validatedExt)
+                let label = bitrateKbps.map { "\(validatedExt.uppercased()) \($0)k" } ?? validatedExt.uppercased()
+                await MainActor.run {
+                    guard let self = self else { return }
+                    self.inProcessTasks.removeValue(forKey: trackID)
+                    self.completeDirectDownload(trackID: trackID, relativePath: saved.relativePath, fileSize: saved.fileSize, format: label)
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    self?.inProcessTasks.removeValue(forKey: trackID)
+                }
+            } catch let err as ProviderError {
+                let code: Int?
+                if case .httpStatus(let statusCode, _) = err {
+                    code = statusCode
+                } else {
+                    code = nil
+                }
+                await MainActor.run {
+                    guard let self = self else { return }
+                    self.inProcessTasks.removeValue(forKey: trackID)
+                    self.handleDownloadFailure(trackID: trackID, reason: err.localizedDescription, statusCode: code)
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self = self else { return }
+                    self.inProcessTasks.removeValue(forKey: trackID)
+                    self.handleDownloadFailure(trackID: trackID, reason: error.localizedDescription, statusCode: nil)
+                }
+            }
+        }
+        inProcessTasks[trackID] = task
     }
 
     private func failDownload(trackID: String, reason: String) {

@@ -248,6 +248,25 @@ struct DownloadsView: View {
                     .buttonStyle(.plain)
                 }
             }
+
+            let legacyHLSCount = container.tracks.filter {
+                ($0.hlsBookmarkData != nil || $0.hlsRelativePath != nil) && $0.relativeAudioPath == nil
+            }.count
+            if legacyHLSCount > 0 {
+                Button {
+                    let count = downloads.requeueLegacyHLSTracks()
+                    container.showToast("Поставлено в перекачку в M4A: \(count)")
+                } label: {
+                    Label("Перекачать устаревшие HLS в M4A (\(legacyHLSCount))", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(theme.accentColor.opacity(0.16))
+                        .foregroundStyle(theme.accentColor)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
         }
         .padding(16)
         .adaptiveCard()
