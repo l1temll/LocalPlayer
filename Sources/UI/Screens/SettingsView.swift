@@ -144,6 +144,8 @@ struct SettingsView: View {
                 Section("Загрузки и «Моя волна»") {
                     Toggle("Скачивать только по Wi-Fi", isOn: $downloads.wifiOnly)
 
+                    Toggle("Качать при выключенном экране", isOn: $downloads.backgroundDownloadKeepAlive)
+
                     Stepper(value: $downloads.maxConcurrentDownloads, in: 1...4) {
                         HStack {
                             Text("Параллельных загрузок")

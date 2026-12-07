@@ -171,6 +171,7 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func activateAudioSession() {
+        DownloadManager.shared.stopBackgroundAudioKeepAlive(deactivateSession: false)
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [])

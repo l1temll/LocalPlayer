@@ -200,6 +200,10 @@ struct DownloadsView: View {
             ProgressView(value: ratio)
                 .tint(theme.offlineGreen)
 
+            Toggle("Качать при выключенном экране", isOn: $downloads.backgroundDownloadKeepAlive)
+                .font(.subheadline.weight(.medium))
+                .tint(theme.accentColor)
+
             HStack(spacing: 10) {
                 Button {
                     if downloads.isPaused {

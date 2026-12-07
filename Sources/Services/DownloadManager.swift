@@ -215,6 +215,13 @@ final class DownloadManager: ObservableObject {
         }
     }
 
+    @Published var backgroundDownloadKeepAlive: Bool {
+        didSet {
+            UserDefaults.standard.set(backgroundDownloadKeepAlive, forKey: "lp_bg_download_keepalive")
+            syncBackgroundKeepAliveState()
+        }
+    }
+
     var onTrackUpdated: ((String) -> Void)?
     var onBatchLibraryChanged: (() -> Void)?
 
@@ -237,14 +244,124 @@ final class DownloadManager: ObservableObject {
     private var bgCompletionTimeouts: [String: Task<Void, Never>] = [:]
     private var pendingBgSessionIDs: Set<String> = []
     private var resolveBgTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var silentKeepAlivePlayer: AVAudioPlayer?
+    private var isSilentKeepAliveRunning: Bool = false
 
     private init() {
         self.wifiOnly = UserDefaults.standard.object(forKey: "lp_wifi_only") as? Bool ?? false
         let storedConcurrency = UserDefaults.standard.integer(forKey: "lp_max_concurrent")
         self.maxConcurrentDownloads = (1...4).contains(storedConcurrency) ? storedConcurrency : 3
+        if UserDefaults.standard.object(forKey: "lp_bg_download_keepalive") != nil {
+            self.backgroundDownloadKeepAlive = UserDefaults.standard.bool(forKey: "lp_bg_download_keepalive")
+        } else {
+            self.backgroundDownloadKeepAlive = true
+        }
 
         setupSessions()
         observeNetworkChanges()
+        observeLifecycleForBackgroundDownloads()
+    }
+
+    private func observeLifecycleForBackgroundDownloads() {
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncBackgroundKeepAliveState()
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.stopBackgroundAudioKeepAlive(deactivateSession: false)
+            }
+        }
+    }
+
+    func stopBackgroundAudioKeepAlive(deactivateSession: Bool = true) {
+        if let sp = silentKeepAlivePlayer {
+            sp.stop()
+            silentKeepAlivePlayer = nil
+        }
+        let wasRunning = isSilentKeepAliveRunning
+        isSilentKeepAliveRunning = false
+        if deactivateSession && wasRunning && !AudioPlayerManager.shared.isPlaying {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    func syncBackgroundKeepAliveState() {
+        let hasActiveWork = !activeTasks.isEmpty || !resolvingTasks.isEmpty || !inProcessTasks.isEmpty || !retryWaitTasks.isEmpty
+        let hasQueued = !DatabaseManager.shared.fetchTracks(byDownloadStates: [.queued]).isEmpty
+        let isBackground = UIApplication.shared.applicationState != .active
+        let playerPlaying = AudioPlayerManager.shared.isPlaying
+
+        let shouldKeepAlive = backgroundDownloadKeepAlive && !isPaused && isBackground && (hasActiveWork || hasQueued) && !playerPlaying
+
+        if shouldKeepAlive {
+            guard !isSilentKeepAliveRunning else { return }
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try session.setActive(true)
+                let player = try AVAudioPlayer(data: Self.makeSilentWAVData(), fileTypeHint: AVFileType.wav.rawValue)
+                player.numberOfLoops = -1
+                player.volume = 0.0
+                player.prepareToPlay()
+                if player.play() {
+                    silentKeepAlivePlayer = player
+                    isSilentKeepAliveRunning = true
+                    beginResolveBackgroundTaskIfNeeded()
+                }
+            } catch {
+                isSilentKeepAliveRunning = false
+            }
+        } else if isSilentKeepAliveRunning {
+            stopBackgroundAudioKeepAlive(deactivateSession: true)
+        }
+    }
+
+    private static func makeSilentWAVData() -> Data {
+        let sampleRate: UInt32 = 8000
+        let channels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let dataBytes: UInt32 = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
+        let chunkSize: UInt32 = 36 + dataBytes
+        let byteRate: UInt32 = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
+        let blockAlign: UInt16 = channels * (bitsPerSample / 8)
+
+        var d = Data(capacity: Int(44 + dataBytes))
+        d.append(contentsOf: "RIFF".utf8)
+        var le = chunkSize.littleEndian
+        d.append(Data(bytes: &le, count: 4))
+        d.append(contentsOf: "WAVEfmt ".utf8)
+        var fmtSize: UInt32 = 16
+        var fmtSizeLE = fmtSize.littleEndian
+        d.append(Data(bytes: &fmtSizeLE, count: 4))
+        var audioFmt: UInt16 = 1
+        var audioFmtLE = audioFmt.littleEndian
+        d.append(Data(bytes: &audioFmtLE, count: 2))
+        var chLE = channels.littleEndian
+        d.append(Data(bytes: &chLE, count: 2))
+        var srLE = sampleRate.littleEndian
+        d.append(Data(bytes: &srLE, count: 4))
+        var brLE = byteRate.littleEndian
+        d.append(Data(bytes: &brLE, count: 4))
+        var baLE = blockAlign.littleEndian
+        d.append(Data(bytes: &baLE, count: 2))
+        var bpsLE = bitsPerSample.littleEndian
+        d.append(Data(bytes: &bpsLE, count: 2))
+        d.append(contentsOf: "data".utf8)
+        var dbLE = dataBytes.littleEndian
+        d.append(Data(bytes: &dbLE, count: 4))
+        d.append(Data(count: Int(dataBytes)))
+        return d
     }
 
     private func observeNetworkChanges() {
@@ -509,6 +626,7 @@ final class DownloadManager: ObservableObject {
 
         DatabaseManager.shared.bulkTransitionDownloadState(from: [.queued, .downloading], to: .notDownloaded, clearError: true)
         flushPendingBackgroundCompletionsIfReady()
+        syncBackgroundKeepAliveState()
         onBatchLibraryChanged?()
     }
 
@@ -531,6 +649,7 @@ final class DownloadManager: ObservableObject {
         inProcessFallbackIDs.remove(trackID)
         scFallbackTriedIDs.remove(trackID)
         flushPendingBackgroundCompletionsIfReady()
+        syncBackgroundKeepAliveState()
     }
 
     func reconcileActiveBackgroundTasks() async -> Set<String> {
@@ -562,6 +681,7 @@ final class DownloadManager: ObservableObject {
     }
 
     func pumpQueue() {
+        defer { syncBackgroundKeepAliveState() }
         guard !isPaused else { return }
         guard NetworkMonitor.shared.hasInitialPath else { return }
 
