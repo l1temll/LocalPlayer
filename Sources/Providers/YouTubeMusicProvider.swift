@@ -236,29 +236,55 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
 
     func resetSessionCaches() async {
         await sessionStore.resetCaches()
+        await YouTubePoTokenService.shared.invalidate()
     }
 
     func invalidateSessionAfterStream403() async {
         await sessionStore.invalidateVisitorData()
+        await YouTubePoTokenService.shared.invalidate()
     }
 
-    private func probeStreamURL(_ url: URL, headers: [String: String]) async -> Bool {
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        for (k, v) in headers {
-            req.setValue(v, forHTTPHeaderField: k)
-        }
-        req.timeoutInterval = 8
-        do {
-            let (_, response) = try await URLSession.shared.data(for: req)
-            guard let http = response as? HTTPURLResponse else { return false }
-            guard http.statusCode == 200 || http.statusCode == 206 else { return false }
+    private func probeStreamURL(_ url: URL, headers: [String: String], contentLength: Int64? = nil) async -> Bool {
+        func fetchByte(range: String) async -> (status: Int, totalSize: Int64?, isHTML: Bool)? {
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.setValue(range, forHTTPHeaderField: "Range")
+            for (k, v) in headers {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+            req.timeoutInterval = 8
+            guard let (_, response) = try? await URLSession.shared.data(for: req),
+                  let http = response as? HTTPURLResponse else {
+                return nil
+            }
             let mime = (http.mimeType ?? "").lowercased()
-            return !mime.contains("text/html")
-        } catch {
+            var totalSize: Int64?
+            if let cr = http.value(forHTTPHeaderField: "Content-Range"),
+               let slash = cr.lastIndex(of: "/"),
+               let parsed = Int64(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)) {
+                totalSize = parsed
+            }
+            return (http.statusCode, totalSize, mime.contains("text/html"))
+        }
+
+        guard let head = await fetchByte(range: "bytes=0-0"),
+              (head.status == 200 || head.status == 206),
+              !head.isHTML else {
             return false
         }
+
+        // YouTube BotGuard epbp=1 often returns 206 for the first ~1 MB and 403 beyond 1 MB.
+        // Probe past 1.15 MB whenever the track is larger than ~1.2 MB so 403 traps are caught immediately.
+        let knownLength = contentLength ?? head.totalSize
+        if let len = knownLength, len > 1_200_000 {
+            let tailProbeOffset = min(len - 1, 1_150_000)
+            guard let mid = await fetchByte(range: "bytes=\(tailProbeOffset)-\(tailProbeOffset)"),
+                  (mid.status == 200 || mid.status == 206),
+                  !mid.isHTML else {
+                return false
+            }
+        }
+        return true
     }
 
     func canHandle(url: URL) -> Bool {
@@ -271,6 +297,7 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
         case "WEB_REMIX": return "67"
         case "IOS": return "5"
         case "ANDROID_VR": return "28"
+        case "MWEB": return "2"
         case "TVHTML5_SIMPLY_EMBEDDED_PLAYER": return "85"
         default: return nil
         }
@@ -284,13 +311,16 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
         extraClientFields: [String: Any] = [:],
         userAgent: String? = nil,
         sendWebCookie: Bool = false,
+        poTokenOverride: String? = nil,
+        visitorDataOverride: String? = nil,
         body: [String: Any]
     ) async throws -> [String: Any] {
         guard let url = URL(string: "\(host)/youtubei/v1/\(endpoint)?prettyPrint=false") else {
             throw ProviderError.invalidURL
         }
         let resolvedVersion = clientVersion ?? webRemixVersion
-        let visitorData = await sessionStore.getVisitorData(webRemixVersion: webRemixVersion, region: regionCode)
+        let fetchedVD = await sessionStore.getVisitorData(webRemixVersion: webRemixVersion, region: regionCode)
+        let visitorData = (visitorDataOverride?.isEmpty == false) ? visitorDataOverride : fetchedVD
 
         var clientObj: [String: Any] = [
             "clientName": clientName,
@@ -308,7 +338,8 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
         var payload = body
         payload["context"] = ["client": clientObj]
 
-        if let poToken = ProviderRegistry.shared.remoteConfig.youtubePoToken, !poToken.isEmpty {
+        let resolvedPoToken = (poTokenOverride?.isEmpty == false) ? poTokenOverride : ProviderRegistry.shared.remoteConfig.youtubePoToken
+        if let poToken = resolvedPoToken, !poToken.isEmpty {
             payload["serviceIntegrityDimensions"] = ["poToken": poToken]
         }
 
@@ -505,6 +536,19 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
         let tvUA = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
         return [
             PlayerClientSpec(
+                name: "IOS",
+                version: iosClientVersion,
+                extraFields: [
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "osName": "iPhone",
+                    "osVersion": "18.5.0.22F76"
+                ],
+                userAgent: iosUserAgent,
+                sendWebCookie: false,
+                extraBody: [:]
+            ),
+            PlayerClientSpec(
                 name: "ANDROID_VR",
                 version: androidVRVersion,
                 extraFields: [
@@ -515,19 +559,6 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
                     "androidSdkVersion": 32
                 ],
                 userAgent: vrUA,
-                sendWebCookie: false,
-                extraBody: [:]
-            ),
-            PlayerClientSpec(
-                name: "IOS",
-                version: iosClientVersion,
-                extraFields: [
-                    "deviceMake": "Apple",
-                    "deviceModel": "iPhone16,2",
-                    "osName": "iPhone",
-                    "osVersion": "18.5.0.22F76"
-                ],
-                userAgent: iosUserAgent,
                 sendWebCookie: false,
                 extraBody: [:]
             ),
@@ -544,6 +575,25 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
         ]
     }
 
+    private func appendPoTokenIfNeeded(_ url: URL, poToken: String?) -> URL {
+        guard let pot = poToken, !pot.isEmpty else { return url }
+        guard !(url.query ?? "").contains("pot="),
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+        var items = comps.queryItems ?? []
+        items.append(URLQueryItem(name: "pot", value: pot))
+        comps.queryItems = items
+        return comps.url ?? url
+    }
+
+    private func parseContentLength(_ fmt: [String: Any]) -> Int64? {
+        if let n = fmt["contentLength"] as? Int64 { return n }
+        if let n = fmt["contentLength"] as? Int { return Int64(n) }
+        if let s = fmt["contentLength"] as? String { return Int64(s) }
+        return nil
+    }
+
     func resolvePlaybackAsset(trackID: String, remoteURL: URL?) async throws -> PlaybackAsset {
         try await resolvePlaybackAsset(
             trackID: trackID,
@@ -556,6 +606,7 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
         var lastReason: String = "Не найден совместимый с iOS формат (M4A/HLS)"
         var fallbackHLS: PlaybackAsset?
         var fallbackMuxed: PlaybackAsset?
+        var sawAny403 = false
 
         func audioQualityRank(_ fmt: [String: Any]) -> Int {
             let q = ((fmt["audioQuality"] as? String) ?? "").uppercased()
@@ -565,127 +616,171 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
             return 0
         }
 
-        for spec in playerClientSpecs() {
-            try Task.checkCancellation()
-            var payload: [String: Any] = [
-                "videoId": trackID,
-                "contentCheckOk": true,
-                "racyCheckOk": true
-            ]
-            for (k, v) in spec.extraBody {
-                payload[k] = v
-            }
-
-            let json: [String: Any]
-            do {
-                json = try await innertubePost(
-                    endpoint: "player",
-                    host: "https://youtubei.googleapis.com",
-                    clientName: spec.name,
-                    clientVersion: spec.version,
-                    extraClientFields: spec.extraFields,
-                    userAgent: spec.userAgent,
-                    sendWebCookie: spec.sendWebCookie,
-                    body: payload
-                )
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                lastReason = error.localizedDescription
-                continue
-            }
-
-            let playability = json["playabilityStatus"] as? [String: Any]
-            let status = (playability?["status"] as? String) ?? ""
-            if status != "OK" && status != "" {
-                if let reason = playability?["reason"] as? String, !reason.isEmpty {
-                    lastReason = reason
-                }
-            }
-
-            guard let streamingData = json["streamingData"] as? [String: Any] else {
-                continue
-            }
-
-            var headers = ["User-Agent": spec.userAgent]
-            if spec.sendWebCookie, let cookie = ProviderRegistry.shared.remoteConfig.youtubeCookie, !cookie.isEmpty {
-                headers["Cookie"] = cookie
-            }
-
-            let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] ?? []
-            let mp4Candidates = adaptive
-                .filter { isCompatibleMP4Audio($0) }
-                .sorted { lhs, rhs in
-                    let lDefault = isDefaultAudioTrack(lhs)
-                    let rDefault = isDefaultAudioTrack(rhs)
-                    if lDefault != rDefault { return lDefault }
-
-                    let lDrc = isDrcTrack(lhs)
-                    let rDrc = isDrcTrack(rhs)
-                    if lDrc != rDrc { return !lDrc }
-
-                    let lb = lhs["bitrate"] as? Int ?? 0
-                    let rb = rhs["bitrate"] as? Int ?? 0
-                    let l140 = (lhs["itag"] as? Int) == 140
-                    let r140 = (rhs["itag"] as? Int) == 140
-
-                    switch preferredQuality {
-                    case .standard:
-                        let lTarget = abs(lb - 70_000)
-                        let rTarget = abs(rb - 70_000)
-                        if lTarget != rTarget { return lTarget < rTarget }
-                    case .high, .maximum:
-                        if l140 != r140 { return l140 }
-                        let lq = audioQualityRank(lhs)
-                        let rq = audioQualityRank(rhs)
-                        if lq != rq { return lq > rq }
-                        if lb != rb { return lb > rb }
-                    }
-
-                    let lsr = Int(lhs["audioSampleRate"] as? String ?? "") ?? 0
-                    let rsr = Int(rhs["audioSampleRate"] as? String ?? "") ?? 0
-                    return lsr > rsr
+        func tryResolveWithSpecs(_ specs: [PlayerClientSpec], poToken: String?, visitorData: String?) async throws -> PlaybackAsset? {
+            for spec in specs {
+                try Task.checkCancellation()
+                var payload: [String: Any] = [
+                    "videoId": trackID,
+                    "contentCheckOk": true,
+                    "racyCheckOk": true
+                ]
+                for (k, v) in spec.extraBody {
+                    payload[k] = v
                 }
 
-            var sawProbeFailure = false
-            for fmt in mp4Candidates {
-                if let streamURL = await resolveFormatURL(fmt) {
-                    if await probeStreamURL(streamURL, headers: headers) {
-                        let bps = fmt["bitrate"] as? Int
-                        let kbps = bps.map { max(1, $0 / 1000) }
-                        return PlaybackAsset(kind: .remoteDirect(url: streamURL, headers: headers, format: "M4A"), bitrateKbps: kbps)
-                    } else {
-                        sawProbeFailure = true
+                let json: [String: Any]
+                do {
+                    json = try await innertubePost(
+                        endpoint: "player",
+                        host: "https://youtubei.googleapis.com",
+                        clientName: spec.name,
+                        clientVersion: spec.version,
+                        extraClientFields: spec.extraFields,
+                        userAgent: spec.userAgent,
+                        sendWebCookie: spec.sendWebCookie,
+                        poTokenOverride: poToken,
+                        visitorDataOverride: visitorData,
+                        body: payload
+                    )
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    lastReason = error.localizedDescription
+                    continue
+                }
+
+                let playability = json["playabilityStatus"] as? [String: Any]
+                let status = (playability?["status"] as? String) ?? ""
+                if status != "OK" && status != "" {
+                    if let reason = playability?["reason"] as? String, !reason.isEmpty {
+                        lastReason = reason
                     }
                 }
-            }
 
-            if fallbackHLS == nil,
-               let hlsStr = streamingData["hlsManifestUrl"] as? String,
-               let hlsURL = URL(string: hlsStr),
-               await probeStreamURL(hlsURL, headers: headers) {
-                fallbackHLS = PlaybackAsset(kind: .remoteHLS(url: hlsURL, headers: headers, format: "HLS"), bitrateKbps: nil)
-            }
+                guard let streamingData = json["streamingData"] as? [String: Any] else {
+                    continue
+                }
 
-            if fallbackMuxed == nil {
-                let formats = streamingData["formats"] as? [[String: Any]] ?? []
-                for fmt in formats where ((fmt["mimeType"] as? String) ?? "").lowercased().contains("mp4") {
-                    if let streamURL = await resolveFormatURL(fmt),
-                       await probeStreamURL(streamURL, headers: headers) {
-                        fallbackMuxed = PlaybackAsset(kind: .remoteDirect(url: streamURL, headers: headers, format: "MP4"), bitrateKbps: nil)
-                        break
+                var headers = ["User-Agent": spec.userAgent]
+                if spec.sendWebCookie, let cookie = ProviderRegistry.shared.remoteConfig.youtubeCookie, !cookie.isEmpty {
+                    headers["Cookie"] = cookie
+                }
+
+                let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] ?? []
+                let mp4Candidates = adaptive
+                    .filter { isCompatibleMP4Audio($0) }
+                    .sorted { lhs, rhs in
+                        let lDefault = isDefaultAudioTrack(lhs)
+                        let rDefault = isDefaultAudioTrack(rhs)
+                        if lDefault != rDefault { return lDefault }
+
+                        let lDrc = isDrcTrack(lhs)
+                        let rDrc = isDrcTrack(rhs)
+                        if lDrc != rDrc { return !lDrc }
+
+                        let lb = lhs["bitrate"] as? Int ?? 0
+                        let rb = rhs["bitrate"] as? Int ?? 0
+                        let l140 = (lhs["itag"] as? Int) == 140
+                        let r140 = (rhs["itag"] as? Int) == 140
+
+                        switch preferredQuality {
+                        case .standard:
+                            let lTarget = abs(lb - 70_000)
+                            let rTarget = abs(rb - 70_000)
+                            if lTarget != rTarget { return lTarget < rTarget }
+                        case .high, .maximum:
+                            if l140 != r140 { return l140 }
+                            let lq = audioQualityRank(lhs)
+                            let rq = audioQualityRank(rhs)
+                            if lq != rq { return lq > rq }
+                            if lb != rb { return lb > rb }
+                        }
+
+                        let lsr = Int(lhs["audioSampleRate"] as? String ?? "") ?? 0
+                        let rsr = Int(rhs["audioSampleRate"] as? String ?? "") ?? 0
+                        return lsr > rsr
+                    }
+
+                var sawProbeFailure = false
+                for fmt in mp4Candidates {
+                    if let rawStreamURL = await resolveFormatURL(fmt) {
+                        let streamURL = appendPoTokenIfNeeded(rawStreamURL, poToken: poToken)
+                        if await probeStreamURL(streamURL, headers: headers, contentLength: parseContentLength(fmt)) {
+                            let bps = fmt["bitrate"] as? Int
+                            let kbps = bps.map { max(1, $0 / 1000) }
+                            return PlaybackAsset(kind: .remoteDirect(url: streamURL, headers: headers, format: "M4A"), bitrateKbps: kbps)
+                        } else {
+                            sawProbeFailure = true
+                            sawAny403 = true
+                        }
                     }
                 }
-            }
 
-            if sawProbeFailure {
-                lastReason = "YouTube вернул HTTP 403 при проверке потока"
-                await sessionStore.invalidateVisitorData()
+                if fallbackHLS == nil,
+                   let hlsStr = streamingData["hlsManifestUrl"] as? String,
+                   let rawHlsURL = URL(string: hlsStr) {
+                    let hlsURL = appendPoTokenIfNeeded(rawHlsURL, poToken: poToken)
+                    if await probeStreamURL(hlsURL, headers: headers) {
+                        fallbackHLS = PlaybackAsset(kind: .remoteHLS(url: hlsURL, headers: headers, format: "HLS"), bitrateKbps: nil)
+                    }
+                }
+
+                if fallbackMuxed == nil {
+                    let formats = streamingData["formats"] as? [[String: Any]] ?? []
+                    for fmt in formats where ((fmt["mimeType"] as? String) ?? "").lowercased().contains("mp4") {
+                        if let rawStreamURL = await resolveFormatURL(fmt) {
+                            let streamURL = appendPoTokenIfNeeded(rawStreamURL, poToken: poToken)
+                            if await probeStreamURL(streamURL, headers: headers, contentLength: parseContentLength(fmt)) {
+                                fallbackMuxed = PlaybackAsset(kind: .remoteDirect(url: streamURL, headers: headers, format: "MP4"), bitrateKbps: nil)
+                                break
+                            }
+                        }
+                    }
+                }
+
+                if sawProbeFailure {
+                    lastReason = "YouTube вернул HTTP 403 при проверке потока"
+                    await sessionStore.invalidateVisitorData()
+                }
             }
+            return nil
+        }
+
+        let specs = playerClientSpecs()
+        let cachedPot = await MainActor.run { YouTubePoTokenService.shared.currentCachedToken() }
+        if let found = try await tryResolveWithSpecs(
+            specs,
+            poToken: cachedPot?.poToken,
+            visitorData: cachedPot?.visitorData
+        ) {
+            return found
         }
 
         if let hls = fallbackHLS { return hls }
         if let muxed = fallbackMuxed { return muxed }
+
+        // Pass 2: Mint fresh WebKit BotGuard poToken if YouTube blocked streams past 1 MB with 403
+        if sawAny403,
+           let freshPot = await YouTubePoTokenService.shared.getOrMintSessionPoToken(videoID: trackID) {
+            let mwebSpec = PlayerClientSpec(
+                name: "MWEB",
+                version: "2.20260601.01.00",
+                extraFields: [:],
+                userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+                sendWebCookie: false,
+                extraBody: [:]
+            )
+            if let found = try await tryResolveWithSpecs(
+                [specs[0], mwebSpec],
+                poToken: freshPot.poToken,
+                visitorData: freshPot.visitorData
+            ) {
+                return found
+            }
+            if let hls = fallbackHLS { return hls }
+            if let muxed = fallbackMuxed { return muxed }
+        }
+
         throw ProviderError.streamUnavailable(lastReason)
     }
 

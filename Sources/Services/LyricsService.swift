@@ -38,7 +38,11 @@ final class LyricsService: Sendable {
             }
             if let stored = DatabaseManager.shared.fetchLyrics(trackID: track.id) {
                 let src = LyricsSource(rawValue: stored.source) ?? .lrclib
-                if preferredSource == nil || preferredSource == src {
+                let hasSynced = !(stored.lrcText ?? "").isEmpty
+                // Upgrade cached unsynced Genius text once if user wants default synced lookup
+                if preferredSource == nil && !hasSynced && src == .genius {
+                    // fall through to check LRCLIB below, keeping stored as fallback
+                } else if preferredSource == nil || preferredSource == src {
                     let parsed = buildTrackLyrics(
                         trackID: track.id,
                         source: src,
@@ -53,21 +57,45 @@ final class LyricsService: Sendable {
             }
         }
 
-        let cleanTitle = cleanMetadataText(track.title)
-        let cleanArtist = cleanArtistText(track.artist)
+        var cleanTitle = cleanMetadataText(track.title)
+        var cleanArtist = cleanArtistText(track.artist)
+        var parsedFromTitle: (artist: String, title: String)?
+        for sep in [" — ", " – ", " - "] {
+            if let r = cleanTitle.range(of: sep) {
+                let left = String(cleanTitle[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let right = String(cleanTitle[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !left.isEmpty && !right.isEmpty {
+                    parsedFromTitle = (left, right)
+                    break
+                }
+            }
+        }
+        if cleanArtist.isEmpty || cleanArtist.lowercased() == "youtube" || cleanArtist.lowercased() == "soundcloud" {
+            if let split = parsedFromTitle {
+                cleanArtist = split.artist
+                cleanTitle = split.title
+            }
+        }
         let query = customQuery?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let fetched: TrackLyrics?
         if let source = preferredSource {
             switch source {
             case .lrclib:
-                fetched = await fetchFromLRCLIB(track: track, title: cleanTitle, artist: cleanArtist, customQuery: query)
+                fetched = await fetchFromLRCLIB(track: track, title: cleanTitle, artist: cleanArtist, parsedFromTitle: parsedFromTitle, customQuery: query)
             case .genius:
                 fetched = await fetchFromGenius(track: track, title: cleanTitle, artist: cleanArtist, customQuery: query)
             }
         } else {
-            if let lrc = await fetchFromLRCLIB(track: track, title: cleanTitle, artist: cleanArtist, customQuery: query) {
+            if let lrc = await fetchFromLRCLIB(track: track, title: cleanTitle, artist: cleanArtist, parsedFromTitle: parsedFromTitle, customQuery: query) {
                 fetched = lrc
+            } else if customQuery == nil,
+                      let stored = DatabaseManager.shared.fetchLyrics(trackID: track.id),
+                      !stored.plainText.isEmpty {
+                let src = LyricsSource(rawValue: stored.source) ?? .genius
+                let cachedParsed = buildTrackLyrics(trackID: track.id, source: src, plainText: stored.plainText, lrcText: stored.lrcText)
+                await memoryCache.set(cachedParsed)
+                return cachedParsed
             } else {
                 fetched = await fetchFromGenius(track: track, title: cleanTitle, artist: cleanArtist, customQuery: query)
             }
@@ -88,7 +116,13 @@ final class LyricsService: Sendable {
 
     // MARK: - LRCLIB
 
-    private func fetchFromLRCLIB(track: Track, title: String, artist: String, customQuery: String?) async -> TrackLyrics? {
+    private func fetchFromLRCLIB(
+        track: Track,
+        title: String,
+        artist: String,
+        parsedFromTitle: (artist: String, title: String)?,
+        customQuery: String?
+    ) async -> TrackLyrics? {
         if customQuery == nil && !title.isEmpty && !artist.isEmpty {
             var comps = URLComponents(string: "https://lrclib.net/api/get")
             var items = [
@@ -101,40 +135,62 @@ final class LyricsService: Sendable {
             comps?.queryItems = items
             if let url = comps?.url,
                let dict = await requestJSONObject(url: url),
-               let parsed = parseLRCLIBRecord(dict, trackID: track.id) {
+               let parsed = parseLRCLIBRecord(dict, trackID: track.id),
+               parsed.isSynced {
                 return parsed
             }
         }
 
-        let q = (customQuery?.isEmpty == false ? customQuery! : "\(artist) \(title)")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return nil }
-
-        var searchComps = URLComponents(string: "https://lrclib.net/api/search")
-        searchComps?.queryItems = [URLQueryItem(name: "q", value: q)]
-        guard let searchURL = searchComps?.url,
-              let list = await requestJSONArray(url: searchURL) else {
-            return nil
-        }
-
-        let sorted = list.sorted { lhs, rhs in
-            let lSynced = !((lhs["syncedLyrics"] as? String) ?? "").isEmpty
-            let rSynced = !((rhs["syncedLyrics"] as? String) ?? "").isEmpty
-            if lSynced != rSynced { return lSynced }
-            let lDur = lhs["duration"] as? Double ?? 0
-            let rDur = rhs["duration"] as? Double ?? 0
-            if track.duration > 15 {
-                return abs(lDur - track.duration) < abs(rDur - track.duration)
+        var searchQueries: [String] = []
+        if let q = customQuery, !q.isEmpty {
+            searchQueries.append(q)
+        } else {
+            let primary = "\(artist) \(title)".trimmingCharacters(in: .whitespacesAndNewlines)
+            if !primary.isEmpty { searchQueries.append(primary) }
+            if let split = parsedFromTitle {
+                let splitQ = "\(split.artist) \(split.title)".trimmingCharacters(in: .whitespacesAndNewlines)
+                if !splitQ.isEmpty && !searchQueries.contains(splitQ) { searchQueries.append(splitQ) }
+                if !searchQueries.contains(split.title) { searchQueries.append(split.title) }
             }
-            return false
-        }
-
-        for item in sorted {
-            if let parsed = parseLRCLIBRecord(item, trackID: track.id) {
-                return parsed
+            if !title.isEmpty && !searchQueries.contains(title) {
+                searchQueries.append(title)
             }
         }
-        return nil
+
+        var bestPlainFallback: TrackLyrics?
+        for q in searchQueries {
+            var searchComps = URLComponents(string: "https://lrclib.net/api/search")
+            searchComps?.queryItems = [URLQueryItem(name: "q", value: q)]
+            guard let searchURL = searchComps?.url,
+                  let list = await requestJSONArray(url: searchURL),
+                  !list.isEmpty else {
+                continue
+            }
+
+            let sorted = list.sorted { lhs, rhs in
+                let lSynced = !((lhs["syncedLyrics"] as? String) ?? "").isEmpty
+                let rSynced = !((rhs["syncedLyrics"] as? String) ?? "").isEmpty
+                if lSynced != rSynced { return lSynced }
+                let lDur = lhs["duration"] as? Double ?? 0
+                let rDur = rhs["duration"] as? Double ?? 0
+                if track.duration > 15 {
+                    return abs(lDur - track.duration) < abs(rDur - track.duration)
+                }
+                return false
+            }
+
+            for item in sorted {
+                if let parsed = parseLRCLIBRecord(item, trackID: track.id) {
+                    if parsed.isSynced {
+                        return parsed
+                    }
+                    if bestPlainFallback == nil {
+                        bestPlainFallback = parsed
+                    }
+                }
+            }
+        }
+        return bestPlainFallback
     }
 
     private func parseLRCLIBRecord(_ dict: [String: Any], trackID: String) -> TrackLyrics? {
@@ -338,8 +394,10 @@ final class LyricsService: Sendable {
         let patterns = [
             #"\((?:feat|ft|prod|with)\.?[^)]*\)"#,
             #"\[(?:feat|ft|prod|with|lyrics|official[^]]*)\.?[^\]]*\]"#,
-            #"\((?:official\s*(?:audio|video|music\s*video|lyric\s*video)|lyrics|explicit|remastered[^)]*)\)"#,
-            #"\s*-\s*(?:remaster(?:ed)?|explicit|single version|radio edit).*$"#
+            #"\((?:official\s*(?:audio|video|music\s*video|lyric\s*video)|lyrics|explicit|remastered[^)]*|slowed[^)]*|reverb[^)]*)\)"#,
+            #"\((?:www\.|[a-z0-9-]+\.(?:ru|com|net|org|me|su))[^)]*\)"#,
+            #"\s*-\s*(?:remaster(?:ed)?|explicit|single version|radio edit|topic).*$"#,
+            #"\s*VEVO$"#
         ]
         for p in patterns {
             if let rx = try? NSRegularExpression(pattern: p, options: [.caseInsensitive]) {

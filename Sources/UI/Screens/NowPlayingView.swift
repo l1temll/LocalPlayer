@@ -437,11 +437,26 @@ struct NowPlayingView: View {
                 Spacer()
             } else if let lyrics = currentLyrics, !lyrics.lines.isEmpty {
                 let activeIdx = activeLyricIndex(in: lyrics)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(lyrics.isSynced ? Color.green : Color.orange)
+                        .frame(width: 6, height: 6)
+                    Text(lyrics.isSynced ? "Синхронизация по таймингам • Нажми на строку для перемотки" : "Без таймингов — нажми LRCLIB или «Другой текст»")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.68))
+                        .lineLimit(1)
+                    Spacer()
+                }
+
                 ScrollViewReader { proxy in
                     ScrollView(showsIndicators: false) {
                         LazyVStack(alignment: .leading, spacing: 14) {
+                            if lyrics.isSynced {
+                                Color.clear.frame(height: max(28, height * 0.22))
+                            }
                             ForEach(Array(lyrics.lines.enumerated()), id: \.element.id) { idx, line in
                                 let isActive = (activeIdx == idx)
+                                let isPast = (activeIdx != nil && idx < activeIdx!)
                                 Button {
                                     if let time = line.timeSec {
                                         theme.triggerHaptic(.light)
@@ -450,31 +465,59 @@ struct NowPlayingView: View {
                                     }
                                 } label: {
                                     Text(line.text)
-                                        .font(.system(size: isActive ? 22 : 18, weight: isActive ? .bold : .semibold))
+                                        .font(.system(size: isActive ? 23 : 18, weight: isActive ? .bold : .semibold))
                                         .foregroundStyle(
                                             lyrics.isSynced
-                                                ? (isActive ? Color.white : Color.white.opacity(0.42))
-                                                : Color.white.opacity(0.88)
+                                                ? (isActive ? Color.white : Color.white.opacity(isPast ? 0.30 : 0.56))
+                                                : Color.white.opacity(0.90)
                                         )
+                                        .blur(radius: (lyrics.isSynced && isPast) ? 0.5 : 0)
                                         .multilineTextAlignment(.leading)
                                         .frame(maxWidth: .infinity, alignment: .leading)
-                                        .scaleEffect(isActive ? 1.02 : 1.0, anchor: .leading)
-                                        .animation(.easeOut(duration: 0.2), value: activeIdx)
+                                        .padding(.horizontal, isActive ? 10 : 2)
+                                        .padding(.vertical, isActive ? 6 : 2)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .fill(isActive ? Color.white.opacity(0.11) : Color.clear)
+                                        )
+                                        .shadow(color: isActive ? .white.opacity(0.28) : .clear, radius: 8)
+                                        .animation(.spring(response: 0.36, dampingFraction: 0.85), value: activeIdx)
                                 }
                                 .buttonStyle(.plain)
                                 .id(idx)
                             }
+                            if lyrics.isSynced {
+                                Color.clear.frame(height: max(40, height * 0.28))
+                            }
                         }
-                        .padding(.vertical, 14)
+                        .padding(.vertical, 8)
                     }
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 12).onChanged { _ in
                             manualScrollUntil = Date().addingTimeInterval(3.5)
                         }
                     )
+                    .onAppear {
+                        if let idx = activeIdx {
+                            DispatchQueue.main.async {
+                                withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                                    proxy.scrollTo(idx, anchor: .center)
+                                }
+                            }
+                        }
+                    }
+                    .onChange(of: currentLyrics?.lines.count) { _, _ in
+                        if let idx = activeLyricIndex(in: lyrics) {
+                            DispatchQueue.main.async {
+                                withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                                    proxy.scrollTo(idx, anchor: .center)
+                                }
+                            }
+                        }
+                    }
                     .onChange(of: activeIdx) { _, newIdx in
                         guard let idx = newIdx, Date() > manualScrollUntil else { return }
-                        withAnimation(.easeInOut(duration: 0.35)) {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
                             proxy.scrollTo(idx, anchor: .center)
                         }
                     }

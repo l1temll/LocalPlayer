@@ -227,6 +227,7 @@ final class DownloadManager: ObservableObject {
     private var resolvingTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     private var inProcessTasks: [String: Task<Void, Never>] = [:]
     private var inProcessFallbackIDs: Set<String> = []
+    private var scFallbackTriedIDs: Set<String> = []
     private var cancelledIDs: Set<String> = []
     private var retryCounts: [String: Int] = [:]
     private var retryWaitTasks: [String: Task<Void, Never>] = [:]
@@ -399,6 +400,7 @@ final class DownloadManager: ObservableObject {
             cancelledIDs.remove(id)
             retryCounts.removeValue(forKey: id)
             inProcessFallbackIDs.remove(id)
+            scFallbackTriedIDs.remove(id)
             retryWaitTasks.removeValue(forKey: id)?.cancel()
         }
 
@@ -414,6 +416,7 @@ final class DownloadManager: ObservableObject {
             cancelledIDs.remove(t.id)
             retryCounts.removeValue(forKey: t.id)
             inProcessFallbackIDs.remove(t.id)
+            scFallbackTriedIDs.remove(t.id)
             retryWaitTasks.removeValue(forKey: t.id)?.cancel()
         }
         DatabaseManager.shared.bulkTransitionDownloadState(from: [.failed], to: .queued, clearError: true)
@@ -481,6 +484,7 @@ final class DownloadManager: ObservableObject {
         activeProgress.removeAll()
         retryCounts.removeAll()
         inProcessFallbackIDs.removeAll()
+        scFallbackTriedIDs.removeAll()
 
         DatabaseManager.shared.bulkTransitionDownloadState(from: [.queued, .downloading], to: .notDownloaded, clearError: true)
         flushPendingBackgroundCompletionsIfReady()
@@ -504,6 +508,7 @@ final class DownloadManager: ObservableObject {
         activeProgress.removeValue(forKey: trackID)
         retryCounts.removeValue(forKey: trackID)
         inProcessFallbackIDs.remove(trackID)
+        scFallbackTriedIDs.remove(trackID)
         flushPendingBackgroundCompletionsIfReady()
     }
 
@@ -613,7 +618,19 @@ final class DownloadManager: ObservableObject {
 
                 let remoteURL = track.remoteURL.flatMap { URL(string: $0) }
                 let dlQuality = ProviderRegistry.shared.audioQualitySettings.downloadQuality
-                let asset = try await provider.resolvePlaybackAsset(trackID: track.remoteID, remoteURL: remoteURL, preferredQuality: dlQuality)
+                let asset: PlaybackAsset
+                do {
+                    asset = try await provider.resolvePlaybackAsset(trackID: track.remoteID, remoteURL: remoteURL, preferredQuality: dlQuality)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let resolveErr {
+                    if track.sourceID == "youtube",
+                       let scAsset = await ProviderRegistry.shared.resolveSoundCloudFallbackAsset(for: track, preferredQuality: dlQuality) {
+                        asset = scAsset
+                    } else {
+                        throw resolveErr
+                    }
+                }
                 try Task.checkCancellation()
 
                 await MainActor.run {
@@ -764,6 +781,43 @@ final class DownloadManager: ObservableObject {
             do {
                 let (bytes, response) = try await session.bytes(for: req)
                 if let http = response as? HTTPURLResponse {
+                    if http.statusCode == 403 {
+                        let rangeResult = try await downloadInRangesToTempFile(
+                            session: session,
+                            trackID: trackID,
+                            url: url,
+                            headers: headers,
+                            wifiRequired: wifiRequired,
+                            tempURL: tempURL
+                        )
+                        switch rangeResult {
+                        case .success(let written):
+                            guard written >= 4096,
+                                  let validatedExt = StorageManager.shared.validateAudioFileHeader(at: tempURL, expectedExtension: ext) else {
+                                await MainActor.run {
+                                    guard let self = self else { return }
+                                    self.inProcessTasks.removeValue(forKey: trackID)
+                                    self.handleDownloadFailure(trackID: trackID, reason: "Файл повреждён или не поддерживается iOS", statusCode: nil)
+                                }
+                                return
+                            }
+                            let saved = try StorageManager.shared.saveAudioFile(from: tempURL, preferredExtension: validatedExt)
+                            let label = bitrateKbps.map { "\(validatedExt.uppercased()) \($0)k" } ?? validatedExt.uppercased()
+                            await MainActor.run {
+                                guard let self = self else { return }
+                                self.inProcessTasks.removeValue(forKey: trackID)
+                                self.completeDirectDownload(trackID: trackID, relativePath: saved.relativePath, fileSize: saved.fileSize, format: label)
+                            }
+                            return
+                        case .failed(let code, let msg):
+                            await MainActor.run {
+                                guard let self = self else { return }
+                                self.inProcessTasks.removeValue(forKey: trackID)
+                                self.handleDownloadFailure(trackID: trackID, reason: msg, statusCode: code)
+                            }
+                            return
+                        }
+                    }
                     if !(200...299).contains(http.statusCode) {
                         await MainActor.run {
                             guard let self = self else { return }
@@ -865,6 +919,7 @@ final class DownloadManager: ObservableObject {
         activeProgress.removeValue(forKey: trackID)
         retryCounts.removeValue(forKey: trackID)
         inProcessFallbackIDs.remove(trackID)
+        scFallbackTriedIDs.remove(trackID)
 
         if cancelledIDs.contains(trackID) || DatabaseManager.shared.fetchTrack(id: trackID) == nil {
             StorageManager.shared.deleteAudioFile(relativePath: relativePath)
@@ -889,6 +944,7 @@ final class DownloadManager: ObservableObject {
         activeProgress.removeValue(forKey: trackID)
         retryCounts.removeValue(forKey: trackID)
         inProcessFallbackIDs.remove(trackID)
+        scFallbackTriedIDs.remove(trackID)
 
         if cancelledIDs.contains(trackID) || DatabaseManager.shared.fetchTrack(id: trackID) == nil {
             if let resolved = StorageManager.shared.resolveHLSAsset(bookmarkData: bookmark, fallbackRelativePath: relativeHomePath) {
@@ -945,7 +1001,99 @@ final class DownloadManager: ObservableObject {
             return
         }
 
+        if let track = DatabaseManager.shared.fetchTrack(id: trackID),
+           track.sourceID == "youtube",
+           !scFallbackTriedIDs.contains(trackID),
+           !isPaused {
+            scFallbackTriedIDs.insert(trackID)
+            inProcessFallbackIDs.insert(trackID)
+            DatabaseManager.shared.updateDownloadState(trackID: trackID, state: .downloading, error: nil)
+            onTrackUpdated?(trackID)
+            let dlQuality = ProviderRegistry.shared.audioQualitySettings.downloadQuality
+            Task { [weak self] in
+                let scAsset = await ProviderRegistry.shared.resolveSoundCloudFallbackAsset(for: track, preferredQuality: dlQuality)
+                await MainActor.run {
+                    guard let self = self,
+                          !self.cancelledIDs.contains(trackID),
+                          !self.isPaused else { return }
+                    if let scAsset {
+                        self.dispatchResolvedDownload(track: track, asset: scAsset)
+                    } else {
+                        self.failDownload(trackID: trackID, reason: reason)
+                    }
+                }
+            }
+            return
+        }
+
         failDownload(trackID: trackID, reason: reason)
+    }
+
+    private enum RangeDownloadOutcome {
+        case success(Int64)
+        case failed(Int?, String)
+    }
+
+    private func downloadInRangesToTempFile(
+        session: URLSession,
+        trackID: String,
+        url: URL,
+        headers: [String: String],
+        wifiRequired: Bool,
+        tempURL: URL
+    ) async throws -> RangeDownloadOutcome {
+        FileManager.default.createFile(atPath: tempURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: tempURL)
+        defer { try? handle.close() }
+
+        let chunkSize: Int64 = 524_288
+        var offset: Int64 = 0
+        var totalSize: Int64?
+
+        while true {
+            try Task.checkCancellation()
+            let end = totalSize.map { min(offset + chunkSize - 1, $0 - 1) } ?? (offset + chunkSize - 1)
+            if let total = totalSize, offset >= total { break }
+
+            var req = URLRequest(url: url)
+            req.allowsCellularAccess = !wifiRequired
+            req.setValue("bytes=\(offset)-\(end)", forHTTPHeaderField: "Range")
+            for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+
+            let (data, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse else {
+                return .failed(nil, "Нет ответа от сервера")
+            }
+            guard http.statusCode == 200 || http.statusCode == 206 else {
+                return .failed(http.statusCode, "HTTP \(http.statusCode)")
+            }
+            if let mime = http.mimeType?.lowercased(), mime.contains("text/html") {
+                return .failed(http.statusCode, "Сервер вернул HTML")
+            }
+            if totalSize == nil,
+               let cr = http.value(forHTTPHeaderField: "Content-Range"),
+               let slash = cr.lastIndex(of: "/"),
+               let parsedTotal = Int64(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)),
+               parsedTotal > 0 {
+                totalSize = parsedTotal
+            }
+            guard !data.isEmpty else { break }
+            try handle.write(contentsOf: data)
+            offset += Int64(data.count)
+
+            if let total = totalSize, total > 0 {
+                let ratio = min(max(Double(offset) / Double(total), 0), 1)
+                await MainActor.run {
+                    guard !self.cancelledIDs.contains(trackID) else { return }
+                    self.activeProgress[trackID] = ratio
+                }
+            }
+            if http.statusCode == 200 || (totalSize == nil && Int64(data.count) < chunkSize) {
+                break
+            }
+        }
+
+        return offset > 0 ? .success(offset) : .failed(nil, "Пустой файл")
     }
 
     private func failDownload(trackID: String, reason: String) {
