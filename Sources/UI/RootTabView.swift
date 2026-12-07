@@ -8,7 +8,6 @@ struct RootTabView: View {
     @EnvironmentObject private var theme: ThemeManager
 
     @Namespace private var tabPillNamespace
-    @State private var tabSwipeOffsetX: CGFloat = 0
 
     private var pendingDownloadsCount: Int {
         container.pendingDownloadsCount
@@ -19,48 +18,17 @@ struct RootTabView: View {
         let isFloatingBar = (theme.config.tabBarStyle == .floatingPill)
 
         ZStack(alignment: .bottom) {
-            ZStack {
+            theme.backgroundColor.ignoresSafeArea()
+
+            TabView(selection: $container.selectedTab) {
                 ForEach(tabs) { tab in
-                    let isActive = (container.selectedTab == tab)
                     tabDestination(for: tab)
-                        .opacity(isActive ? 1 : 0)
-                        .scaleEffect(isActive ? 1 : 0.985)
-                        .offset(x: isActive ? tabSwipeOffsetX : 0, y: isActive ? 0 : 6)
-                        .allowsHitTesting(isActive)
-                        .zIndex(isActive ? 1 : 0)
-                        .accessibilityHidden(!isActive)
+                        .tag(tab)
                 }
             }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .ignoresSafeArea(.container, edges: .top)
             .animation(theme.springAnimation, value: container.selectedTab)
-            .gesture(
-                DragGesture(minimumDistance: 34)
-                    .onChanged { value in
-                        let dx = value.translation.width
-                        let dy = value.translation.height
-                        guard abs(dx) > abs(dy) * 1.75 else { return }
-                        tabSwipeOffsetX = min(max(dx * 0.22, -42), 42)
-                    }
-                    .onEnded { value in
-                        let dx = value.translation.width
-                        let dy = value.translation.height
-                        let isHorizontal = abs(dx) > abs(dy) * 1.6
-                        if isHorizontal && abs(dx) > 72,
-                           let curIdx = tabs.firstIndex(of: container.selectedTab) {
-                            let nextIdx = dx < 0 ? curIdx + 1 : curIdx - 1
-                            if tabs.indices.contains(nextIdx) {
-                                theme.triggerHaptic(.light)
-                                withAnimation(theme.springAnimation) {
-                                    container.selectedTab = tabs[nextIdx]
-                                    tabSwipeOffsetX = 0
-                                }
-                                return
-                            }
-                        }
-                        withAnimation(theme.springAnimation) {
-                            tabSwipeOffsetX = 0
-                        }
-                    }
-            )
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: isFloatingBar ? 8 : 0) {
                     if player.currentTrack != nil {
@@ -99,6 +67,9 @@ struct RootTabView: View {
         }
         .animation(theme.springAnimation, value: player.currentTrack?.id)
         .animation(theme.springAnimation, value: container.toastMessage)
+        .onChange(of: container.selectedTab) { _, _ in
+            theme.triggerHaptic(.light)
+        }
         .onChange(of: theme.visibleTabs) { _, newTabs in
             if !newTabs.contains(container.selectedTab), let first = newTabs.first {
                 container.selectedTab = first
@@ -170,7 +141,6 @@ struct RootTabView: View {
                     let active = (container.selectedTab == tab)
                     Button {
                         guard container.selectedTab != tab else { return }
-                        theme.triggerHaptic(.light)
                         withAnimation(theme.springAnimation) {
                             container.selectedTab = tab
                         }
@@ -217,7 +187,6 @@ struct RootTabView: View {
                 let active = (container.selectedTab == tab)
                 Button {
                     guard container.selectedTab != tab else { return }
-                    theme.triggerHaptic(.light)
                     withAnimation(theme.springAnimation) {
                         container.selectedTab = tab
                     }
@@ -258,6 +227,7 @@ struct RootTabView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
+        .animation(theme.springAnimation, value: container.selectedTab)
         .background(.ultraThinMaterial, in: Capsule())
         .background(theme.elevatedColor.opacity(0.35), in: Capsule())
         .overlay(
