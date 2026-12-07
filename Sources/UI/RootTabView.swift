@@ -4,9 +4,11 @@ struct RootTabView: View {
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var effects: AudioEffectsEngine
     @EnvironmentObject private var theme: ThemeManager
 
     @Namespace private var tabPillNamespace
+    @State private var tabSwipeOffsetX: CGFloat = 0
 
     private var pendingDownloadsCount: Int {
         container.pendingDownloadsCount
@@ -23,13 +25,42 @@ struct RootTabView: View {
                     tabDestination(for: tab)
                         .opacity(isActive ? 1 : 0)
                         .scaleEffect(isActive ? 1 : 0.985)
-                        .offset(y: isActive ? 0 : 6)
+                        .offset(x: isActive ? tabSwipeOffsetX : 0, y: isActive ? 0 : 6)
                         .allowsHitTesting(isActive)
                         .zIndex(isActive ? 1 : 0)
                         .accessibilityHidden(!isActive)
                 }
             }
             .animation(theme.springAnimation, value: container.selectedTab)
+            .gesture(
+                DragGesture(minimumDistance: 34)
+                    .onChanged { value in
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        guard abs(dx) > abs(dy) * 1.75 else { return }
+                        tabSwipeOffsetX = min(max(dx * 0.22, -42), 42)
+                    }
+                    .onEnded { value in
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        let isHorizontal = abs(dx) > abs(dy) * 1.6
+                        if isHorizontal && abs(dx) > 72,
+                           let curIdx = tabs.firstIndex(of: container.selectedTab) {
+                            let nextIdx = dx < 0 ? curIdx + 1 : curIdx - 1
+                            if tabs.indices.contains(nextIdx) {
+                                theme.triggerHaptic(.light)
+                                withAnimation(theme.springAnimation) {
+                                    container.selectedTab = tabs[nextIdx]
+                                    tabSwipeOffsetX = 0
+                                }
+                                return
+                            }
+                        }
+                        withAnimation(theme.springAnimation) {
+                            tabSwipeOffsetX = 0
+                        }
+                    }
+            )
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: isFloatingBar ? 8 : 0) {
                     if player.currentTrack != nil {
@@ -40,16 +71,28 @@ struct RootTabView: View {
 
                     if isFloatingBar {
                         floatingTabBar(tabs: tabs)
-                            .padding(.bottom, 4)
+                            .padding(.bottom, 6)
                     } else {
                         standardTabBar(tabs: tabs)
+                    }
+                }
+                .background(alignment: .bottom) {
+                    if isFloatingBar {
+                        LinearGradient(
+                            colors: [.clear, theme.backgroundColor.opacity(0.85), theme.backgroundColor],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: player.currentTrack != nil ? 156 : 96)
+                        .ignoresSafeArea(edges: .bottom)
+                        .allowsHitTesting(false)
                     }
                 }
             }
 
             if let toast = container.toastMessage {
                 toastPill(toast)
-                    .padding(.bottom, estimatedBottomHeight(isFloatingBar: isFloatingBar) + 10)
+                    .padding(.bottom, estimatedBottomHeight(isFloatingBar: isFloatingBar) + 12)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .zIndex(100)
             }
@@ -80,7 +123,7 @@ struct RootTabView: View {
     }
 
     private func estimatedBottomHeight(isFloatingBar: Bool) -> CGFloat {
-        let barHeight: CGFloat = isFloatingBar ? 64 : 52
+        let barHeight: CGFloat = isFloatingBar ? 68 : 54
         let miniHeight: CGFloat = player.currentTrack != nil ? 64 : 0
         return barHeight + miniHeight
     }
@@ -92,14 +135,14 @@ struct RootTabView: View {
                 .foregroundStyle(theme.accentColor)
             Text(message)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(theme.primaryTextColor)
                 .lineLimit(2)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .background(.ultraThinMaterial, in: Capsule())
         .background(theme.elevatedColor.opacity(0.65), in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.7))
+        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
         .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
         .padding(.horizontal, 20)
         .allowsHitTesting(false)
@@ -119,7 +162,7 @@ struct RootTabView: View {
     private func standardTabBar(tabs: [AppTabID]) -> some View {
         VStack(spacing: 0) {
             Rectangle()
-                .fill(Color.white.opacity(0.10))
+                .fill(Color.white.opacity(0.12))
                 .frame(height: 0.5)
 
             HStack(spacing: 0) {
@@ -153,7 +196,7 @@ struct RootTabView: View {
                                 .font(.system(size: 10, weight: active ? .semibold : .medium))
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(active ? theme.accentColor : Color.white.opacity(0.55))
+                        .foregroundStyle(active ? theme.accentColor : theme.secondaryTextColor)
                         .frame(maxWidth: .infinity)
                         .padding(.top, 7)
                         .padding(.bottom, 4)
@@ -195,13 +238,17 @@ struct RootTabView: View {
                             .font(.system(size: 10, weight: active ? .bold : .medium))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(active ? theme.accentColor : .secondary)
+                    .foregroundStyle(active ? theme.accentColor : theme.secondaryTextColor)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 7)
                     .background {
                         if active {
                             Capsule()
                                 .fill(theme.accentColor.opacity(0.18))
+                                .overlay(
+                                    Capsule()
+                                        .stroke(theme.accentColor.opacity(0.25), lineWidth: 0.5)
+                                )
                                 .matchedGeometryEffect(id: "floatingTabIndicator", in: tabPillNamespace)
                         }
                     }
@@ -212,8 +259,18 @@ struct RootTabView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.7))
-        .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+        .background(theme.elevatedColor.opacity(0.35), in: Capsule())
+        .overlay(
+            Capsule().stroke(
+                LinearGradient(
+                    colors: [Color.white.opacity(0.28), Color.white.opacity(0.06)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: 0.6
+            )
+        )
+        .shadow(color: .black.opacity(0.42), radius: 16, y: 6)
         .padding(.horizontal, 14)
     }
 }

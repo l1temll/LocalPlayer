@@ -20,6 +20,13 @@ struct ImportPlaylistSheet: View {
         SpotifyImportService.shared.canHandle(urlString: urlText)
     }
 
+    private var hasSpotifyFullCredentials: Bool {
+        let cfg = ProviderRegistry.shared.remoteConfig
+        let hasClient = !(cfg.spotifyClientID ?? "").isEmpty && !(cfg.spotifyClientSecret ?? "").isEmpty
+        let hasCookie = !(cfg.spotifySpDc ?? "").isEmpty
+        return hasClient || hasCookie
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -71,6 +78,18 @@ struct ImportPlaylistSheet: View {
                                 Text("Треки ищутся по названию, артисту и длительности в максимальном качестве.")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
+
+                                if !hasSpotifyFullCredentials {
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Image(systemName: "info.circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.orange)
+                                        Text("Внимание: без Spotify Client ID/Secret или sp_dc в Настройках доступен только embed-режим (до 100 треков).")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                    }
+                                    .padding(.top, 2)
+                                }
                             }
                             .padding(14)
                             .adaptiveCard()

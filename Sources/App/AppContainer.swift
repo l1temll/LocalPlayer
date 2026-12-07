@@ -271,7 +271,11 @@ final class AppContainer: ObservableObject {
                 }
             )
             remotePlaylist = spotifyRes.playlist
-            customToast = "Spotify: найдено \(spotifyRes.matchedCount) из \(spotifyRes.totalCount) треков"
+            if spotifyRes.usedEmbedFallback && spotifyRes.isPotentiallyTruncated {
+                customToast = "Embed-лимит (100): найдено \(spotifyRes.matchedCount) из \(spotifyRes.totalCount). Для 400+ добавь Spotify ключи в Настройках"
+            } else {
+                customToast = "Spotify: найдено \(spotifyRes.matchedCount) из \(spotifyRes.totalCount) треков"
+            }
         } else {
             guard let url = URL(string: cleaned),
                   let provider = ProviderRegistry.shared.provider(for: url) else {
@@ -311,6 +315,86 @@ final class AppContainer: ObservableObject {
         }
         showToast(customToast ?? "Импортировано: \(storedTracks.count) треков")
         return (playlist, storedTracks)
+    }
+
+    @discardableResult
+    func refreshPlaylist(_ playlist: Playlist) async throws -> Int {
+        guard let sourceStr = playlist.sourceURL, !sourceStr.isEmpty else {
+            throw ProviderError.invalidURL
+        }
+
+        let existingTracks = DatabaseManager.shared.fetchTracks(inPlaylist: playlist.id)
+        let existingPairSet = Set(existingTracks.map { "\($0.sourceID)::\($0.remoteID)" })
+        let hadOffline = existingTracks.contains { $0.isAvailableOffline }
+
+        let remotePlaylist: RemotePlaylist
+        if SpotifyImportService.shared.canHandle(urlString: sourceStr) {
+            let res = try await SpotifyImportService.shared.resolveAndMatchPlaylist(
+                from: sourceStr,
+                preferredSource: .auto,
+                onProgress: { _, _, _ in }
+            )
+            remotePlaylist = res.playlist
+        } else {
+            guard let url = URL(string: sourceStr),
+                  let provider = ProviderRegistry.shared.provider(for: url) else {
+                throw ProviderError.invalidURL
+            }
+            remotePlaylist = try await provider.resolvePlaylist(url: url)
+        }
+
+        guard !remotePlaylist.tracks.isEmpty else {
+            throw ProviderError.parseFailed("Не удалось получить треки при обновлении")
+        }
+
+        let storedTracks = DatabaseManager.shared.batchUpsertTracks(remotePlaylist.tracks.map { $0.toTrack() })
+        if !remotePlaylist.title.isEmpty && remotePlaylist.title != playlist.title {
+            DatabaseManager.shared.updatePlaylistTitle(id: playlist.id, title: remotePlaylist.title)
+        }
+        DatabaseManager.shared.setPlaylistTracks(playlistID: playlist.id, trackIDs: storedTracks.map(\.id))
+
+        let newlyAdded = storedTracks.filter { !existingPairSet.contains("\($0.sourceID)::\($0.remoteID)") }
+        reloadLibrary()
+
+        if hadOffline && !newlyAdded.isEmpty {
+            downloads.enqueue(newlyAdded)
+        }
+
+        if newlyAdded.isEmpty {
+            showToast("Плейлист уже актуален")
+        } else {
+            showToast("Добавлено новых треков: \(newlyAdded.count)")
+        }
+        return newlyAdded.count
+    }
+
+    func removeTrack(_ track: Track, fromPlaylist playlist: Playlist) {
+        DatabaseManager.shared.removeTrackFromPlaylist(playlistID: playlist.id, trackID: track.id)
+        reloadLibrary()
+        showToast("Убрано из «\(playlist.title)»")
+    }
+
+    func tracks(for smartKind: SmartPlaylistKind) -> [Track] {
+        switch smartKind {
+        case .topMonth:
+            let since = Date().timeIntervalSince1970 - (30.0 * 24.0 * 3600.0)
+            let topIDs = DatabaseManager.shared.fetchTopTrackIDs(since: since, limit: 25)
+            let byID = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
+            return topIDs.compactMap { byID[$0] }
+        case .neverPlayed:
+            let played = DatabaseManager.shared.fetchPlayedTrackIDs()
+            return tracks.filter { !played.contains($0.id) }
+        case .recentlyAdded:
+            return Array(tracks.prefix(40))
+        case .liked:
+            return likedTracks
+        case .soundCloud:
+            return tracks.filter { $0.sourceID == "soundcloud" }
+        case .youtubeMusic:
+            return tracks.filter { $0.sourceID == "youtube" }
+        case .localFiles:
+            return tracks.filter { $0.sourceID == "local" }
+        }
     }
 
     func saveRemoteTrack(_ remote: RemoteTrack, playImmediately: Bool = false, download: Bool = false) -> Track {

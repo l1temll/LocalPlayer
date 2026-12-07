@@ -27,12 +27,26 @@ final class AudioPlayerManager: ObservableObject {
             UserDefaults.standard.set(mixOnlineRecommendations, forKey: "lp_mix_online_recs")
         }
     }
+    @Published var crossfadeEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(crossfadeEnabled, forKey: "lp_crossfade_enabled")
+        }
+    }
+    @Published var crossfadeSeconds: Double = 3.0 {
+        didSet {
+            let clamped = min(max(crossfadeSeconds.rounded(), 1.0), 10.0)
+            if clamped != crossfadeSeconds {
+                crossfadeSeconds = clamped
+            }
+            UserDefaults.standard.set(clamped, forKey: "lp_crossfade_seconds")
+        }
+    }
     @Published var audioQualitySettings: AudioQualitySettings = ProviderRegistry.shared.audioQualitySettings {
         didSet {
             ProviderRegistry.shared.updateAudioQualitySettings(audioQualitySettings)
-            prefetchedNext = nil
+            invalidateAllPrefetch()
             let peak = audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi).preferredPeakBitRate
-            player.currentItem?.preferredPeakBitRate = peak
+            activePlayer.currentItem?.preferredPeakBitRate = peak
         }
     }
     @Published private(set) var playbackBadge: String = ""
@@ -54,19 +68,49 @@ final class AudioPlayerManager: ObservableObject {
     var onHistoryUpdated: (() -> Void)?
     var onLibraryDiscoveredTracks: (() -> Void)?
 
-    private let player = AVPlayer()
+    // Dual AVPlayer architecture for seamless crossfade
+    private let primaryPlayer = AVPlayer()
+    private let secondaryPlayer = AVPlayer()
+    private var usingPrimaryPlayer = true
+    private var activePlayer: AVPlayer { usingPrimaryPlayer ? primaryPlayer : secondaryPlayer }
+    private var inactivePlayer: AVPlayer { usingPrimaryPlayer ? secondaryPlayer : primaryPlayer }
+
+    private let effectsEngine = AudioEffectsEngine.shared
+    private var isUsingEffectsEngine = false
+
     private var originalQueue: [QueueItem] = []
     private var queueGeneration = UUID()
-    private var timeObserver: Any?
+    private var timeObserverPrimary: Any?
+    private var timeObserverSecondary: Any?
+    private var engineTimeTask: Task<Void, Never>?
+
     private var endObserver: NSObjectProtocol?
     private var failObserver: NSObjectProtocol?
     private var itemStatusObserver: NSKeyValueObservation?
-    private var timeControlObserver: NSKeyValueObservation?
+    private var timeControlObserverPrimary: NSKeyValueObservation?
+    private var timeControlObserverSecondary: NSKeyValueObservation?
+
     private var loadTask: Task<Void, Never>?
     private var autoSkipTask: Task<Void, Never>?
-    private var prefetchTask: Task<Void, Never>?
     private var waveEnrichTask: Task<Void, Never>?
-    private var prefetchedNext: (trackID: String, asset: AVURLAsset, badge: String, peakBitRate: Double)?
+    private var avFadeTask: Task<Void, Never>?
+    private var crossfadeTask: Task<Void, Never>?
+    private var isCrossfading = false
+    private var crossfadedFromTrackID: String?
+    private var fadeGeneration = UUID()
+
+    // 4-Track Prefetch Window
+    private struct PrefetchedEntry {
+        let trackID: String
+        let item: AVPlayerItem
+        let badge: String
+        let createdAt: Date
+    }
+    private var prefetchedCache: [String: PrefetchedEntry] = [:]
+    private var prefetchTasks: [String: Task<Void, Never>] = [:]
+    private let maxPrefetchWindow = 4
+    private let maxConcurrentPrefetch = 2
+    private let prefetchTTL: TimeInterval = 20 * 60
 
     private var consecutiveErrors: Int = 0
     private var pendingRestoreTime: Double?
@@ -87,7 +131,23 @@ final class AudioPlayerManager: ObservableObject {
         if UserDefaults.standard.object(forKey: "lp_mix_online_recs") != nil {
             self.mixOnlineRecommendations = UserDefaults.standard.bool(forKey: "lp_mix_online_recs")
         }
-        player.automaticallyWaitsToMinimizeStalling = true
+        if UserDefaults.standard.object(forKey: "lp_crossfade_enabled") != nil {
+            self.crossfadeEnabled = UserDefaults.standard.bool(forKey: "lp_crossfade_enabled")
+        }
+        if UserDefaults.standard.object(forKey: "lp_crossfade_seconds") != nil {
+            let stored = UserDefaults.standard.double(forKey: "lp_crossfade_seconds")
+            self.crossfadeSeconds = min(max(stored, 1.0), 10.0)
+        }
+
+        primaryPlayer.automaticallyWaitsToMinimizeStalling = true
+        secondaryPlayer.automaticallyWaitsToMinimizeStalling = true
+
+        effectsEngine.onTrackFinished = { [weak self] in
+            guard let self = self, self.isUsingEffectsEngine, !self.isCrossfading else { return }
+            self.consecutiveErrors = 0
+            self.nextTrack(userInitiated: false)
+        }
+
         prepareAudioSessionCategory()
         configureRemoteCommands()
         observeAudioInterruptions()
@@ -187,37 +247,56 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func observePeriodicTime() {
-        let interval = CMTime(seconds: 0.4, preferredTimescale: 600)
-        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        timeObserverPrimary = primaryPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                let sec = time.seconds
-                if sec.isFinite && sec >= 0 {
-                    self.currentTime = sec
-                }
-                if let itemDur = self.player.currentItem?.duration.seconds, itemDur.isFinite && itemDur > 0 {
-                    self.duration = itemDur
-                }
-                if self.isPlaying {
-                    let now = Date()
-                    if let last = self.lastTickTime {
-                        let dt = now.timeIntervalSince(last)
-                        if dt > 0 && dt < 2.0 {
-                            self.accumulatedListenTime += dt
-                        }
-                    }
-                    self.lastTickTime = now
-
-                    if abs(self.currentTime - self.lastPersistedTime) >= 5.0 {
-                        self.lastPersistedTime = self.currentTime
-                        self.persistQueueState()
-                    }
-
-                    if self.duration > 0 && (self.duration - self.currentTime) <= 15.0 {
-                        self.prefetchUpcomingTrackIfNeeded()
-                    }
+                guard let self = self, self.usingPrimaryPlayer, !self.isUsingEffectsEngine else { return }
+                self.handleTimeTick(seconds: time.seconds, player: self.primaryPlayer)
+            }
+        }
+        timeObserverSecondary = secondaryPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            Task { @MainActor [weak self] in
+                guard let self = self, !self.usingPrimaryPlayer, !self.isUsingEffectsEngine else { return }
+                self.handleTimeTick(seconds: time.seconds, player: self.secondaryPlayer)
+            }
+        }
+        engineTimeTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                await MainActor.run { [weak self] in
+                    guard let self = self, self.isUsingEffectsEngine else { return }
+                    let sec = self.effectsEngine.currentTime()
+                    let dur = self.effectsEngine.duration
+                    if dur.isFinite && dur > 0 { self.duration = dur }
+                    self.handleTimeTick(seconds: sec, player: nil)
                 }
             }
+        }
+    }
+
+    private func handleTimeTick(seconds sec: Double, player: AVPlayer?) {
+        if sec.isFinite && sec >= 0 {
+            currentTime = sec
+        }
+        if let p = player, let itemDur = p.currentItem?.duration.seconds, itemDur.isFinite && itemDur > 0 {
+            duration = itemDur
+        }
+        if isPlaying {
+            let now = Date()
+            if let last = lastTickTime {
+                let dt = now.timeIntervalSince(last)
+                if dt > 0 && dt < 2.0 {
+                    accumulatedListenTime += dt
+                }
+            }
+            lastTickTime = now
+
+            if abs(currentTime - lastPersistedTime) >= 5.0 {
+                lastPersistedTime = currentTime
+                persistQueueState()
+            }
+
+            checkCrossfadeTrigger()
         }
     }
 
@@ -231,6 +310,8 @@ final class AudioPlayerManager: ObservableObject {
         consecutiveErrors = 0
         pendingRestoreTime = nil
         autoSkipTask?.cancel()
+        cancelCrossfade()
+        invalidateAllPrefetch()
 
         self.activeWaveMode = waveMode
         let items = tracks.map { QueueItem(track: $0) }
@@ -264,6 +345,7 @@ final class AudioPlayerManager: ObservableObject {
         consecutiveErrors = 0
         pendingRestoreTime = nil
         autoSkipTask?.cancel()
+        cancelCrossfade()
         currentIndex = index
         persistQueueState()
         loadAndPlayCurrent(autoPlay: true)
@@ -280,30 +362,35 @@ final class AudioPlayerManager: ObservableObject {
         queueItems.insert(item, at: insertIdx)
         originalQueue.append(item)
         persistQueueState()
+        schedulePrefetchWindow()
     }
 
     func removeFromQueue(at offsets: IndexSet) {
-        guard !queueItems.isEmpty else { return }
-        let wasPlaying = isPlaying
-        let removedCurrent = offsets.contains(currentIndex)
-        let removedIDs = Set(offsets.compactMap { queueItems.indices.contains($0) ? queueItems[$0].id : nil })
+        let wasPlayingCurrent = offsets.contains(currentIndex)
         let currentItemID = queueItems.indices.contains(currentIndex) ? queueItems[currentIndex].id : nil
+        let removedTrackIDs = offsets.compactMap { queueItems.indices.contains($0) ? queueItems[$0].track.id : nil }
 
         queueItems.remove(atOffsets: offsets)
-        originalQueue.removeAll { removedIDs.contains($0.id) }
+        originalQueue.removeAll { item in !queueItems.contains(where: { $0.id == item.id }) }
+        for tid in removedTrackIDs {
+            prefetchedCache.removeValue(forKey: tid)
+            prefetchTasks.removeValue(forKey: tid)?.cancel()
+        }
 
         if queueItems.isEmpty {
             stop()
             return
         }
-        if removedCurrent {
+
+        if wasPlayingCurrent {
             currentIndex = min(currentIndex, queueItems.count - 1)
             pendingRestoreTime = nil
-            loadAndPlayCurrent(autoPlay: wasPlaying)
+            loadAndPlayCurrent(autoPlay: isPlaying)
         } else if let cid = currentItemID, let newIdx = queueItems.firstIndex(where: { $0.id == cid }) {
             currentIndex = newIdx
         }
         persistQueueState()
+        schedulePrefetchWindow()
     }
 
     func removeTrack(id trackID: String) {
@@ -316,9 +403,8 @@ final class AudioPlayerManager: ObservableObject {
 
         queueItems.removeAll { $0.track.id == trackID }
         originalQueue.removeAll { $0.track.id == trackID }
-        if prefetchedNext?.trackID == trackID {
-            prefetchedNext = nil
-        }
+        prefetchedCache.removeValue(forKey: trackID)
+        prefetchTasks.removeValue(forKey: trackID)?.cancel()
 
         if queueItems.isEmpty {
             stop()
@@ -335,6 +421,7 @@ final class AudioPlayerManager: ObservableObject {
             currentIndex = min(currentIndex, queueItems.count - 1)
         }
         persistQueueState()
+        schedulePrefetchWindow()
     }
 
     func moveInQueue(from source: IndexSet, to destination: Int) {
@@ -347,6 +434,7 @@ final class AudioPlayerManager: ObservableObject {
             currentIndex = newIdx
         }
         persistQueueState()
+        schedulePrefetchWindow()
     }
 
     func refreshTrackMetadata(trackID: String) {
@@ -379,12 +467,26 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func play() {
-        if player.currentItem == nil, currentTrack != nil {
+        if isUsingEffectsEngine {
+            activateAudioSession()
+            effectsEngine.play(fadeDuration: 0.25)
+            isPlaying = true
+            lastTickTime = Date()
+            updateNowPlayingInfo()
+            return
+        }
+
+        if activePlayer.currentItem == nil, currentTrack != nil {
             loadAndPlayCurrent(autoPlay: true)
             return
         }
         activateAudioSession()
-        player.play()
+        fadeAVPlayerVolume(activePlayer, from: 0.0, to: 1.0, duration: 0.25, pauseAfterFade: false)
+        let targetRate = currentEffectiveAVPlayerRate()
+        activePlayer.play()
+        if targetRate != 1.0 {
+            activePlayer.rate = targetRate
+        }
         isPlaying = true
         lastTickTime = Date()
         updateNowPlayingInfo()
@@ -392,10 +494,16 @@ final class AudioPlayerManager: ObservableObject {
 
     func pause() {
         autoSkipTask?.cancel()
+        cancelCrossfade()
         endResolveBackgroundTask()
-        player.pause()
         isPlaying = false
         lastTickTime = nil
+
+        if isUsingEffectsEngine {
+            effectsEngine.pause(fadeDuration: 0.25)
+        } else {
+            fadeAVPlayerVolume(activePlayer, from: activePlayer.volume, to: 0.0, duration: 0.25, pauseAfterFade: true)
+        }
         updateNowPlayingInfo()
         persistQueueState()
     }
@@ -405,11 +513,17 @@ final class AudioPlayerManager: ObservableObject {
         queueGeneration = UUID()
         loadTask?.cancel()
         autoSkipTask?.cancel()
-        prefetchTask?.cancel()
-        prefetchedNext = nil
+        waveEnrichTask?.cancel()
+        cancelCrossfade()
+        avFadeTask?.cancel()
+        invalidateAllPrefetch()
         endResolveBackgroundTask()
-        player.pause()
-        player.replaceCurrentItem(with: nil)
+        effectsEngine.stop()
+        isUsingEffectsEngine = false
+        primaryPlayer.pause()
+        primaryPlayer.replaceCurrentItem(with: nil)
+        secondaryPlayer.pause()
+        secondaryPlayer.replaceCurrentItem(with: nil)
         deactivateAudioSession()
         isPlaying = false
         isLoadingStream = false
@@ -426,7 +540,14 @@ final class AudioPlayerManager: ObservableObject {
 
     func seek(to seconds: Double) {
         let target = max(0, min(seconds, max(duration, 0)))
-        if player.currentItem == nil {
+        if isUsingEffectsEngine {
+            effectsEngine.seek(to: target)
+            currentTime = target
+            updateNowPlayingInfo()
+            persistQueueState()
+            return
+        }
+        if activePlayer.currentItem == nil {
             currentTime = target
             pendingRestoreTime = target
             updateNowPlayingInfo()
@@ -434,7 +555,7 @@ final class AudioPlayerManager: ObservableObject {
             return
         }
         let cm = CMTime(seconds: target, preferredTimescale: 600)
-        player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        activePlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.currentTime = target
                 self?.updateNowPlayingInfo()
@@ -443,9 +564,264 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
+    func syncEffectsStateIfNeeded() {
+        guard let track = currentTrack else { return }
+        let wantsEngine = shouldUseEffectsEngine(for: track)
+        if wantsEngine != isUsingEffectsEngine {
+            let resumeTime = currentTime
+            let wasPlaying = isPlaying
+            pendingRestoreTime = resumeTime
+            loadAndPlayCurrent(autoPlay: wasPlaying)
+        } else if !isUsingEffectsEngine {
+            let rate = currentEffectiveAVPlayerRate()
+            activePlayer.currentItem?.audioTimePitchAlgorithm = abs(rate - 1.0) > 0.01 ? .varispeed : .timeDomain
+            if isPlaying {
+                activePlayer.rate = rate
+            }
+        }
+        updateNowPlayingInfo()
+    }
+
+    private func shouldUseEffectsEngine(for track: Track) -> Bool {
+        guard effectsEngine.config.isEffectActive,
+              let rel = track.relativeAudioPath else {
+            return false
+        }
+        let fileURL = StorageManager.shared.resolveAudioURL(relativePath: rel)
+        return FileManager.default.fileExists(atPath: fileURL.path) && effectsEngine.canOpenFile(fileURL)
+    }
+
+    private func currentEffectiveAVPlayerRate() -> Float {
+        guard effectsEngine.config.isEffectActive else { return 1.0 }
+        return min(max(effectsEngine.config.speedRate, 0.6), 1.5)
+    }
+
+    private func fadeAVPlayerVolume(_ player: AVPlayer, from start: Float, to end: Float, duration: Double, pauseAfterFade: Bool) {
+        avFadeTask?.cancel()
+        let token = UUID()
+        fadeGeneration = token
+        player.volume = start
+        let steps = max(Int(duration * 24), 4)
+        let stepNs = UInt64((duration / Double(steps)) * 1_000_000_000)
+
+        avFadeTask = Task { @MainActor [weak self] in
+            for s in 1...steps {
+                try? await Task.sleep(nanoseconds: stepNs)
+                guard let self = self, !Task.isCancelled, self.fadeGeneration == token else { return }
+                let t = Float(s) / Float(steps)
+                player.volume = start + (end - start) * t
+            }
+            guard let self = self, !Task.isCancelled, self.fadeGeneration == token else { return }
+            player.volume = end
+            if pauseAfterFade {
+                player.pause()
+                player.volume = 1.0
+            }
+        }
+    }
+
+    // MARK: - Crossfade Logic
+
+    private func cancelCrossfade() {
+        crossfadeTask?.cancel()
+        crossfadeTask = nil
+        isCrossfading = false
+        crossfadedFromTrackID = nil
+        primaryPlayer.volume = 1.0
+        secondaryPlayer.volume = 1.0
+        effectsEngine.setMasterVolume(1.0)
+    }
+
+    private func checkCrossfadeTrigger() {
+        guard crossfadeEnabled,
+              repeatMode != .one,
+              !isCrossfading,
+              duration > crossfadeSeconds + 3.0 else { return }
+        let remaining = duration - currentTime
+        guard remaining > 0.2 && remaining <= crossfadeSeconds else { return }
+        guard let cur = currentTrack, crossfadedFromTrackID != cur.id else { return }
+        guard let nextIdx = resolveNextTrackIndex() else { return }
+
+        crossfadedFromTrackID = cur.id
+        beginCrossfade(toIndex: nextIdx, duration: min(crossfadeSeconds, max(remaining, 1.0)))
+    }
+
+    private func resolveNextTrackIndex() -> Int? {
+        if currentIndex + 1 < queueItems.count {
+            return currentIndex + 1
+        }
+        if repeatMode == .all && !queueItems.isEmpty {
+            return 0
+        }
+        return nil
+    }
+
+    private func beginCrossfade(toIndex nextIdx: Int, duration fadeDuration: Double) {
+        guard queueItems.indices.contains(nextIdx) else { return }
+        let nextTrack = queueItems[nextIdx].track
+        let nextRelURL: URL? = nextTrack.relativeAudioPath.map { StorageManager.shared.resolveAudioURL(relativePath: $0) }
+        let nextWantsEngine = effectsEngine.config.isEffectActive && nextRelURL != nil &&
+            FileManager.default.fileExists(atPath: nextRelURL!.path) && effectsEngine.canOpenFile(nextRelURL!)
+
+        // Case 1: Both current and next use AudioEffectsEngine
+        if isUsingEffectsEngine && nextWantsEngine, let fileURL = nextRelURL {
+            isCrossfading = true
+            flushListeningEvent(wasSkipped: false)
+            currentIndex = nextIdx
+            duration = nextTrack.duration
+            currentTime = 0
+            refreshCurrentArtwork(for: nextTrack)
+            startTelemetry(for: nextTrack.id)
+            let fmt = nextTrack.format.isEmpty ? fileURL.pathExtension.uppercased() : nextTrack.format
+            playbackBadge = "Офлайн • \(fmt) • EQ"
+
+            do {
+                try effectsEngine.crossfadeTo(url: fileURL, duration: fadeDuration)
+                persistQueueState()
+                schedulePrefetchWindow()
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64((fadeDuration + 0.2) * 1_000_000_000))
+                    self?.isCrossfading = false
+                    self?.crossfadedFromTrackID = nil
+                }
+            } catch {
+                isCrossfading = false
+                loadAndPlayCurrent(autoPlay: true)
+            }
+            return
+        }
+
+        // Case 2: Resolve AVPlayerItem for next track (offline / prefetched / local HLS)
+        var nextItem: AVPlayerItem?
+        var nextBadge = ""
+
+        if let fileURL = nextRelURL, FileManager.default.fileExists(atPath: fileURL.path), !nextWantsEngine {
+            nextItem = AVPlayerItem(asset: AVURLAsset(url: fileURL))
+            let fmt = nextTrack.format.isEmpty ? fileURL.pathExtension.uppercased() : nextTrack.format
+            nextBadge = "Офлайн • \(fmt)"
+        } else if let cached = validPrefetchedEntry(for: nextTrack.id) {
+            nextItem = cached.item
+            nextBadge = cached.badge
+        } else if (nextTrack.hlsBookmarkData != nil || nextTrack.hlsRelativePath != nil),
+                  let resolved = StorageManager.shared.resolveHLSAsset(bookmarkData: nextTrack.hlsBookmarkData, fallbackRelativePath: nextTrack.hlsRelativePath) {
+            nextItem = AVPlayerItem(asset: AVURLAsset(url: resolved.url))
+            nextBadge = nextTrack.format.isEmpty ? "Офлайн • HLS" : "Офлайн • \(nextTrack.format)"
+        }
+
+        // If next track isn't ready yet (or requires network resolve), skip crossfade and let normal transition handle it
+        if nextWantsEngine, let fileURL = nextRelURL, !isUsingEffectsEngine {
+            // Crossfade from AVPlayer -> AudioEffectsEngine
+            isCrossfading = true
+            let outgoingPlayer = activePlayer
+            flushListeningEvent(wasSkipped: false)
+            currentIndex = nextIdx
+            duration = nextTrack.duration
+            currentTime = 0
+            refreshCurrentArtwork(for: nextTrack)
+            startTelemetry(for: nextTrack.id)
+            let fmt = nextTrack.format.isEmpty ? fileURL.pathExtension.uppercased() : nextTrack.format
+            playbackBadge = "Офлайн • \(fmt) • EQ"
+
+            do {
+                try effectsEngine.loadAndPlay(url: fileURL, startTime: 0, autoPlay: true, fadeInDuration: fadeDuration)
+                isUsingEffectsEngine = true
+                runDualCrossfadeAVToEngine(outgoing: outgoingPlayer, duration: fadeDuration)
+                persistQueueState()
+                schedulePrefetchWindow()
+            } catch {
+                isCrossfading = false
+                loadAndPlayCurrent(autoPlay: true)
+            }
+            return
+        }
+
+        guard let incomingItem = nextItem else { return }
+
+        isCrossfading = true
+        let wasFromEngine = isUsingEffectsEngine
+        let outgoingPlayer = activePlayer
+        let incomingPlayer = inactivePlayer
+
+        flushListeningEvent(wasSkipped: false)
+        currentIndex = nextIdx
+        duration = nextTrack.duration
+        currentTime = 0
+        refreshCurrentArtwork(for: nextTrack)
+        startTelemetry(for: nextTrack.id)
+        playbackBadge = nextBadge
+
+        incomingItem.preferredForwardBufferDuration = 15.0
+        let rate = currentEffectiveAVPlayerRate()
+        incomingItem.audioTimePitchAlgorithm = abs(rate - 1.0) > 0.01 ? .varispeed : .timeDomain
+
+        usingPrimaryPlayer.toggle()
+        isUsingEffectsEngine = false
+        clearItemObservers()
+        attachItemObservers(to: incomingItem)
+        incomingPlayer.replaceCurrentItem(with: incomingItem)
+        incomingPlayer.volume = 0.0
+        incomingPlayer.play()
+        if rate != 1.0 { incomingPlayer.rate = rate }
+
+        let steps = max(Int(fadeDuration * 20), 6)
+        let stepNs = UInt64((fadeDuration / Double(steps)) * 1_000_000_000)
+
+        crossfadeTask = Task { @MainActor [weak self] in
+            for step in 1...steps {
+                try? await Task.sleep(nanoseconds: stepNs)
+                if Task.isCancelled { return }
+                let t = Float(step) / Float(steps)
+                let smooth = t * t * (3 - 2 * t)
+                if wasFromEngine {
+                    self?.effectsEngine.setMasterVolume(1.0 - smooth)
+                } else {
+                    outgoingPlayer.volume = 1.0 - smooth
+                }
+                incomingPlayer.volume = smooth
+            }
+            guard let self = self, !Task.isCancelled else { return }
+            if wasFromEngine {
+                self.effectsEngine.stop()
+                self.effectsEngine.setMasterVolume(1.0)
+            } else {
+                outgoingPlayer.pause()
+                outgoingPlayer.replaceCurrentItem(with: nil)
+                outgoingPlayer.volume = 1.0
+            }
+            incomingPlayer.volume = 1.0
+            self.isCrossfading = false
+            self.crossfadedFromTrackID = nil
+            self.persistQueueState()
+            self.schedulePrefetchWindow()
+        }
+    }
+
+    private func runDualCrossfadeAVToEngine(outgoing: AVPlayer, duration fadeDuration: Double) {
+        let steps = max(Int(fadeDuration * 20), 6)
+        let stepNs = UInt64((fadeDuration / Double(steps)) * 1_000_000_000)
+        crossfadeTask = Task { @MainActor [weak self] in
+            for step in 1...steps {
+                try? await Task.sleep(nanoseconds: stepNs)
+                if Task.isCancelled { return }
+                let t = Float(step) / Float(steps)
+                let smooth = t * t * (3 - 2 * t)
+                outgoing.volume = 1.0 - smooth
+            }
+            guard let self = self, !Task.isCancelled else { return }
+            outgoing.pause()
+            outgoing.replaceCurrentItem(with: nil)
+            outgoing.volume = 1.0
+            self.isCrossfading = false
+            self.crossfadedFromTrackID = nil
+        }
+    }
+
+    // MARK: - Next / Previous / Wave
+
     func nextTrack(userInitiated: Bool = true) {
         guard !queueItems.isEmpty else { return }
         autoSkipTask?.cancel()
+        cancelCrossfade()
         if userInitiated {
             ThemeManager.shared.triggerHaptic(.light)
             consecutiveErrors = 0
@@ -511,6 +887,7 @@ final class AudioPlayerManager: ObservableObject {
                     }
                 }
                 self.persistQueueState()
+                self.schedulePrefetchWindow()
             }
         }
     }
@@ -562,7 +939,6 @@ final class AudioPlayerManager: ObservableObject {
 
                 for t in onlineFiltered { self.discoveredTrackIDs.insert(t.id) }
 
-                // Interleave 50/50 online discoveries + library favorites
                 var blended: [Track] = []
                 var seen = Set<String>()
                 let maxCount = max(onlineFiltered.count, localFiltered.count)
@@ -591,6 +967,7 @@ final class AudioPlayerManager: ObservableObject {
                         }
                     } else {
                         self.persistQueueState()
+                        self.schedulePrefetchWindow()
                     }
                 } else if advanceOnFinish {
                     self.pause()
@@ -605,6 +982,7 @@ final class AudioPlayerManager: ObservableObject {
         consecutiveErrors = 0
         pendingRestoreTime = nil
         autoSkipTask?.cancel()
+        cancelCrossfade()
 
         if currentTime > 3.5 {
             seek(to: 0)
@@ -635,10 +1013,13 @@ final class AudioPlayerManager: ObservableObject {
             queueItems = [currentItem] + rest
             currentIndex = 0
         } else if !originalQueue.isEmpty {
-            queueItems = originalQueue
+            let liveByID = Dictionary(uniqueKeysWithValues: queueItems.map { ($0.id, $0) })
+            let restored = originalQueue.compactMap { liveByID[$0.id] }
+            queueItems = restored.isEmpty ? queueItems : restored
             currentIndex = queueItems.firstIndex(where: { $0.id == currentItem.id }) ?? 0
         }
         persistQueueState()
+        schedulePrefetchWindow()
     }
 
     func cycleRepeatMode() {
@@ -702,46 +1083,113 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
-    // MARK: - Prefetch Next Track
+    // MARK: - 4-Track Network Prefetch Window
 
-    private func prefetchUpcomingTrackIfNeeded() {
-        let nextIdx = currentIndex + 1
-        guard queueItems.indices.contains(nextIdx) else { return }
-        let nextTrack = queueItems[nextIdx].track
-        if nextTrack.isAvailableOffline || !nextTrack.canStream { return }
-        if prefetchedNext?.trackID == nextTrack.id || prefetchTask != nil { return }
-        guard NetworkMonitor.shared.isConnected,
-              let provider = ProviderRegistry.shared.provider(for: nextTrack.sourceID) else { return }
+    private func invalidateAllPrefetch() {
+        for (_, task) in prefetchTasks {
+            task.cancel()
+        }
+        prefetchTasks.removeAll()
+        prefetchedCache.removeAll()
+    }
 
-        prefetchTask = Task {
-            defer {
-                Task { @MainActor [weak self] in
-                    self?.prefetchTask = nil
-                }
+    private func validPrefetchedEntry(for trackID: String) -> PrefetchedEntry? {
+        guard let entry = prefetchedCache.removeValue(forKey: trackID) else { return nil }
+        if Date().timeIntervalSince(entry.createdAt) >= prefetchTTL {
+            return nil
+        }
+        return entry
+    }
+
+    private func schedulePrefetchWindow() {
+        guard NetworkMonitor.shared.isConnected, !queueItems.isEmpty else { return }
+
+        let upper = min(currentIndex + maxPrefetchWindow, queueItems.count - 1)
+        let windowTracks: [Track]
+        if currentIndex + 1 <= upper {
+            windowTracks = (currentIndex + 1...upper).map { queueItems[$0].track }
+        } else {
+            windowTracks = []
+        }
+        let windowIDs = Set(windowTracks.map(\.id))
+
+        // Cancel tasks outside the 4-track window
+        for (tid, task) in prefetchTasks where !windowIDs.contains(tid) {
+            task.cancel()
+            prefetchTasks.removeValue(forKey: tid)
+        }
+
+        // Purge stale or out-of-window cached items
+        let now = Date()
+        for (tid, entry) in prefetchedCache {
+            if !windowIDs.contains(tid) || now.timeIntervalSince(entry.createdAt) >= prefetchTTL {
+                prefetchedCache.removeValue(forKey: tid)
             }
-            do {
-                let remoteURL = nextTrack.remoteURL.flatMap { URL(string: $0) }
-                let streamTier = ProviderRegistry.shared.audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi)
-                let resolved = try await provider.resolvePlaybackAsset(trackID: nextTrack.remoteID, remoteURL: remoteURL, preferredQuality: streamTier)
-                try Task.checkCancellation()
+        }
 
-                await MainActor.run {
-                    let kbpsSuffix = resolved.bitrateKbps.map { " \($0)k" } ?? ""
-                    let peak = streamTier.preferredPeakBitRate
-                    switch resolved.kind {
-                    case .remoteDirect(let url, let headers, let fmt):
-                        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-                        self.prefetchedNext = (nextTrack.id, asset, "Поток • \(nextTrack.sourceBadge) \(fmt)\(kbpsSuffix)", peak)
-                    case .remoteHLS(let url, let headers, _):
-                        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-                        self.prefetchedNext = (nextTrack.id, asset, "Поток • \(nextTrack.sourceBadge) HLS\(kbpsSuffix)", peak)
-                    default:
-                        break
+        // Start up to maxConcurrentPrefetch (2) tasks in window order
+        for track in windowTracks {
+            if prefetchTasks.count >= maxConcurrentPrefetch { break }
+            if track.isAvailableOffline || !track.canStream { continue }
+            if prefetchedCache[track.id] != nil || prefetchTasks[track.id] != nil { continue }
+            guard let provider = ProviderRegistry.shared.provider(for: track.sourceID) else { continue }
+
+            let generation = queueGeneration
+            let streamTier = ProviderRegistry.shared.audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi)
+            let tid = track.id
+
+            let task = Task { [weak self] in
+                defer {
+                    Task { @MainActor [weak self] in
+                        self?.prefetchTasks.removeValue(forKey: tid)
+                        self?.schedulePrefetchWindow()
                     }
                 }
-            } catch {
-                // Ignore prefetch errors
+                do {
+                    let remoteURL = track.remoteURL.flatMap { URL(string: $0) }
+                    let resolved = try await provider.resolvePlaybackAsset(
+                        trackID: track.remoteID,
+                        remoteURL: remoteURL,
+                        preferredQuality: streamTier
+                    )
+                    try Task.checkCancellation()
+
+                    let avAsset: AVURLAsset
+                    let badge: String
+                    let kbpsSuffix = resolved.bitrateKbps.map { " \($0)k" } ?? ""
+
+                    switch resolved.kind {
+                    case .remoteDirect(let url, let headers, let fmt):
+                        avAsset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+                        badge = "Поток • \(track.sourceBadge) \(fmt)\(kbpsSuffix)"
+                    case .remoteHLS(let url, let headers, _):
+                        avAsset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+                        badge = "Поток • \(track.sourceBadge) HLS\(kbpsSuffix)"
+                    default:
+                        return
+                    }
+
+                    // Warm up playable metadata and initial buffer
+                    _ = try? await avAsset.load(.isPlayable)
+                    try Task.checkCancellation()
+
+                    await MainActor.run { [weak self] in
+                        guard let self = self, self.queueGeneration == generation else { return }
+                        let item = AVPlayerItem(asset: avAsset)
+                        item.preferredForwardBufferDuration = 15.0
+                        item.preferredPeakBitRate = streamTier.preferredPeakBitRate
+                        self.prefetchedCache[tid] = PrefetchedEntry(
+                            trackID: tid,
+                            item: item,
+                            badge: badge,
+                            createdAt: Date()
+                        )
+                    }
+                } catch {
+                    // Ignore prefetch errors silently
+                }
             }
+            prefetchTasks[tid] = task
         }
     }
 
@@ -749,6 +1197,7 @@ final class AudioPlayerManager: ObservableObject {
 
     private func loadAndPlayCurrent(autoPlay: Bool = true) {
         loadTask?.cancel()
+        avFadeTask?.cancel()
         clearItemObservers()
         lastError = nil
         currentTime = pendingRestoreTime ?? 0
@@ -759,19 +1208,48 @@ final class AudioPlayerManager: ObservableObject {
         queueItems[currentIndex].track = track
         duration = track.duration
         refreshCurrentArtwork(for: track)
-
         startTelemetry(for: track.id)
 
+        // Start 4-track prefetch window immediately upon loading current track
+        schedulePrefetchWindow()
+
+        // 1. Local file (with AudioEffectsEngine if EQ/effects enabled, otherwise AVPlayer)
         if let relAudio = track.relativeAudioPath {
             let fileURL = StorageManager.shared.resolveAudioURL(relativePath: relAudio)
             if FileManager.default.fileExists(atPath: fileURL.path) {
                 let fmt = track.format.isEmpty ? fileURL.pathExtension.uppercased() : track.format
+                if shouldUseEffectsEngine(for: track) {
+                    activePlayer.pause()
+                    activePlayer.replaceCurrentItem(with: nil)
+                    isUsingEffectsEngine = true
+                    playbackBadge = "Офлайн • \(fmt) • EQ"
+                    do {
+                        if autoPlay { activateAudioSession() }
+                        let startAt = pendingRestoreTime ?? 0
+                        pendingRestoreTime = nil
+                        try effectsEngine.loadAndPlay(url: fileURL, startTime: startAt, autoPlay: autoPlay, fadeInDuration: autoPlay ? 0.2 : 0)
+                        duration = effectsEngine.duration > 0 ? effectsEngine.duration : track.duration
+                        isPlaying = autoPlay
+                        isLoadingStream = false
+                        updateNowPlayingInfo()
+                        return
+                    } catch {
+                        isUsingEffectsEngine = false
+                    }
+                }
+
+                effectsEngine.stop()
+                isUsingEffectsEngine = false
                 playbackBadge = "Офлайн • \(fmt)"
                 attachAndPlay(asset: AVURLAsset(url: fileURL), track: track, autoPlay: autoPlay)
                 return
             }
         }
 
+        effectsEngine.stop()
+        isUsingEffectsEngine = false
+
+        // 2. Offline HLS
         if track.hlsBookmarkData != nil || track.hlsRelativePath != nil,
            let resolved = StorageManager.shared.resolveHLSAsset(
                bookmarkData: track.hlsBookmarkData,
@@ -795,10 +1273,10 @@ final class AudioPlayerManager: ObservableObject {
             return
         }
 
-        if let cached = prefetchedNext, cached.trackID == track.id {
-            prefetchedNext = nil
+        // 3. Instant pickup from 4-track pre-warmed cache
+        if let cached = validPrefetchedEntry(for: track.id) {
             playbackBadge = cached.badge
-            attachAndPlay(asset: cached.asset, track: track, autoPlay: autoPlay, preferredPeakBitRate: cached.peakBitRate)
+            attachAndPlay(item: cached.item, track: track, autoPlay: autoPlay)
             return
         }
 
@@ -825,7 +1303,7 @@ final class AudioPlayerManager: ObservableObject {
 
         if !autoPlay {
             playbackBadge = "Готово"
-            player.replaceCurrentItem(with: nil)
+            activePlayer.replaceCurrentItem(with: nil)
             updateNowPlayingInfo()
             return
         }
@@ -897,26 +1375,25 @@ final class AudioPlayerManager: ObservableObject {
     private func handlePlaybackFailure(message: String) {
         endResolveBackgroundTask()
         lastError = message
-        playbackBadge = "Ошибка"
+        isPlaying = false
         consecutiveErrors += 1
 
-        guard queueItems.count > 1 && consecutiveErrors < 3 else {
-            isPlaying = false
-            return
-        }
-
-        autoSkipTask?.cancel()
-        autoSkipTask = Task {
-            try? await Task.sleep(nanoseconds: 650_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                self.nextTrack(userInitiated: false)
+        if consecutiveErrors < 4 && queueItems.count > 1 {
+            let generation = queueGeneration
+            autoSkipTask?.cancel()
+            autoSkipTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self = self, self.queueGeneration == generation else { return }
+                    self.nextTrack(userInitiated: false)
+                }
             }
         }
     }
 
     private func findNextOfflineIndex(after idx: Int) -> Int? {
-        guard queueItems.count > 1 else { return nil }
+        guard !queueItems.isEmpty else { return nil }
         for offset in 1..<queueItems.count {
             let candidateIdx = (idx + offset) % queueItems.count
             let candidate = queueItems[candidateIdx].track
@@ -928,40 +1405,73 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func observeTimeControlStatus() {
-        timeControlObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
-            let status = player.timeControlStatus
+        timeControlObserverPrimary = primaryPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
+            let status = p.timeControlStatus
             Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                switch status {
-                case .waitingToPlayAtSpecifiedRate:
-                    if self.isPlaying {
-                        self.isLoadingStream = true
-                    }
-                case .playing:
-                    self.isLoadingStream = false
-                    self.lastError = nil
-                    self.consecutiveErrors = 0
-                    self.endResolveBackgroundTask()
-                    self.updateNowPlayingInfo()
-                case .paused:
-                    self.isLoadingStream = false
-                @unknown default:
-                    break
-                }
+                guard let self = self, self.usingPrimaryPlayer, !self.isUsingEffectsEngine else { return }
+                self.handleTimeControlChange(status)
             }
+        }
+        timeControlObserverSecondary = secondaryPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
+            let status = p.timeControlStatus
+            Task { @MainActor [weak self] in
+                guard let self = self, !self.usingPrimaryPlayer, !self.isUsingEffectsEngine else { return }
+                self.handleTimeControlChange(status)
+            }
+        }
+    }
+
+    private func handleTimeControlChange(_ status: AVPlayer.TimeControlStatus) {
+        switch status {
+        case .waitingToPlayAtSpecifiedRate:
+            if isPlaying {
+                isLoadingStream = true
+            }
+        case .playing:
+            isLoadingStream = false
+            lastError = nil
+            consecutiveErrors = 0
+            endResolveBackgroundTask()
+            updateNowPlayingInfo()
+        case .paused:
+            isLoadingStream = false
+        @unknown default:
+            break
         }
     }
 
     private func attachAndPlay(asset: AVURLAsset, track: Track, autoPlay: Bool, preferredPeakBitRate: Double = 0) {
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 12.0
+        item.preferredForwardBufferDuration = 15.0
         item.preferredPeakBitRate = preferredPeakBitRate
+        attachAndPlay(item: item, track: track, autoPlay: autoPlay)
+    }
 
+    private func attachAndPlay(item: AVPlayerItem, track: Track, autoPlay: Bool) {
+        let rate = currentEffectiveAVPlayerRate()
+        item.audioTimePitchAlgorithm = abs(rate - 1.0) > 0.01 ? .varispeed : .timeDomain
+        attachItemObservers(to: item)
+
+        inactivePlayer.pause()
+        inactivePlayer.replaceCurrentItem(with: nil)
+        activePlayer.volume = 1.0
+        activePlayer.replaceCurrentItem(with: item)
+
+        if autoPlay {
+            play()
+        } else {
+            activePlayer.pause()
+            isPlaying = false
+            updateNowPlayingInfo()
+        }
+    }
+
+    private func attachItemObservers(to item: AVPlayerItem) {
         itemStatusObserver = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
             let st = observedItem.status
             let errMsg = observedItem.error?.localizedDescription
             Task { @MainActor [weak self] in
-                guard let self = self else { return }
+                guard let self = self, !self.isUsingEffectsEngine else { return }
                 if st == .failed {
                     self.isLoadingStream = false
                     self.handlePlaybackFailure(message: errMsg ?? "Не удалось загрузить аудиопоток")
@@ -982,8 +1492,9 @@ final class AudioPlayerManager: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.consecutiveErrors = 0
-                self?.nextTrack(userInitiated: false)
+                guard let self = self, !self.isUsingEffectsEngine, !self.isCrossfading else { return }
+                self.consecutiveErrors = 0
+                self.nextTrack(userInitiated: false)
             }
         }
 
@@ -994,17 +1505,9 @@ final class AudioPlayerManager: ObservableObject {
         ) { [weak self] notif in
             let err = notif.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
             Task { @MainActor [weak self] in
-                self?.handlePlaybackFailure(message: err?.localizedDescription ?? "Ошибка воспроизведения")
+                guard let self = self, !self.isUsingEffectsEngine else { return }
+                self.handlePlaybackFailure(message: err?.localizedDescription ?? "Ошибка воспроизведения")
             }
-        }
-
-        player.replaceCurrentItem(with: item)
-        if autoPlay {
-            play()
-        } else {
-            player.pause()
-            isPlaying = false
-            updateNowPlayingInfo()
         }
     }
 
@@ -1095,12 +1598,13 @@ final class AudioPlayerManager: ObservableObject {
 
     func updateNowPlayingInfo() {
         guard let track = currentTrack else { return }
+        let rate: Double = isPlaying ? Double(isUsingEffectsEngine ? effectsEngine.config.speedRate : currentEffectiveAVPlayerRate()) : 0.0
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist,
             MPMediaItemPropertyPlaybackDuration: duration > 0 ? duration : track.duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
+            MPNowPlayingInfoPropertyPlaybackRate: rate
         ]
         if !track.album.isEmpty {
             info[MPMediaItemPropertyAlbumTitle] = track.album

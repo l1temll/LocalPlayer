@@ -8,6 +8,7 @@ struct PlaylistDetailView: View {
 
     let playlist: Playlist
     @State private var tracks: [Track] = []
+    @State private var isRefreshing: Bool = false
 
     private var offlineCount: Int {
         tracks.filter(\.isAvailableOffline).count
@@ -52,12 +53,12 @@ struct PlaylistDetailView: View {
                     VStack(spacing: 4) {
                         Text(playlist.title)
                             .font(.system(size: 22, weight: .bold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(theme.primaryTextColor)
                             .multilineTextAlignment(.center)
 
                         Text("\(tracks.count) треков • \(totalDurationText) • Офлайн: \(offlineCount)")
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.secondaryTextColor)
                     }
 
                     HStack(spacing: 12) {
@@ -72,7 +73,7 @@ struct PlaylistDetailView: View {
                                 .foregroundStyle(theme.accentColor)
                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressScale)
 
                         Button {
                             player.playQueue(tracks.shuffled(), startIndex: 0)
@@ -85,7 +86,7 @@ struct PlaylistDetailView: View {
                                 .foregroundStyle(theme.accentColor)
                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressScale)
                     }
 
                     if tracks.contains(where: { !$0.isAvailableOffline && $0.canStream }) {
@@ -101,7 +102,7 @@ struct PlaylistDetailView: View {
                                 .foregroundStyle(theme.accentColor)
                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressScale)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -114,13 +115,47 @@ struct PlaylistDetailView: View {
                     }
                     .listRowBackground(Color.clear)
                     .listRowSeparatorTint(Color.white.opacity(0.08))
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            container.deleteTrack(track)
+                            loadTracks()
+                        } label: {
+                            Label("Удалить", systemImage: "trash")
+                        }
+
+                        Button {
+                            container.removeTrack(track, fromPlaylist: playlist)
+                            loadTracks()
+                        } label: {
+                            Label("Убрать из плейлиста", systemImage: "minus.circle")
+                        }
+                        .tint(.orange)
+                    }
                 }
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
         }
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+        .toolbar {
+            if let src = playlist.sourceURL, !src.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        refreshFromSource()
+                    } label: {
+                        if isRefreshing {
+                            ProgressView()
+                                .tint(theme.accentColor)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(theme.accentColor)
+                        }
+                    }
+                    .disabled(isRefreshing)
+                }
+            }
+        }
         .onAppear { loadTracks() }
         .onChange(of: container.playlists) { _, _ in
             loadTracks()
@@ -141,5 +176,24 @@ struct PlaylistDetailView: View {
         }
         let lookup = Dictionary(uniqueKeysWithValues: allTracks.map { ($0.id, $0) })
         tracks = tracks.compactMap { lookup[$0.id] }
+    }
+
+    private func refreshFromSource() {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        Task {
+            do {
+                _ = try await container.refreshPlaylist(playlist)
+                await MainActor.run {
+                    isRefreshing = false
+                    loadTracks()
+                }
+            } catch {
+                await MainActor.run {
+                    isRefreshing = false
+                    container.showToast("Ошибка обновления: \(error.localizedDescription)")
+                }
+            }
+        }
     }
 }

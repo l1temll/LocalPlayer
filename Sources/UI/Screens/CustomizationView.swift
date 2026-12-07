@@ -54,7 +54,7 @@ struct CustomizationView: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(preset.rawValue)
                                         .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(.white)
+                                        .foregroundStyle(theme.primaryTextColor)
                                     Text(preset.description)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
@@ -191,7 +191,7 @@ struct CustomizationView: View {
                                     .frame(width: 22)
 
                                 Text(tab.rawValue)
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(theme.primaryTextColor)
 
                                 Spacer()
 
@@ -423,7 +423,7 @@ struct CustomizationView: View {
                         )
                     )
                     .frame(width: 48, height: 48)
-                    .overlay(Image(systemName: "music.note").foregroundStyle(.white))
+                    .overlay(Image(systemName: "music.note").foregroundStyle(theme.onAccentColor))
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Пример трека • Apple Music")

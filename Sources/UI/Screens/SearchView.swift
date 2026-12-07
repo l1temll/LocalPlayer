@@ -123,7 +123,7 @@ struct SearchView: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Быстрый доступ")
                     .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(theme.primaryTextColor)
 
                 LazyVGrid(columns: browseColumns, spacing: 12) {
                     browseCard(
@@ -201,7 +201,7 @@ struct SearchView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(theme.primaryTextColor)
                         .lineLimit(1)
                     Text(subtitle)
                         .font(.system(size: 11, weight: .medium))
@@ -267,7 +267,7 @@ struct SearchView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(remote.title)
                             .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(theme.primaryTextColor)
                             .lineLimit(1)
                         HStack(spacing: 5) {
                             Text(remote.artist)

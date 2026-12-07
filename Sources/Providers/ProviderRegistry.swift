@@ -12,6 +12,9 @@ struct RemoteExtractorConfig: Codable, Sendable {
     var youtubePoToken: String?
     var youtubeCookie: String?
     var youtubeRegion: String?
+    var spotifyClientID: String?
+    var spotifyClientSecret: String?
+    var spotifySpDc: String?
 }
 
 final class ProviderRegistry: Sendable {
@@ -30,6 +33,9 @@ final class ProviderRegistry: Sendable {
     private static let qualityDefaultsKey = "lp_audio_quality_settings_v1"
     private static let cookieKeychainAccount = "youtube_cookie"
     private static let poTokenKeychainAccount = "youtube_po_token"
+    private static let spotifyClientIDAccount = "spotify_client_id"
+    private static let spotifyClientSecretAccount = "spotify_client_secret"
+    private static let spotifySpDcAccount = "spotify_sp_dc"
 
     var remoteConfig: RemoteExtractorConfig {
         configLock.withLock { $0 }
@@ -85,6 +91,25 @@ final class ProviderRegistry: Sendable {
         persistConfig(updated)
     }
 
+    func updateLocalSpotifyOverrides(clientID: String?, clientSecret: String?, spDc: String?) {
+        let updated = configLock.withLock { state -> RemoteExtractorConfig in
+            if let cid = clientID {
+                let t = cid.trimmingCharacters(in: .whitespacesAndNewlines)
+                state.spotifyClientID = t.isEmpty ? nil : t
+            }
+            if let sec = clientSecret {
+                let t = sec.trimmingCharacters(in: .whitespacesAndNewlines)
+                state.spotifyClientSecret = t.isEmpty ? nil : t
+            }
+            if let sp = spDc {
+                let t = sp.trimmingCharacters(in: .whitespacesAndNewlines)
+                state.spotifySpDc = t.isEmpty ? nil : t
+            }
+            return state
+        }
+        persistConfig(updated)
+    }
+
     private func persistConfig(_ config: RemoteExtractorConfig) {
         if let cookie = config.youtubeCookie, !cookie.isEmpty {
             KeychainHelper.save(cookie, account: Self.cookieKeychainAccount)
@@ -96,10 +121,28 @@ final class ProviderRegistry: Sendable {
         } else {
             KeychainHelper.delete(account: Self.poTokenKeychainAccount)
         }
+        if let cid = config.spotifyClientID, !cid.isEmpty {
+            KeychainHelper.save(cid, account: Self.spotifyClientIDAccount)
+        } else {
+            KeychainHelper.delete(account: Self.spotifyClientIDAccount)
+        }
+        if let sec = config.spotifyClientSecret, !sec.isEmpty {
+            KeychainHelper.save(sec, account: Self.spotifyClientSecretAccount)
+        } else {
+            KeychainHelper.delete(account: Self.spotifyClientSecretAccount)
+        }
+        if let sp = config.spotifySpDc, !sp.isEmpty {
+            KeychainHelper.save(sp, account: Self.spotifySpDcAccount)
+        } else {
+            KeychainHelper.delete(account: Self.spotifySpDcAccount)
+        }
 
         var publicCopy = config
         publicCopy.youtubeCookie = nil
         publicCopy.youtubePoToken = nil
+        publicCopy.spotifyClientID = nil
+        publicCopy.spotifyClientSecret = nil
+        publicCopy.spotifySpDc = nil
         if let data = try? JSONEncoder().encode(publicCopy) {
             UserDefaults.standard.set(data, forKey: Self.defaultsKey)
         }
@@ -128,6 +171,9 @@ final class ProviderRegistry: Sendable {
 
         loaded.youtubeCookie = KeychainHelper.load(account: Self.cookieKeychainAccount)
         loaded.youtubePoToken = KeychainHelper.load(account: Self.poTokenKeychainAccount)
+        loaded.spotifyClientID = KeychainHelper.load(account: Self.spotifyClientIDAccount)
+        loaded.spotifyClientSecret = KeychainHelper.load(account: Self.spotifyClientSecretAccount)
+        loaded.spotifySpDc = KeychainHelper.load(account: Self.spotifySpDcAccount)
 
         configLock.withLock { state in
             state = loaded
@@ -153,6 +199,9 @@ final class ProviderRegistry: Sendable {
             if next.youtubeRegion == nil { next.youtubeRegion = state.youtubeRegion }
             if next.youtubeCookie == nil { next.youtubeCookie = state.youtubeCookie }
             if next.youtubePoToken == nil { next.youtubePoToken = state.youtubePoToken }
+            if next.spotifyClientID == nil { next.spotifyClientID = state.spotifyClientID }
+            if next.spotifyClientSecret == nil { next.spotifyClientSecret = state.spotifyClientSecret }
+            if next.spotifySpDc == nil { next.spotifySpDc = state.spotifySpDc }
             state = next
             return next
         }

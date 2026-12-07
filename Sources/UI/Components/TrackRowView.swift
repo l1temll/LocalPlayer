@@ -54,14 +54,14 @@ struct TrackRowView: View {
                             }
                             Text(track.title)
                                 .font(.system(size: 15, weight: isCurrent ? .semibold : .regular))
-                                .foregroundStyle(isCurrent ? theme.accentColor : .white)
+                                .foregroundStyle(isCurrent ? theme.accentColor : theme.primaryTextColor)
                                 .lineLimit(1)
                         }
 
                         HStack(spacing: 5) {
                             Text(track.artist)
                                 .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(theme.secondaryTextColor)
                                 .lineLimit(1)
 
                             if cfg.showRowSourceBadge {

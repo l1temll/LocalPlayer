@@ -35,8 +35,9 @@ struct LocalPlayerApp: App {
                 .environmentObject(container.player)
                 .environmentObject(container.downloads)
                 .environmentObject(container.network)
+                .environmentObject(AudioEffectsEngine.shared)
                 .environmentObject(theme)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(theme.isLightBackground ? .light : .dark)
                 .tint(theme.accentColor)
                 .fontDesign(theme.config.fontDesign.swiftUIDesign)
         }

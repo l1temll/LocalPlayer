@@ -42,7 +42,7 @@ struct LibraryView: View {
 
                                         Text(category.rawValue)
                                             .font(.system(size: 19, weight: .regular))
-                                            .foregroundStyle(.white)
+                                            .foregroundStyle(theme.primaryTextColor)
 
                                         Spacer()
 
@@ -66,6 +66,10 @@ struct LibraryView: View {
                                         .padding(.leading, 44)
                                 }
                             }
+                        }
+
+                        if !container.tracks.isEmpty {
+                            smartPlaylistsSection
                         }
 
                         if theme.config.showRecentlyAddedGrid && (!container.playlists.isEmpty || !container.tracks.isEmpty) {
@@ -185,6 +189,51 @@ struct LibraryView: View {
         }
     }
 
+    private var smartPlaylistsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Умные плейлисты")
+                .font(.system(size: 21, weight: .bold))
+                .foregroundStyle(theme.primaryTextColor)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(SmartPlaylistKind.allCases) { kind in
+                        let count = container.tracks(for: kind).count
+                        NavigationLink {
+                            SmartPlaylistDetailView(kind: kind)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Image(systemName: kind.systemImage)
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(theme.accentColor)
+                                        .frame(width: 30, height: 30)
+                                        .background(theme.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    Spacer()
+                                    Text("\(count)")
+                                        .font(.caption.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(theme.secondaryTextColor)
+                                }
+                                Text(kind.rawValue)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(theme.primaryTextColor)
+                                    .lineLimit(1)
+                                Text(kind.subtitle)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(theme.secondaryTextColor)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 170, alignment: .leading)
+                            .padding(12)
+                            .adaptiveCard(radius: 14)
+                        }
+                        .buttonStyle(.pressScale)
+                    }
+                }
+            }
+        }
+    }
+
     private var recentlyAddedGrid: some View {
         let columns = [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
         let recentTracks = Array(container.tracks.prefix(12))
@@ -192,7 +241,7 @@ struct LibraryView: View {
         return VStack(alignment: .leading, spacing: 14) {
             Text("Недавно добавленные")
                 .font(.system(size: 21, weight: .bold))
-                .foregroundStyle(.white)
+                .foregroundStyle(theme.primaryTextColor)
 
             LazyVGrid(columns: columns, spacing: 16) {
                 ForEach(container.playlists.prefix(4)) { playlist in
@@ -222,7 +271,7 @@ struct LibraryView: View {
 
                             Text(playlist.title)
                                 .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(theme.primaryTextColor)
                                 .lineLimit(1)
 
                             Text("Плейлист • Офлайн: \(playlist.offlineCount)")
@@ -253,7 +302,7 @@ struct LibraryView: View {
 
                             Text(track.title)
                                 .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(theme.primaryTextColor)
                                 .lineLimit(1)
 
                             Text(track.artist)
@@ -276,6 +325,7 @@ struct SongsCollectionView: View {
 
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var theme: ThemeManager
 
     let title: String
@@ -336,6 +386,22 @@ struct SongsCollectionView: View {
                     }
                     .listRowBackground(Color.clear)
                     .listRowSeparatorTint(Color.white.opacity(0.08))
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            container.deleteTrack(track)
+                        } label: {
+                            Label("Удалить", systemImage: "trash")
+                        }
+
+                        if track.isAvailableOffline && track.canStream {
+                            Button {
+                                downloads.removeOfflineCopy(for: track)
+                            } label: {
+                                Label("Удалить загрузку", systemImage: "arrow.down.circle.dotted")
+                            }
+                            .tint(.orange)
+                        }
+                    }
                 }
             }
             .listStyle(.plain)
@@ -371,7 +437,7 @@ struct PlaylistsListView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(playlist.title)
                                     .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(theme.primaryTextColor)
                                 Text("\(playlist.trackCount) треков • Офлайн: \(playlist.offlineCount)")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -427,7 +493,7 @@ struct ArtistsListView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(artistGroup.name)
                                     .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(theme.primaryTextColor)
                                 Text("\(artistGroup.tracks.count) треков")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -447,7 +513,9 @@ struct ArtistsListView: View {
 }
 
 struct ArtistDetailView: View {
+    @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var theme: ThemeManager
     let group: ArtistGroup
 
@@ -491,6 +559,22 @@ struct ArtistDetailView: View {
                         player.playQueue(group.tracks, startIndex: idx)
                     }
                     .listRowBackground(Color.clear)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            container.deleteTrack(track)
+                        } label: {
+                            Label("Удалить", systemImage: "trash")
+                        }
+
+                        if track.isAvailableOffline && track.canStream {
+                            Button {
+                                downloads.removeOfflineCopy(for: track)
+                            } label: {
+                                Label("Удалить загрузку", systemImage: "arrow.down.circle.dotted")
+                            }
+                            .tint(.orange)
+                        }
+                    }
                 }
             }
             .listStyle(.plain)
@@ -544,7 +628,7 @@ struct AlbumsListView: View {
 
                                     Text(album.title)
                                         .font(.system(size: 14, weight: .medium))
-                                        .foregroundStyle(.white)
+                                        .foregroundStyle(theme.primaryTextColor)
                                         .lineLimit(1)
                                     Text(album.artist)
                                         .font(.caption)
@@ -565,7 +649,9 @@ struct AlbumsListView: View {
 }
 
 struct AlbumDetailView: View {
+    @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var theme: ThemeManager
     let album: AlbumGroup
 
@@ -622,6 +708,22 @@ struct AlbumDetailView: View {
                         player.playQueue(album.tracks, startIndex: idx)
                     }
                     .listRowBackground(Color.clear)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            container.deleteTrack(track)
+                        } label: {
+                            Label("Удалить", systemImage: "trash")
+                        }
+
+                        if track.isAvailableOffline && track.canStream {
+                            Button {
+                                downloads.removeOfflineCopy(for: track)
+                            } label: {
+                                Label("Удалить загрузку", systemImage: "arrow.down.circle.dotted")
+                            }
+                            .tint(.orange)
+                        }
+                    }
                 }
             }
             .listStyle(.plain)

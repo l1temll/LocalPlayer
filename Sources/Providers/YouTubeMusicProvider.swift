@@ -2,6 +2,7 @@ import Foundation
 
 actor YouTubeSessionContextStore {
     private var cachedVisitorData: String?
+    private var lastVisitorInvalidatedAt: Date?
     private var cachedCipherOps: [CipherOp]?
     private var cipherFetchedAt: Date?
     private var cipherFailedAt: Date?
@@ -14,12 +15,18 @@ actor YouTubeSessionContextStore {
 
     func resetCaches() {
         cachedVisitorData = nil
+        lastVisitorInvalidatedAt = nil
         cachedCipherOps = nil
         cipherFetchedAt = nil
         cipherFailedAt = nil
     }
 
     func invalidateVisitorData() {
+        let now = Date()
+        if let last = lastVisitorInvalidatedAt, now.timeIntervalSince(last) < 5.0 {
+            return
+        }
+        lastVisitorInvalidatedAt = now
         cachedVisitorData = nil
     }
 
@@ -229,6 +236,29 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
 
     func resetSessionCaches() async {
         await sessionStore.resetCaches()
+    }
+
+    func invalidateSessionAfterStream403() async {
+        await sessionStore.invalidateVisitorData()
+    }
+
+    private func probeStreamURL(_ url: URL, headers: [String: String]) async -> Bool {
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        for (k, v) in headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        req.timeoutInterval = 8
+        do {
+            let (_, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse else { return false }
+            guard http.statusCode == 200 || http.statusCode == 206 else { return false }
+            let mime = (http.mimeType ?? "").lowercased()
+            return !mime.contains("text/html")
+        } catch {
+            return false
+        }
     }
 
     func canHandle(url: URL) -> Bool {
@@ -590,20 +620,22 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
                     let rDefault = isDefaultAudioTrack(rhs)
                     if lDefault != rDefault { return lDefault }
 
+                    let lDrc = isDrcTrack(lhs)
+                    let rDrc = isDrcTrack(rhs)
+                    if lDrc != rDrc { return !lDrc }
+
                     let lb = lhs["bitrate"] as? Int ?? 0
                     let rb = rhs["bitrate"] as? Int ?? 0
+                    let l140 = (lhs["itag"] as? Int) == 140
+                    let r140 = (rhs["itag"] as? Int) == 140
 
                     switch preferredQuality {
                     case .standard:
                         let lTarget = abs(lb - 70_000)
                         let rTarget = abs(rb - 70_000)
                         if lTarget != rTarget { return lTarget < rTarget }
-                    case .high:
-                        let lCap = lb <= 192_000
-                        let rCap = rb <= 192_000
-                        if lCap != rCap { return lCap }
-                        if lb != rb { return lb > rb }
-                    case .maximum:
+                    case .high, .maximum:
+                        if l140 != r140 { return l140 }
                         let lq = audioQualityRank(lhs)
                         let rq = audioQualityRank(rhs)
                         if lq != rq { return lq > rq }
@@ -615,34 +647,54 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
                     return lsr > rsr
                 }
 
+            var sawProbeFailure = false
             for fmt in mp4Candidates {
                 if let streamURL = await resolveFormatURL(fmt) {
-                    let bps = fmt["bitrate"] as? Int
-                    let kbps = bps.map { max(1, $0 / 1000) }
-                    return PlaybackAsset(kind: .remoteDirect(url: streamURL, headers: headers, format: "M4A"), bitrateKbps: kbps)
+                    if await probeStreamURL(streamURL, headers: headers) {
+                        let bps = fmt["bitrate"] as? Int
+                        let kbps = bps.map { max(1, $0 / 1000) }
+                        return PlaybackAsset(kind: .remoteDirect(url: streamURL, headers: headers, format: "M4A"), bitrateKbps: kbps)
+                    } else {
+                        sawProbeFailure = true
+                    }
                 }
             }
 
             if fallbackHLS == nil,
                let hlsStr = streamingData["hlsManifestUrl"] as? String,
-               let hlsURL = URL(string: hlsStr) {
+               let hlsURL = URL(string: hlsStr),
+               await probeStreamURL(hlsURL, headers: headers) {
                 fallbackHLS = PlaybackAsset(kind: .remoteHLS(url: hlsURL, headers: headers, format: "HLS"), bitrateKbps: nil)
             }
 
             if fallbackMuxed == nil {
                 let formats = streamingData["formats"] as? [[String: Any]] ?? []
                 for fmt in formats where ((fmt["mimeType"] as? String) ?? "").lowercased().contains("mp4") {
-                    if let streamURL = await resolveFormatURL(fmt) {
+                    if let streamURL = await resolveFormatURL(fmt),
+                       await probeStreamURL(streamURL, headers: headers) {
                         fallbackMuxed = PlaybackAsset(kind: .remoteDirect(url: streamURL, headers: headers, format: "MP4"), bitrateKbps: nil)
                         break
                     }
                 }
+            }
+
+            if sawProbeFailure {
+                lastReason = "YouTube вернул HTTP 403 при проверке потока"
+                await sessionStore.invalidateVisitorData()
             }
         }
 
         if let hls = fallbackHLS { return hls }
         if let muxed = fallbackMuxed { return muxed }
         throw ProviderError.streamUnavailable(lastReason)
+    }
+
+    private func isDrcTrack(_ fmt: [String: Any]) -> Bool {
+        if (fmt["isDrc"] as? Bool) == true { return true }
+        if let xtags = (fmt["xtags"] as? String)?.lowercased(), xtags.contains("drc") {
+            return true
+        }
+        return false
     }
 
     private func isCompatibleMP4Audio(_ fmt: [String: Any]) -> Bool {

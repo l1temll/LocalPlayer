@@ -19,18 +19,23 @@ struct SpotifyPlaylistStub: Sendable {
     let sourceURL: URL
     let artworkURL: URL?
     let tracks: [SpotifyTrackStub]
+    let usedEmbedFallback: Bool
+    let isPotentiallyTruncated: Bool
 }
 
 struct SpotifyImportResult: Sendable {
     let playlist: RemotePlaylist
     let totalCount: Int
     let matchedCount: Int
+    let usedEmbedFallback: Bool
+    let isPotentiallyTruncated: Bool
 }
 
 final class SpotifyImportService: Sendable {
     static let shared = SpotifyImportService()
 
     private let userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    private let maxSpotifyTracks = 2000
 
     private init() {}
 
@@ -59,18 +64,21 @@ final class SpotifyImportService: Sendable {
         preferredSource: SpotifyMatchSource = .auto,
         onProgress: @escaping @Sendable (Int, Int, String) -> Void
     ) async throws -> SpotifyImportResult {
+        onProgress(0, 0, "Получаем список треков из Spotify...")
         let stub = try await fetchSpotifyMetadata(from: rawInput)
         let total = stub.tracks.count
         guard total > 0 else {
             throw ProviderError.parseFailed("В плейлисте Spotify не найдено треков. Убедись, что он открытый (Public).")
         }
 
-        await MainActor.run {
-            onProgress(0, total, "Найдено \(total) треков в «\(stub.title)». Ищем лучшие совпадения...")
-        }
+        let embedPrefix = stub.usedEmbedFallback && stub.isPotentiallyTruncated
+            ? "Embed-лимит (~100). "
+            : ""
+        onProgress(0, total, "\(embedPrefix)Получено: \(total) • Подбор: 0 / \(total)...")
 
         var indexedResults = Array<RemoteTrack?>(repeating: nil, count: total)
         var completed = 0
+        var matched = 0
         let batchSize = 4
 
         var start = 0
@@ -83,15 +91,17 @@ final class SpotifyImportService: Sendable {
                 for idx in slice {
                     let item = stub.tracks[idx]
                     group.addTask {
-                        let matched = await self.findBestMatch(for: item, source: preferredSource)
-                        return (idx, matched)
+                        let match = await self.findBestMatchWithRetry(for: item, source: preferredSource)
+                        return (idx, match)
                     }
                 }
                 for await (idx, track) in group {
                     indexedResults[idx] = track
                     completed += 1
-                    let snapshot = completed
-                    onProgress(snapshot, total, "Подбор треков: \(snapshot) из \(total)...")
+                    if track != nil { matched += 1 }
+                    let snapDone = completed
+                    let snapMatched = matched
+                    onProgress(snapDone, total, "\(embedPrefix)Получено: \(total) • Найдено: \(snapMatched) / \(snapDone)...")
                 }
             }
             start = end
@@ -109,10 +119,16 @@ final class SpotifyImportService: Sendable {
             artworkURL: stub.artworkURL,
             tracks: matchedTracks
         )
-        return SpotifyImportResult(playlist: playlist, totalCount: total, matchedCount: matchedTracks.count)
+        return SpotifyImportResult(
+            playlist: playlist,
+            totalCount: total,
+            matchedCount: matchedTracks.count,
+            usedEmbedFallback: stub.usedEmbedFallback,
+            isPotentiallyTruncated: stub.isPotentiallyTruncated
+        )
     }
 
-    // MARK: - Spotify Embed Metadata Extraction
+    // MARK: - Full Spotify Metadata Extraction (Web API / sp_dc / Embed)
 
     func fetchSpotifyMetadata(from rawInput: String) async throws -> SpotifyPlaylistStub {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -123,6 +139,187 @@ final class SpotifyImportService: Sendable {
             throw ProviderError.invalidURL
         }
 
+        let cfg = ProviderRegistry.shared.remoteConfig
+
+        // 1. Official Spotify Web API via Client Credentials (unlimited pagination up to 2000 tracks)
+        if let clientID = cfg.spotifyClientID, !clientID.isEmpty,
+           let clientSecret = cfg.spotifyClientSecret, !clientSecret.isEmpty,
+           let token = await fetchClientCredentialsToken(clientID: clientID, clientSecret: clientSecret),
+           let apiStub = try? await fetchViaSpotifyWebAPI(entityType: entityType, entityID: entityID, sourceURL: expandedURL, token: token) {
+            return apiStub
+        }
+
+        // 2. Spotify Web Access Token via sp_dc cookie (unlimited pagination up to 2000 tracks)
+        if let spDc = cfg.spotifySpDc, !spDc.isEmpty,
+           let token = await fetchWebAccessToken(spDcCookie: spDc),
+           let apiStub = try? await fetchViaSpotifyWebAPI(entityType: entityType, entityID: entityID, sourceURL: expandedURL, token: token) {
+            return apiStub
+        }
+
+        // 3. Embed HTML + optional anonymous token pagination attempt
+        let embedResult = try await fetchViaEmbed(entityType: entityType, entityID: entityID, sourceURL: expandedURL)
+        if entityType == "playlist",
+           let anonToken = embedResult.anonymousToken,
+           embedResult.stub.tracks.count >= 90 || embedResult.isExcessive {
+            if let fullAPI = try? await fetchViaSpotifyWebAPI(entityType: entityType, entityID: entityID, sourceURL: expandedURL, token: anonToken),
+               fullAPI.tracks.count > embedResult.stub.tracks.count {
+                return fullAPI
+            }
+        }
+        return embedResult.stub
+    }
+
+    private func fetchClientCredentialsToken(clientID: String, clientSecret: String) async -> String? {
+        guard let url = URL(string: "https://accounts.spotify.com/api/token"),
+              let credsData = "\(clientID):\(clientSecret)".data(using: .utf8) else {
+            return nil
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Basic \(credsData.base64EncodedString())", forHTTPHeaderField: "Authorization")
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.httpBody = "grant_type=client_credentials".data(using: .utf8)
+        req.timeoutInterval = 15
+
+        guard let (data, response) = try? await URLSession.shared.data(for: req),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let token = json["access_token"] as? String, !token.isEmpty else {
+            return nil
+        }
+        return token
+    }
+
+    private func fetchWebAccessToken(spDcCookie: String) async -> String? {
+        guard let url = URL(string: "https://open.spotify.com/get_access_token?reason=transport&productType=web_player") else {
+            return nil
+        }
+        var req = URLRequest(url: url)
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("sp_dc=\(spDcCookie)", forHTTPHeaderField: "Cookie")
+        req.setValue("https://open.spotify.com/", forHTTPHeaderField: "Referer")
+        req.timeoutInterval = 15
+
+        guard let (data, response) = try? await URLSession.shared.data(for: req),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let token = json["accessToken"] as? String, !token.isEmpty else {
+            return nil
+        }
+        return token
+    }
+
+    private func fetchViaSpotifyWebAPI(
+        entityType: String,
+        entityID: String,
+        sourceURL: URL,
+        token: String
+    ) async throws -> SpotifyPlaylistStub {
+        func apiGet(_ urlString: String) async throws -> [String: Any] {
+            guard let url = URL(string: urlString) else { throw ProviderError.invalidURL }
+            var req = URLRequest(url: url)
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+            req.timeoutInterval = 20
+            let (data, response) = try await URLSession.shared.data(for: req)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw ProviderError.httpStatus(http.statusCode, "Spotify API HTTP \(http.statusCode)")
+            }
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw ProviderError.parseFailed("Пустой ответ Spotify API")
+            }
+            return json
+        }
+
+        if entityType == "track" {
+            let json = try await apiGet("https://api.spotify.com/v1/tracks/\(entityID)")
+            let title = (json["name"] as? String) ?? "Spotify Track"
+            let artists = (json["artists"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: ", ")
+            let durMs = (json["duration_ms"] as? Double) ?? Double((json["duration_ms"] as? Int) ?? 0)
+            let albumImages = ((json["album"] as? [String: Any])?["images"] as? [[String: Any]]) ?? []
+            let artURL = (albumImages.first?["url"] as? String).flatMap { URL(string: $0) }
+            return SpotifyPlaylistStub(
+                title: title,
+                sourceURL: sourceURL,
+                artworkURL: artURL,
+                tracks: [SpotifyTrackStub(title: title, artist: artists, durationSec: durMs / 1000.0)],
+                usedEmbedFallback: false,
+                isPotentiallyTruncated: false
+            )
+        }
+
+        if entityType == "album" {
+            let meta = try await apiGet("https://api.spotify.com/v1/albums/\(entityID)")
+            let title = (meta["name"] as? String) ?? "Spotify Album"
+            let images = (meta["images"] as? [[String: Any]]) ?? []
+            let artURL = (images.first?["url"] as? String).flatMap { URL(string: $0) }
+
+            var tracks: [SpotifyTrackStub] = []
+            var offset = 0
+            while tracks.count < maxSpotifyTracks {
+                let page = try await apiGet("https://api.spotify.com/v1/albums/\(entityID)/tracks?limit=50&offset=\(offset)")
+                let items = (page["items"] as? [[String: Any]]) ?? []
+                if items.isEmpty { break }
+                for item in items {
+                    guard let tTitle = item["name"] as? String, !tTitle.isEmpty else { continue }
+                    let artists = (item["artists"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: ", ")
+                    let durMs = (item["duration_ms"] as? Double) ?? Double((item["duration_ms"] as? Int) ?? 0)
+                    tracks.append(SpotifyTrackStub(title: tTitle, artist: artists, durationSec: durMs / 1000.0))
+                }
+                if page["next"] == nil || (page["next"] is NSNull) { break }
+                offset += 50
+            }
+            return SpotifyPlaylistStub(
+                title: title,
+                sourceURL: sourceURL,
+                artworkURL: artURL,
+                tracks: tracks,
+                usedEmbedFallback: false,
+                isPotentiallyTruncated: false
+            )
+        }
+
+        // Playlist pagination: limit=100, offset = 0, 100, 200... up to 2000
+        let meta = try await apiGet("https://api.spotify.com/v1/playlists/\(entityID)?fields=name,images,tracks.total")
+        let title = (meta["name"] as? String) ?? "Spotify Плейлист"
+        let images = (meta["images"] as? [[String: Any]]) ?? []
+        let artURL = (images.first?["url"] as? String).flatMap { URL(string: $0) }
+
+        var tracks: [SpotifyTrackStub] = []
+        var offset = 0
+        while tracks.count < maxSpotifyTracks {
+            try Task.checkCancellation()
+            let page = try await apiGet("https://api.spotify.com/v1/playlists/\(entityID)/tracks?limit=100&offset=\(offset)&fields=items(track(name,duration_ms,artists(name),is_local)),next,total")
+            let items = (page["items"] as? [[String: Any]]) ?? []
+            if items.isEmpty { break }
+            for entry in items {
+                guard let track = entry["track"] as? [String: Any],
+                      let tTitle = track["name"] as? String, !tTitle.isEmpty else { continue }
+                let artists = (track["artists"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: ", ")
+                let durMs = (track["duration_ms"] as? Double) ?? Double((track["duration_ms"] as? Int) ?? 0)
+                tracks.append(SpotifyTrackStub(title: tTitle, artist: artists, durationSec: durMs / 1000.0))
+            }
+            if page["next"] == nil || (page["next"] is NSNull) { break }
+            offset += 100
+        }
+
+        return SpotifyPlaylistStub(
+            title: title,
+            sourceURL: sourceURL,
+            artworkURL: artURL,
+            tracks: Array(tracks.prefix(maxSpotifyTracks)),
+            usedEmbedFallback: false,
+            isPotentiallyTruncated: false
+        )
+    }
+
+    private func fetchViaEmbed(
+        entityType: String,
+        entityID: String,
+        sourceURL: URL
+    ) async throws -> (stub: SpotifyPlaylistStub, anonymousToken: String?, isExcessive: Bool) {
         guard let embedURL = URL(string: "https://open.spotify.com/embed/\(entityType)/\(entityID)") else {
             throw ProviderError.invalidURL
         }
@@ -152,8 +349,13 @@ final class SpotifyImportService: Sendable {
             throw ProviderError.parseFailed("Не удалось разобрать треки Spotify (возможно, плейлист приватный)")
         }
 
+        let settings = state["settings"] as? [String: Any]
+        let session = settings?["session"] as? [String: Any]
+        let anonToken = session?["accessToken"] as? String
+
         let rawTitle = (entity["name"] as? String) ?? (entity["title"] as? String) ?? "Spotify Плейлист"
         let coverArt = extractCoverArtURL(from: entity)
+        let isExcessive = (entity["isExcessive"] as? Bool) == true
 
         var stubs: [SpotifyTrackStub] = []
         if let trackList = entity["trackList"] as? [[String: Any]], !trackList.isEmpty {
@@ -174,12 +376,16 @@ final class SpotifyImportService: Sendable {
             }
         }
 
-        return SpotifyPlaylistStub(
+        let truncated = entityType == "playlist" && (isExcessive || stubs.count >= 95)
+        let stub = SpotifyPlaylistStub(
             title: rawTitle,
-            sourceURL: expandedURL,
+            sourceURL: sourceURL,
             artworkURL: coverArt,
-            tracks: stubs
+            tracks: stubs,
+            usedEmbedFallback: true,
+            isPotentiallyTruncated: truncated
         )
+        return (stub, anonToken, isExcessive)
     }
 
     private func normalizeSpotifyURIOrURL(_ raw: String) throws -> URL {
@@ -251,7 +457,15 @@ final class SpotifyImportService: Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    // MARK: - Smart Multi-Source Track Matching
+    // MARK: - Smart Multi-Source Track Matching (with Retry & Provider Fallback)
+
+    private func findBestMatchWithRetry(for stub: SpotifyTrackStub, source: SpotifyMatchSource) async -> RemoteTrack? {
+        if let first = await findBestMatch(for: stub, source: source) {
+            return first
+        }
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        return await findBestMatch(for: stub, source: source)
+    }
 
     private func findBestMatch(for stub: SpotifyTrackStub, source: SpotifyMatchSource) async -> RemoteTrack? {
         let cleanedTitle = cleanTitleForQuery(stub.title)
@@ -264,10 +478,20 @@ final class SpotifyImportService: Sendable {
             if let page = try? await ProviderRegistry.shared.soundCloud.searchPage(query: query, cursor: nil) {
                 candidates = Array(page.tracks.prefix(15))
             }
+            if bestScore(candidates, stub: stub, cleanTitle: cleanedTitle, primaryArtist: primaryArtist) < 0.30,
+               let ytPage = try? await ProviderRegistry.shared.youtubeMusic.searchPage(query: query, cursor: nil) {
+                candidates.append(contentsOf: ytPage.tracks.prefix(12))
+            }
+
         case .youtube:
             if let page = try? await ProviderRegistry.shared.youtubeMusic.searchPage(query: query, cursor: nil) {
                 candidates = Array(page.tracks.prefix(15))
             }
+            if bestScore(candidates, stub: stub, cleanTitle: cleanedTitle, primaryArtist: primaryArtist) < 0.30,
+               let scPage = try? await ProviderRegistry.shared.soundCloud.searchPage(query: query, cursor: nil) {
+                candidates.append(contentsOf: scPage.tracks.prefix(12))
+            }
+
         case .auto:
             async let scTask = try? ProviderRegistry.shared.soundCloud.searchPage(query: query, cursor: nil)
             async let ytTask = try? ProviderRegistry.shared.youtubeMusic.searchPage(query: query, cursor: nil)
@@ -276,28 +500,24 @@ final class SpotifyImportService: Sendable {
             candidates = sc + yt
         }
 
-        // Fallback query without artist if primary query yielded nothing
         if candidates.isEmpty && !primaryArtist.isEmpty && !cleanedTitle.isEmpty {
-            if source != .youtube,
-               let page = try? await ProviderRegistry.shared.soundCloud.searchPage(query: cleanedTitle, cursor: nil) {
+            if let page = try? await ProviderRegistry.shared.soundCloud.searchPage(query: cleanedTitle, cursor: nil) {
                 candidates.append(contentsOf: page.tracks.prefix(10))
             }
-            if source != .soundcloud,
-               let page = try? await ProviderRegistry.shared.youtubeMusic.searchPage(query: cleanedTitle, cursor: nil) {
+            if let page = try? await ProviderRegistry.shared.youtubeMusic.searchPage(query: cleanedTitle, cursor: nil) {
                 candidates.append(contentsOf: page.tracks.prefix(10))
             }
         }
 
         guard !candidates.isEmpty else { return nil }
-
         let scored = candidates
             .map { (track: $0, score: matchScore(candidate: $0, stub: stub, cleanStubTitle: cleanedTitle, primaryArtist: primaryArtist)) }
             .sorted { $0.score > $1.score }
+        return scored.first?.track
+    }
 
-        guard let best = scored.first, best.score > 0.05 else {
-            return scored.first?.track
-        }
-        return best.track
+    private func bestScore(_ list: [RemoteTrack], stub: SpotifyTrackStub, cleanTitle: String, primaryArtist: String) -> Double {
+        list.map { matchScore(candidate: $0, stub: stub, cleanStubTitle: cleanTitle, primaryArtist: primaryArtist) }.max() ?? -1.0
     }
 
     private func matchScore(
@@ -318,7 +538,6 @@ final class SpotifyImportService: Sendable {
 
         var score = 0.0
 
-        // 1. Title similarity (0.0 ... 0.45)
         if !stubTitleTokens.isEmpty && !candTitleTokens.isEmpty {
             let intersection = stubTitleTokens.intersection(candTitleTokens).count
             let union = stubTitleTokens.union(candTitleTokens).count
@@ -330,7 +549,6 @@ final class SpotifyImportService: Sendable {
             score += 0.14
         }
 
-        // 2. Artist similarity (0.0 ... 0.30)
         if !primaryArtistNorm.isEmpty {
             if candArtistNorm == primaryArtistNorm || candArtistNorm.contains(primaryArtistNorm) {
                 score += 0.30
@@ -346,10 +564,8 @@ final class SpotifyImportService: Sendable {
             }
         }
 
-        // 3. Duration closeness (-0.65 ... +0.35)
         if stub.durationSec > 10 && candidate.duration > 0 {
             if candidate.duration < 36 && stub.durationSec >= 55 {
-                // Likely 30s Go+ snippet
                 score -= 0.85
             } else {
                 let diff = abs(candidate.duration - stub.durationSec)
@@ -369,7 +585,6 @@ final class SpotifyImportService: Sendable {
             }
         }
 
-        // 4. Anti-edit / remix / slowed noise penalty (-0.60)
         let noiseKeywords = [
             "slowed", "reverb", "nightcore", "speed up", "sped up", "8d",
             "karaoke", "instrumental", "cover", "bass boosted", "mashup",
@@ -382,7 +597,6 @@ final class SpotifyImportService: Sendable {
             }
         }
 
-        // 5. Gentle SoundCloud preference on ties (higher AAC-160 availability)
         if candidate.sourceID == "soundcloud" {
             score += 0.03
         }

@@ -6,6 +6,7 @@ struct NowPlayingView: View {
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var effects: AudioEffectsEngine
     @EnvironmentObject private var theme: ThemeManager
 
     @State private var isDraggingSlider = false
@@ -14,8 +15,19 @@ struct NowPlayingView: View {
     // Local sheet states so nested sheets open reliably on iOS
     @State private var showQueue = false
     @State private var showCustomization = false
+    @State private var showEqualizer = false
     @State private var inspectingTrack: Track?
     @State private var addToPlaylistTrack: Track?
+
+    // Lyrics & artwork swipe states
+    @State private var showLyrics = false
+    @State private var currentLyrics: TrackLyrics?
+    @State private var isLoadingLyrics = false
+    @State private var preferredLyricsSource: LyricsSource? = nil
+    @State private var showLyricsSearchAlert = false
+    @State private var customLyricsQuery = ""
+    @State private var manualScrollUntil: Date = .distantPast
+    @State private var artworkDragX: CGFloat = 0
 
     private var cfg: ThemeConfig { theme.config }
 
@@ -81,7 +93,34 @@ struct NowPlayingView: View {
 
                         Spacer(minLength: 2)
 
-                        artworkStage(for: track, size: artworkSize)
+                        if showLyrics {
+                            lyricsStage(for: track, height: max(250, artworkSize + 20))
+                                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                        } else {
+                            artworkStage(for: track, size: artworkSize)
+                                .offset(x: artworkDragX)
+                                .gesture(
+                                    DragGesture(minimumDistance: 24)
+                                        .onChanged { value in
+                                            guard abs(value.translation.width) > abs(value.translation.height) * 1.25 else { return }
+                                            artworkDragX = value.translation.width * 0.45
+                                        }
+                                        .onEnded { value in
+                                            let dx = value.translation.width
+                                            let isHorizontal = abs(dx) > abs(value.translation.height) * 1.2
+                                            if isHorizontal && dx < -60 {
+                                                withAnimation(theme.springAnimation) { artworkDragX = 0 }
+                                                player.nextTrack(userInitiated: true)
+                                            } else if isHorizontal && dx > 60 {
+                                                withAnimation(theme.springAnimation) { artworkDragX = 0 }
+                                                player.previousTrack()
+                                            } else {
+                                                withAnimation(theme.springAnimation) { artworkDragX = 0 }
+                                            }
+                                        }
+                                )
+                                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                        }
 
                         Spacer(minLength: 2)
 
@@ -232,16 +271,45 @@ struct NowPlayingView: View {
                                 Image(systemName: "info.circle")
                                     .font(.system(size: 19, weight: .medium))
                                     .foregroundStyle(.white.opacity(0.8))
-                                    .frame(width: 44, height: 34)
+                                    .frame(width: 40, height: 34)
                             }
 
                             Spacer()
 
-                            if cfg.showAirPlayButton {
-                                AirPlayRouteButton(tintColor: .white, activeTintColor: UIColor(theme.accentColor))
-                                    .frame(width: 44, height: 34)
-                                Spacer()
+                            Button {
+                                theme.triggerHaptic(.light)
+                                showEqualizer = true
+                            } label: {
+                                Image(systemName: "slider.vertical.3")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(effects.config.isEffectActive ? theme.accentColor : .white.opacity(0.82))
+                                    .frame(width: 40, height: 34)
                             }
+
+                            Spacer()
+
+                            Button {
+                                theme.triggerHaptic(.light)
+                                withAnimation(theme.springAnimation) {
+                                    showLyrics.toggle()
+                                }
+                                if showLyrics {
+                                    fetchLyrics(for: track, source: preferredLyricsSource)
+                                }
+                            } label: {
+                                Image(systemName: "text.quote")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(showLyrics ? theme.accentColor : .white.opacity(0.82))
+                                    .frame(width: 40, height: 34)
+                            }
+
+                            if cfg.showAirPlayButton {
+                                Spacer()
+                                AirPlayRouteButton(tintColor: .white, activeTintColor: UIColor(theme.accentColor))
+                                    .frame(width: 40, height: 34)
+                            }
+
+                            Spacer()
 
                             Button {
                                 showQueue = true
@@ -257,10 +325,10 @@ struct NowPlayingView: View {
                                             .offset(x: 9, y: -5)
                                     }
                                 }
-                                .frame(width: 44, height: 34)
+                                .frame(width: 40, height: 34)
                             }
                         }
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, 12)
                         .padding(.bottom, 8)
                     }
                     .padding(.top, 14)
@@ -278,6 +346,12 @@ struct NowPlayingView: View {
                 .environmentObject(container)
                 .environmentObject(theme)
         }
+        .sheet(isPresented: $showEqualizer) {
+            EqualizerSheet()
+                .environmentObject(player)
+                .environmentObject(effects)
+                .environmentObject(theme)
+        }
         .sheet(item: $inspectingTrack) { track in
             TrackInspectorSheet(track: track)
                 .environmentObject(container)
@@ -287,6 +361,170 @@ struct NowPlayingView: View {
             AddToPlaylistSheet(track: track)
                 .environmentObject(container)
                 .environmentObject(theme)
+        }
+        .onChange(of: player.currentTrack?.id) { _, _ in
+            if showLyrics, let t = player.currentTrack {
+                fetchLyrics(for: t, source: preferredLyricsSource)
+            } else {
+                currentLyrics = nil
+            }
+        }
+        .alert("Найти другой текст", isPresented: $showLyricsSearchAlert) {
+            TextField("Артист и название трека", text: $customLyricsQuery)
+            Button("Искать") {
+                if let t = player.currentTrack {
+                    fetchLyrics(for: t, source: preferredLyricsSource, customQuery: customLyricsQuery, forceRefresh: true)
+                }
+            }
+            Button("Отмена", role: .cancel) {}
+        }
+    }
+
+    // MARK: - Synced Lyrics Stage
+
+    private func activeLyricIndex(in lyrics: TrackLyrics) -> Int? {
+        guard lyrics.isSynced else { return nil }
+        let t = player.currentTime + 0.15
+        var idxFound: Int?
+        for (idx, line) in lyrics.lines.enumerated() {
+            if let time = line.timeSec, time <= t {
+                idxFound = idx
+            }
+        }
+        return idxFound
+    }
+
+    private func lyricsStage(for track: Track, height: CGFloat) -> some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                ForEach(LyricsSource.allCases) { src in
+                    let isSelected = (currentLyrics?.source ?? preferredLyricsSource ?? .lrclib) == src
+                    Button {
+                        preferredLyricsSource = src
+                        fetchLyrics(for: track, source: src, forceRefresh: true)
+                    } label: {
+                        Text(src.rawValue)
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(isSelected ? .black : .white.opacity(0.85))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(isSelected ? Color.white : Color.white.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+
+                Button {
+                    customLyricsQuery = "\(track.artist) \(track.title)"
+                    showLyricsSearchAlert = true
+                } label: {
+                    Label("Другой текст", systemImage: "magnifyingglass")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.88))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if isLoadingLyrics {
+                Spacer()
+                ProgressView("Ищем текст песни...")
+                    .tint(.white)
+                    .foregroundStyle(.white.opacity(0.8))
+                Spacer()
+            } else if let lyrics = currentLyrics, !lyrics.lines.isEmpty {
+                let activeIdx = activeLyricIndex(in: lyrics)
+                ScrollViewReader { proxy in
+                    ScrollView(showsIndicators: false) {
+                        LazyVStack(alignment: .leading, spacing: 14) {
+                            ForEach(Array(lyrics.lines.enumerated()), id: \.element.id) { idx, line in
+                                let isActive = (activeIdx == idx)
+                                Button {
+                                    if let time = line.timeSec {
+                                        theme.triggerHaptic(.light)
+                                        player.seek(to: time)
+                                        manualScrollUntil = .distantPast
+                                    }
+                                } label: {
+                                    Text(line.text)
+                                        .font(.system(size: isActive ? 22 : 18, weight: isActive ? .bold : .semibold))
+                                        .foregroundStyle(
+                                            lyrics.isSynced
+                                                ? (isActive ? Color.white : Color.white.opacity(0.42))
+                                                : Color.white.opacity(0.88)
+                                        )
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .scaleEffect(isActive ? 1.02 : 1.0, anchor: .leading)
+                                        .animation(.easeOut(duration: 0.2), value: activeIdx)
+                                }
+                                .buttonStyle(.plain)
+                                .id(idx)
+                            }
+                        }
+                        .padding(.vertical, 14)
+                    }
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 12).onChanged { _ in
+                            manualScrollUntil = Date().addingTimeInterval(3.5)
+                        }
+                    )
+                    .onChange(of: activeIdx) { _, newIdx in
+                        guard let idx = newIdx, Date() > manualScrollUntil else { return }
+                        withAnimation(.easeInOut(duration: 0.35)) {
+                            proxy.scrollTo(idx, anchor: .center)
+                        }
+                    }
+                }
+            } else {
+                Spacer()
+                VStack(spacing: 10) {
+                    Image(systemName: "text.bubble")
+                        .font(.system(size: 30))
+                        .foregroundStyle(.white.opacity(0.55))
+                    Text("Текст не найден")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                    Button("Найти вручную") {
+                        customLyricsQuery = "\(track.artist) \(track.title)"
+                        showLyricsSearchAlert = true
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.white.opacity(0.18), in: Capsule())
+                }
+                Spacer()
+            }
+        }
+        .padding(16)
+        .frame(height: height)
+        .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(Color.white.opacity(0.14), lineWidth: 0.7)
+        )
+    }
+
+    private func fetchLyrics(for track: Track, source: LyricsSource?, customQuery: String? = nil, forceRefresh: Bool = false) {
+        let targetID = track.id
+        isLoadingLyrics = true
+        Task {
+            let result = await LyricsService.shared.loadLyrics(
+                for: track,
+                preferredSource: source,
+                customQuery: customQuery,
+                forceRefresh: forceRefresh
+            )
+            await MainActor.run {
+                guard player.currentTrack?.id == targetID else { return }
+                currentLyrics = result
+                isLoadingLyrics = false
+            }
         }
     }
 

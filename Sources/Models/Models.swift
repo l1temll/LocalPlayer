@@ -77,6 +77,42 @@ enum RepeatMode: String, Codable, CaseIterable, Sendable {
     case one
 }
 
+enum SmartPlaylistKind: String, CaseIterable, Identifiable, Sendable {
+    case topMonth = "Топ-25 за месяц"
+    case neverPlayed = "Ни разу не слушал"
+    case recentlyAdded = "Добавлено недавно"
+    case liked = "Любимое"
+    case soundCloud = "Из SoundCloud"
+    case youtubeMusic = "Из YouTube Music"
+    case localFiles = "Локальные файлы"
+
+    var id: String { rawValue }
+
+    var subtitle: String {
+        switch self {
+        case .topMonth: return "Самые прослушиваемые за 30 дней"
+        case .neverPlayed: return "Ещё не звучали в плеере"
+        case .recentlyAdded: return "Последние 40 добавленных"
+        case .liked: return "Отмеченные звёздочкой"
+        case .soundCloud: return "Треки из SoundCloud"
+        case .youtubeMusic: return "Треки из YouTube Music"
+        case .localFiles: return "Импортированные аудиофайлы"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .topMonth: return "flame.fill"
+        case .neverPlayed: return "sparkles"
+        case .recentlyAdded: return "clock.fill"
+        case .liked: return "star.fill"
+        case .soundCloud: return "cloud.fill"
+        case .youtubeMusic: return "play.rectangle.fill"
+        case .localFiles: return "folder.fill"
+        }
+    }
+}
+
 enum WaveMode: String, CaseIterable, Identifiable, Sendable {
     case myWave = "Моя волна"
     case forgotten = "Забытое"
@@ -258,6 +294,31 @@ struct PlaybackAsset: Sendable {
     init(kind: PlaybackAssetKind, bitrateKbps: Int? = nil) {
         self.kind = kind
         self.bitrateKbps = bitrateKbps
+    }
+}
+
+enum LyricsSource: String, CaseIterable, Identifiable, Codable, Sendable {
+    case lrclib = "LRCLIB"
+    case genius = "Genius"
+
+    var id: String { rawValue }
+}
+
+struct LyricLine: Identifiable, Hashable, Sendable {
+    let id: Int
+    let timeSec: Double?
+    let text: String
+}
+
+struct TrackLyrics: Sendable {
+    let trackID: String
+    let source: LyricsSource
+    let plainText: String
+    let lrcText: String?
+    let lines: [LyricLine]
+
+    var isSynced: Bool {
+        lines.contains { $0.timeSec != nil }
     }
 }
 

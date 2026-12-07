@@ -11,11 +11,15 @@ struct SettingsView: View {
     var isPresentedAsSheet: Bool = false
 
     @State private var showCustomizationSheet: Bool = false
+    @State private var showEqualizerSheet: Bool = false
 
     @State private var remoteConfigURL: String = UserDefaults.standard.string(forKey: "lp_remote_config_url") ?? ""
     @State private var ytRegion: String = ProviderRegistry.shared.remoteConfig.youtubeRegion ?? "US"
     @State private var ytCookie: String = ProviderRegistry.shared.remoteConfig.youtubeCookie ?? ""
     @State private var ytPoToken: String = ProviderRegistry.shared.remoteConfig.youtubePoToken ?? ""
+    @State private var spClientID: String = ProviderRegistry.shared.remoteConfig.spotifyClientID ?? ""
+    @State private var spClientSecret: String = ProviderRegistry.shared.remoteConfig.spotifyClientSecret ?? ""
+    @State private var spDc: String = ProviderRegistry.shared.remoteConfig.spotifySpDc ?? ""
 
     @State private var isUpdatingConfig: Bool = false
     @State private var isProcessingBackup: Bool = false
@@ -54,7 +58,7 @@ struct SettingsView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Конструктор интерфейса")
                                     .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(theme.primaryTextColor)
                                 Text("Цвета, Apple Music стиль, вкладки, плеер, обложки")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -66,6 +70,51 @@ struct SettingsView: View {
                         }
                         .padding(.vertical, 4)
                     }
+                }
+
+                Section {
+                    Button {
+                        showEqualizerSheet = true
+                    } label: {
+                        HStack(spacing: 14) {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(theme.accentColor.opacity(0.18))
+                                .frame(width: 38, height: 38)
+                                .overlay(Image(systemName: "slider.vertical.3").foregroundStyle(theme.accentColor))
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Эквалайзер и эффекты")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(theme.primaryTextColor)
+                                Text(AudioEffectsEngine.shared.config.preset.rawValue)
+                                    .font(.caption)
+                                    .foregroundStyle(theme.secondaryTextColor)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
+                    }
+
+                    Toggle("Плавные переходы (Crossfade)", isOn: $player.crossfadeEnabled)
+
+                    if player.crossfadeEnabled {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Длительность перехода")
+                                Spacer()
+                                Text("\(Int(player.crossfadeSeconds)) сек")
+                                    .foregroundStyle(theme.accentColor)
+                                    .monospacedDigit()
+                            }
+                            Slider(value: $player.crossfadeSeconds, in: 1...10, step: 1)
+                                .tint(theme.accentColor)
+                        }
+                    }
+                } header: {
+                    Text("Звук и эффекты")
                 }
 
                 Section {
@@ -190,6 +239,34 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    SecureField("Spotify Client ID (опционально, Keychain)", text: $spClientID)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    SecureField("Spotify Client Secret (опционально, Keychain)", text: $spClientSecret)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    SecureField("Spotify sp_dc Cookie (опционально, Keychain)", text: $spDc)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    Button("Сохранить ключи Spotify") {
+                        ProviderRegistry.shared.updateLocalSpotifyOverrides(
+                            clientID: spClientID,
+                            clientSecret: spClientSecret,
+                            spDc: spDc
+                        )
+                        container.showToast("Параметры Spotify сохранены в Keychain")
+                    }
+                    .foregroundStyle(theme.accentColor)
+                } header: {
+                    Text("Импорт Spotify 400+ треков")
+                } footer: {
+                    Text("Укажите Client ID + Secret (из developer.spotify.com) или cookie sp_dc, чтобы загружать плейлисты на 400+ треков без лимита embed в 100 треков.")
+                }
+
+                Section {
                     if let url = backupFileURL {
                         ShareLink(item: url) {
                             Label("Поделиться резервной копией (JSON)", systemImage: "square.and.arrow.up")
@@ -250,6 +327,12 @@ struct SettingsView: View {
             .sheet(isPresented: $showCustomizationSheet) {
                 CustomizationView()
                     .environmentObject(container)
+                    .environmentObject(theme)
+            }
+            .sheet(isPresented: $showEqualizerSheet) {
+                EqualizerSheet()
+                    .environmentObject(player)
+                    .environmentObject(AudioEffectsEngine.shared)
                     .environmentObject(theme)
             }
             .background {

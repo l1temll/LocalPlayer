@@ -225,8 +225,11 @@ final class DownloadManager: ObservableObject {
 
     private var activeTasks: [String: URLSessionTask] = [:]
     private var resolvingTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+    private var inProcessTasks: [String: Task<Void, Never>] = [:]
+    private var inProcessFallbackIDs: Set<String> = []
     private var cancelledIDs: Set<String> = []
-    private var retriedExpiredIDs: Set<String> = []
+    private var retryCounts: [String: Int] = [:]
+    private var retryWaitTasks: [String: Task<Void, Never>] = [:]
     private var cancellables = Set<AnyCancellable>()
 
     private var bgCompletionHandlers: [String: () -> Void] = [:]
@@ -394,7 +397,9 @@ final class DownloadManager: ObservableObject {
 
         for id in idsToQueue {
             cancelledIDs.remove(id)
-            retriedExpiredIDs.remove(id)
+            retryCounts.removeValue(forKey: id)
+            inProcessFallbackIDs.remove(id)
+            retryWaitTasks.removeValue(forKey: id)?.cancel()
         }
 
         DatabaseManager.shared.batchUpdateDownloadState(trackIDs: idsToQueue, state: .queued, clearError: true)
@@ -407,25 +412,38 @@ final class DownloadManager: ObservableObject {
         let failed = DatabaseManager.shared.fetchTracks(byDownloadStates: [.failed])
         for t in failed {
             cancelledIDs.remove(t.id)
-            retriedExpiredIDs.remove(t.id)
+            retryCounts.removeValue(forKey: t.id)
+            inProcessFallbackIDs.remove(t.id)
+            retryWaitTasks.removeValue(forKey: t.id)?.cancel()
         }
         DatabaseManager.shared.bulkTransitionDownloadState(from: [.failed], to: .queued, clearError: true)
         onBatchLibraryChanged?()
         isPaused = false
-        pumpQueue()
+        Task { @MainActor [weak self] in
+            await ProviderRegistry.shared.youtubeMusic.invalidateSessionAfterStream403()
+            self?.pumpQueue()
+        }
     }
 
     func pauseAll() {
         isPaused = true
-        let activeIDs = Array(Set(Array(activeTasks.keys) + Array(resolvingTasks.keys)))
+        let activeIDs = Array(Set(Array(activeTasks.keys) + Array(resolvingTasks.keys) + Array(inProcessTasks.keys)))
         for (_, entry) in resolvingTasks {
             entry.task.cancel()
         }
         for (_, task) in activeTasks {
             task.cancel()
         }
+        for (_, task) in inProcessTasks {
+            task.cancel()
+        }
+        for (_, task) in retryWaitTasks {
+            task.cancel()
+        }
         resolvingTasks.removeAll()
         activeTasks.removeAll()
+        inProcessTasks.removeAll()
+        retryWaitTasks.removeAll()
         activeProgress.removeAll()
         if !activeIDs.isEmpty {
             DatabaseManager.shared.batchUpdateDownloadState(trackIDs: activeIDs, state: .queued, clearError: false)
@@ -442,7 +460,7 @@ final class DownloadManager: ObservableObject {
 
     func cancelAndClearQueue() {
         isPaused = true
-        let allActiveIDs = Set(Array(activeTasks.keys) + Array(resolvingTasks.keys))
+        let allActiveIDs = Set(Array(activeTasks.keys) + Array(resolvingTasks.keys) + Array(inProcessTasks.keys) + Array(retryWaitTasks.keys))
         cancelledIDs.formUnion(allActiveIDs)
         for (_, entry) in resolvingTasks {
             entry.task.cancel()
@@ -450,10 +468,19 @@ final class DownloadManager: ObservableObject {
         for (_, task) in activeTasks {
             task.cancel()
         }
+        for (_, task) in inProcessTasks {
+            task.cancel()
+        }
+        for (_, task) in retryWaitTasks {
+            task.cancel()
+        }
         resolvingTasks.removeAll()
         activeTasks.removeAll()
+        inProcessTasks.removeAll()
+        retryWaitTasks.removeAll()
         activeProgress.removeAll()
-        retriedExpiredIDs.removeAll()
+        retryCounts.removeAll()
+        inProcessFallbackIDs.removeAll()
 
         DatabaseManager.shared.bulkTransitionDownloadState(from: [.queued, .downloading], to: .notDownloaded, clearError: true)
         flushPendingBackgroundCompletionsIfReady()
@@ -468,8 +495,15 @@ final class DownloadManager: ObservableObject {
         if let task = activeTasks.removeValue(forKey: trackID) {
             task.cancel()
         }
+        if let task = inProcessTasks.removeValue(forKey: trackID) {
+            task.cancel()
+        }
+        if let task = retryWaitTasks.removeValue(forKey: trackID) {
+            task.cancel()
+        }
         activeProgress.removeValue(forKey: trackID)
-        retriedExpiredIDs.remove(trackID)
+        retryCounts.removeValue(forKey: trackID)
+        inProcessFallbackIDs.remove(trackID)
         flushPendingBackgroundCompletionsIfReady()
     }
 
@@ -486,6 +520,12 @@ final class DownloadManager: ObservableObject {
             liveIDs.insert(tid)
         }
         return liveIDs
+    }
+
+    func removeFromQueue(trackID: String) {
+        cancelDownload(trackID: trackID)
+        DatabaseManager.shared.updateDownloadState(trackID: trackID, state: .notDownloaded, error: nil)
+        onTrackUpdated?(trackID)
     }
 
     func removeOfflineCopy(for track: Track) {
@@ -515,21 +555,35 @@ final class DownloadManager: ObservableObject {
         }
 
         lastStatusMessage = nil
-        let slotsUsed = activeTasks.count + resolvingTasks.count
+        let slotsUsed = activeTasks.count + resolvingTasks.count + inProcessTasks.count + retryWaitTasks.count
         let availableSlots = maxConcurrentDownloads - slotsUsed
         guard availableSlots > 0 else { return }
 
         let queued = DatabaseManager.shared.fetchTracks(byDownloadStates: [.queued])
         let batch = queued
-            .filter { activeTasks[$0.id] == nil && resolvingTasks[$0.id] == nil && !cancelledIDs.contains($0.id) }
+            .filter {
+                activeTasks[$0.id] == nil &&
+                resolvingTasks[$0.id] == nil &&
+                inProcessTasks[$0.id] == nil &&
+                retryWaitTasks[$0.id] == nil &&
+                !cancelledIDs.contains($0.id)
+            }
             .prefix(availableSlots)
 
+        var ytStartIndex = 0
         for track in batch {
-            startDownload(for: track)
+            let delayNs: UInt64
+            if track.sourceID == "youtube" {
+                delayNs = UInt64(ytStartIndex) * 350_000_000
+                ytStartIndex += 1
+            } else {
+                delayNs = 0
+            }
+            startDownload(for: track, initialDelayNs: delayNs)
         }
     }
 
-    private func startDownload(for track: Track) {
+    private func startDownload(for track: Track, initialDelayNs: UInt64 = 0) {
         guard let provider = ProviderRegistry.shared.provider(for: track.sourceID) else {
             failDownload(trackID: track.id, reason: "Неизвестный источник: \(track.sourceID)")
             return
@@ -543,6 +597,10 @@ final class DownloadManager: ObservableObject {
         beginResolveBackgroundTaskIfNeeded()
 
         let task = Task { [weak self] in
+            if initialDelayNs > 0 {
+                try? await Task.sleep(nanoseconds: initialDelayNs)
+                try Task.checkCancellation()
+            }
             if track.relativeArtworkPath == nil, let artStr = track.artworkRemoteURL, let artURL = URL(string: artStr) {
                 Task.detached(priority: .utility) {
                     if let (data, _) = try? await URLSession.shared.data(from: artURL),
@@ -617,10 +675,6 @@ final class DownloadManager: ObservableObject {
 
         switch asset.kind {
         case .remoteDirect(let url, let headers, let format):
-            var req = URLRequest(url: url)
-            req.allowsCellularAccess = !wifiOnly
-            for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-            let task = directSession.downloadTask(with: req)
             let lowered = format.lowercased()
             let ext: String
             if lowered == "mp3" {
@@ -630,6 +684,22 @@ final class DownloadManager: ObservableObject {
             } else {
                 ext = "m4a"
             }
+
+            if inProcessFallbackIDs.contains(track.id) {
+                startInProcessDirectDownload(
+                    trackID: track.id,
+                    url: url,
+                    headers: headers,
+                    ext: ext,
+                    bitrateKbps: asset.bitrateKbps
+                )
+                return
+            }
+
+            var req = URLRequest(url: url)
+            req.allowsCellularAccess = !wifiOnly
+            for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+            let task = directSession.downloadTask(with: req)
             task.taskDescription = kbpsTag.isEmpty ? "\(track.id)|\(ext)" : "\(track.id)|\(ext)|\(kbpsTag)"
             activeTasks[track.id] = task
             task.resume()
@@ -667,10 +737,134 @@ final class DownloadManager: ObservableObject {
         }
     }
 
+    private func startInProcessDirectDownload(
+        trackID: String,
+        url: URL,
+        headers: [String: String],
+        ext: String,
+        bitrateKbps: Int?
+    ) {
+        inProcessTasks[trackID]?.cancel()
+        let wifiRequired = wifiOnly
+        let task = Task { [weak self] in
+            let config = URLSessionConfiguration.default
+            config.allowsCellularAccess = !wifiRequired
+            config.timeoutIntervalForRequest = 30
+            let session = URLSession(configuration: config)
+            defer { session.invalidateAndCancel() }
+
+            var req = URLRequest(url: url)
+            req.allowsCellularAccess = !wifiRequired
+            for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inproc_\(UUID().uuidString).\(ext)")
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+
+            do {
+                let (bytes, response) = try await session.bytes(for: req)
+                if let http = response as? HTTPURLResponse {
+                    if !(200...299).contains(http.statusCode) {
+                        await MainActor.run {
+                            guard let self = self else { return }
+                            self.inProcessTasks.removeValue(forKey: trackID)
+                            self.handleDownloadFailure(trackID: trackID, reason: "HTTP \(http.statusCode)", statusCode: http.statusCode)
+                        }
+                        return
+                    }
+                    if let mime = http.mimeType?.lowercased(),
+                       (mime.contains("text/html") || mime.contains("application/json") || mime.contains("text/plain")) {
+                        await MainActor.run {
+                            guard let self = self else { return }
+                            self.inProcessTasks.removeValue(forKey: trackID)
+                            self.handleDownloadFailure(trackID: trackID, reason: "Сервер вернул некорректный тип (\(mime))", statusCode: http.statusCode)
+                        }
+                        return
+                    }
+                }
+
+                let expected = max(response.expectedContentLength, 0)
+                FileManager.default.createFile(atPath: tempURL.path, contents: nil)
+                let handle = try FileHandle(forWritingTo: tempURL)
+                var buffer = Data()
+                buffer.reserveCapacity(65536)
+                var totalWritten: Int64 = 0
+                var lastReported: Int64 = 0
+
+                do {
+                    for try await byte in bytes {
+                        try Task.checkCancellation()
+                        buffer.append(byte)
+                        if buffer.count >= 65536 {
+                            try handle.write(contentsOf: buffer)
+                            totalWritten += Int64(buffer.count)
+                            buffer.removeAll(keepingCapacity: true)
+                            if expected > 0 && (totalWritten - lastReported) >= 131072 {
+                                lastReported = totalWritten
+                                let ratio = min(max(Double(totalWritten) / Double(expected), 0), 1)
+                                await MainActor.run {
+                                    guard let self = self, !self.cancelledIDs.contains(trackID) else { return }
+                                    self.activeProgress[trackID] = ratio
+                                }
+                            }
+                        }
+                    }
+                    if !buffer.isEmpty {
+                        try handle.write(contentsOf: buffer)
+                        totalWritten += Int64(buffer.count)
+                    }
+                    try handle.close()
+                } catch {
+                    try? handle.close()
+                    throw error
+                }
+
+                guard totalWritten >= 4096 else {
+                    await MainActor.run {
+                        guard let self = self else { return }
+                        self.inProcessTasks.removeValue(forKey: trackID)
+                        self.handleDownloadFailure(trackID: trackID, reason: "Пустой или повреждённый аудиофайл", statusCode: nil)
+                    }
+                    return
+                }
+
+                guard let validatedExt = StorageManager.shared.validateAudioFileHeader(at: tempURL, expectedExtension: ext) else {
+                    await MainActor.run {
+                        guard let self = self else { return }
+                        self.inProcessTasks.removeValue(forKey: trackID)
+                        self.handleDownloadFailure(trackID: trackID, reason: "Файл повреждён или формат не поддерживается iOS", statusCode: nil)
+                    }
+                    return
+                }
+
+                let saved = try StorageManager.shared.saveAudioFile(from: tempURL, preferredExtension: validatedExt)
+                let label = bitrateKbps.map { "\(validatedExt.uppercased()) \($0)k" } ?? validatedExt.uppercased()
+                await MainActor.run {
+                    guard let self = self else { return }
+                    self.inProcessTasks.removeValue(forKey: trackID)
+                    self.completeDirectDownload(trackID: trackID, relativePath: saved.relativePath, fileSize: saved.fileSize, format: label)
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    self?.inProcessTasks.removeValue(forKey: trackID)
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self = self else { return }
+                    self.inProcessTasks.removeValue(forKey: trackID)
+                    self.handleDownloadFailure(trackID: trackID, reason: error.localizedDescription, statusCode: nil)
+                }
+            }
+        }
+        inProcessTasks[trackID] = task
+    }
+
     private func completeDirectDownload(trackID: String, relativePath: String, fileSize: Int64, format: String) {
         activeTasks.removeValue(forKey: trackID)
+        inProcessTasks.removeValue(forKey: trackID)
         activeProgress.removeValue(forKey: trackID)
-        retriedExpiredIDs.remove(trackID)
+        retryCounts.removeValue(forKey: trackID)
+        inProcessFallbackIDs.remove(trackID)
 
         if cancelledIDs.contains(trackID) || DatabaseManager.shared.fetchTrack(id: trackID) == nil {
             StorageManager.shared.deleteAudioFile(relativePath: relativePath)
@@ -693,7 +887,8 @@ final class DownloadManager: ObservableObject {
     private func completeHLSDownload(trackID: String, bookmark: Data, relativeHomePath: String?, size: Int64, format: String) {
         activeTasks.removeValue(forKey: trackID)
         activeProgress.removeValue(forKey: trackID)
-        retriedExpiredIDs.remove(trackID)
+        retryCounts.removeValue(forKey: trackID)
+        inProcessFallbackIDs.remove(trackID)
 
         if cancelledIDs.contains(trackID) || DatabaseManager.shared.fetchTrack(id: trackID) == nil {
             if let resolved = StorageManager.shared.resolveHLSAsset(bookmarkData: bookmark, fallbackRelativePath: relativeHomePath) {
@@ -718,17 +913,35 @@ final class DownloadManager: ObservableObject {
 
     private func handleDownloadFailure(trackID: String, reason: String, statusCode: Int?) {
         activeTasks.removeValue(forKey: trackID)
+        inProcessTasks.removeValue(forKey: trackID)
         activeProgress.removeValue(forKey: trackID)
 
         if cancelledIDs.contains(trackID) || DatabaseManager.shared.fetchTrack(id: trackID) == nil {
             return
         }
 
-        if let code = statusCode, (code == 403 || code == 410), !retriedExpiredIDs.contains(trackID), !isPaused {
-            retriedExpiredIDs.insert(trackID)
+        let currentRetries = retryCounts[trackID] ?? 0
+        if let code = statusCode, (code == 403 || code == 410), currentRetries < 2, !isPaused {
+            let nextAttempt = currentRetries + 1
+            retryCounts[trackID] = nextAttempt
+            if code == 403 {
+                inProcessFallbackIDs.insert(trackID)
+            }
+            let delaySeconds: UInt64 = (nextAttempt == 1) ? 2 : 4
             DatabaseManager.shared.updateDownloadState(trackID: trackID, state: .queued, error: nil)
             onTrackUpdated?(trackID)
-            pumpQueue()
+
+            retryWaitTasks[trackID]?.cancel()
+            retryWaitTasks[trackID] = Task { [weak self] in
+                await ProviderRegistry.shared.youtubeMusic.invalidateSessionAfterStream403()
+                try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
+                await MainActor.run {
+                    guard let self = self else { return }
+                    self.retryWaitTasks.removeValue(forKey: trackID)
+                    guard !self.cancelledIDs.contains(trackID), !self.isPaused else { return }
+                    self.pumpQueue()
+                }
+            }
             return
         }
 
@@ -737,6 +950,8 @@ final class DownloadManager: ObservableObject {
 
     private func failDownload(trackID: String, reason: String) {
         activeTasks.removeValue(forKey: trackID)
+        inProcessTasks.removeValue(forKey: trackID)
+        retryWaitTasks.removeValue(forKey: trackID)?.cancel()
         activeProgress.removeValue(forKey: trackID)
         guard !cancelledIDs.contains(trackID), DatabaseManager.shared.fetchTrack(id: trackID) != nil else {
             return

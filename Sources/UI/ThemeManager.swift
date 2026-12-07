@@ -46,11 +46,12 @@ enum AppTabID: String, CaseIterable, Identifiable, Codable {
 
 enum HomeSectionID: String, CaseIterable, Identifiable, Codable {
     case statusPill = "Статус сети и офлайна"
-    case topPicks = "Топ-подборки и Моя волна"
-    case quickImport = "Кнопки импорта"
+    case topPicks = "Моя волна (Hero)"
     case recentlyPlayed = "Недавно прослушано"
-    case waveModes = "Режимы волны"
+    case smartPlaylists = "Умные плейлисты"
+    case quickImport = "Кнопки импорта"
     case playlists = "Ваши плейлисты"
+    case waveModes = "Станции по настроению"
 
     var id: String { rawValue }
 }
@@ -283,7 +284,11 @@ final class ThemeManager: ObservableObject {
 
     private init() {
         if let data = UserDefaults.standard.data(forKey: storageKey),
-           let decoded = try? JSONDecoder().decode(ThemeConfig.self, from: data) {
+           var decoded = try? JSONDecoder().decode(ThemeConfig.self, from: data) {
+            for sec in HomeSectionID.allCases where !decoded.homeSectionsOrder.contains(sec) {
+                decoded.homeSectionsOrder.append(sec)
+                decoded.enabledHomeSections.append(sec)
+            }
             self.config = decoded
         } else {
             self.config = ThemeConfig.preset(.appleMusic)
@@ -301,6 +306,22 @@ final class ThemeManager: ObservableObject {
     var elevatedColor: Color { Color(hex: config.elevatedHex) }
     var offlineGreen: Color { Color(red: 0.19, green: 0.84, blue: 0.46) }
     var dangerColor: Color { Color(red: 1.0, green: 0.27, blue: 0.33) }
+
+    var isLightBackground: Bool {
+        let ui = UIColor(backgroundColor)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        ui.getRed(&r, green: &g, blue: &b, alpha: &a)
+        let luminance = 0.299 * r + 0.587 * g + 0.114 * b
+        return luminance > 0.58
+    }
+
+    var primaryTextColor: Color {
+        isLightBackground ? Color.black.opacity(0.92) : Color.white
+    }
+
+    var secondaryTextColor: Color {
+        isLightBackground ? Color.black.opacity(0.62) : Color.white.opacity(0.66)
+    }
 
     // Ensures readable foreground text even when user chooses Pure White (#FFFFFF) accent
     var onAccentColor: Color {

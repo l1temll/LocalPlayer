@@ -10,6 +10,7 @@ struct HomeView: View {
     @State private var showAudioImporter = false
     @State private var showFolderImporter = false
     @State private var showSettingsSheet = false
+    @State private var heroSelectedMode: WaveMode = .myWave
 
     private var audioOnlyTypes: [UTType] {
         var types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff, .mpeg4Movie]
@@ -27,7 +28,9 @@ struct HomeView: View {
                 theme.backgroundColor.ignoresSafeArea()
 
                 ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 26) {
+                    VStack(alignment: .leading, spacing: 22) {
+                        topHeaderBar
+
                         ForEach(theme.visibleHomeSections) { section in
                             sectionView(for: section)
                         }
@@ -36,41 +39,12 @@ struct HomeView: View {
                             emptyOnboardingCard
                         }
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.top, 6)
-                    .padding(.bottom, 20)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 26)
                 }
             }
-            .navigationTitle("Слушать")
-            .navigationBarTitleDisplayMode(.large)
-            .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 12) {
-                        Button {
-                            container.isShowingCustomization = true
-                        } label: {
-                            Image(systemName: "paintbrush.pointed.fill")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(theme.accentColor)
-                                .frame(width: 32, height: 32)
-                                .background(theme.elevatedColor, in: Circle())
-                        }
-
-                        Button {
-                            if theme.visibleTabs.contains(.settings) {
-                                container.selectedTab = .settings
-                            } else {
-                                showSettingsSheet = true
-                            }
-                        } label: {
-                            Image(systemName: "person.crop.circle.fill")
-                                .font(.system(size: 24))
-                                .foregroundStyle(theme.accentColor)
-                        }
-                    }
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsView(isPresentedAsSheet: true)
                     .environmentObject(container)
@@ -103,6 +77,63 @@ struct HomeView: View {
         }
     }
 
+    // MARK: - Top Safe Header
+
+    private var topHeaderBar: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Text("lplay")
+                    .font(.system(size: 28, weight: .heavy))
+                    .foregroundStyle(theme.primaryTextColor)
+
+                if !network.isConnected {
+                    Text("Офлайн")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.orange.opacity(0.16), in: Capsule())
+                }
+            }
+
+            Spacer()
+
+            HStack(spacing: 10) {
+                Button {
+                    theme.triggerHaptic(.light)
+                    container.isShowingCustomization = true
+                } label: {
+                    Image(systemName: "paintbrush.pointed.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(theme.accentColor)
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
+                }
+                .buttonStyle(.pressScale)
+
+                Button {
+                    theme.triggerHaptic(.light)
+                    if theme.visibleTabs.contains(.settings) {
+                        withAnimation(theme.springAnimation) {
+                            container.selectedTab = .settings
+                        }
+                    } else {
+                        showSettingsSheet = true
+                    }
+                } label: {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(theme.primaryTextColor.opacity(0.9))
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
+                }
+                .buttonStyle(.pressScale)
+            }
+        }
+    }
+
     @ViewBuilder
     private func sectionView(for section: HomeSectionID) -> some View {
         switch section {
@@ -111,19 +142,23 @@ struct HomeView: View {
                 statusPill
             }
         case .topPicks:
-            topPicksSection
-        case .quickImport:
-            quickActionsRow
+            yandexWaveHero
         case .recentlyPlayed:
             if !container.recentlyPlayed.isEmpty {
                 recentlyPlayedSection
             }
-        case .waveModes:
-            waveModesSection
+        case .smartPlaylists:
+            if !container.tracks.isEmpty {
+                smartPlaylistsSection
+            }
+        case .quickImport:
+            quickActionsRow
         case .playlists:
             if !container.playlists.isEmpty {
                 playlistsPreviewSection
             }
+        case .waveModes:
+            EmptyView()
         }
     }
 
@@ -135,9 +170,9 @@ struct HomeView: View {
 
             Text(network.isConnected
                  ? "Загружается треков: \(container.pendingDownloadsCount)"
-                 : "Офлайн • доступно \(container.offlineTracksCount)")
+                 : "Офлайн • доступно треков: \(container.offlineTracksCount)")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.9))
+                .foregroundStyle(theme.primaryTextColor)
 
             Spacer()
 
@@ -158,121 +193,250 @@ struct HomeView: View {
         .adaptiveCard(radius: 12)
     }
 
-    private var topPicksSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Топ-подборки для вас")
-                .font(.system(size: 21, weight: .bold))
-                .foregroundStyle(.white)
+    // MARK: - Yandex Music Hero "Моя волна"
+
+    private var isWaveActivelyPlaying: Bool {
+        player.activeWaveMode != nil && player.isPlaying
+    }
+
+    private var yandexWaveHero: some View {
+        let r = CGFloat(max(theme.config.cardCornerRadius, 22))
+        let displayMode = player.activeWaveMode ?? heroSelectedMode
+
+        return ZStack(alignment: .bottom) {
+            OrganicWaveGradientView(
+                accent: theme.accentColor,
+                isPlaying: isWaveActivelyPlaying
+            )
+
+            VStack(spacing: 14) {
+                HStack {
+                    Label("LPLAY • ВОЛНА", systemImage: "sparkles")
+                        .font(.system(size: 11, weight: .heavy))
+                        .tracking(1.1)
+                        .foregroundStyle(.white.opacity(0.82))
+                    Spacer()
+                    if isWaveActivelyPlaying, let cur = player.currentTrack {
+                        Text(cur.title)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.8))
+                            .lineLimit(1)
+                            .frame(maxWidth: 160, alignment: .trailing)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 16)
+
+                Spacer(minLength: 4)
+
+                // Center Play / Pause Wave Button
+                Button {
+                    if player.activeWaveMode == displayMode && player.currentTrack != nil {
+                        player.togglePlayPause()
+                    } else {
+                        heroSelectedMode = displayMode
+                        container.startWave(mode: displayMode)
+                    }
+                } label: {
+                    VStack(spacing: 10) {
+                        HStack(spacing: 10) {
+                            Image(systemName: isWaveActivelyPlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: 20, weight: .bold))
+                            Text(isWaveActivelyPlaying ? "Пауза" : displayMode.rawValue)
+                                .font(.system(size: 22, weight: .heavy))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 26)
+                        .padding(.vertical, 14)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .background(theme.accentColor.opacity(0.42), in: Capsule())
+                        .overlay(
+                            Capsule().stroke(Color.white.opacity(0.32), lineWidth: 0.8)
+                        )
+                        .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+
+                        Text(displayMode.subtitle)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.84))
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.pressScale)
+
+                Spacer(minLength: 4)
+
+                // Horizontal Glass Mode Chips
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(WaveMode.allCases) { mode in
+                            let selected = (displayMode == mode)
+                            Button {
+                                heroSelectedMode = mode
+                                container.startWave(mode: mode)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: mode.systemImage)
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(mode == .discovery ? "Новое" : mode.rawValue)
+                                        .font(.system(size: 12, weight: .semibold))
+                                }
+                                .foregroundStyle(selected ? .black : .white.opacity(0.92))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(selected ? Color.white : Color.white.opacity(0.14), in: Capsule())
+                                .overlay(
+                                    Capsule().stroke(Color.white.opacity(selected ? 0 : 0.2), lineWidth: 0.6)
+                                )
+                            }
+                            .buttonStyle(.pressScale)
+                        }
+
+                        Button {
+                            container.playRandomAll()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "shuffle")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("Всё вперемешку")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Color.white.opacity(0.14), in: Capsule())
+                            .overlay(
+                                Capsule().stroke(Color.white.opacity(0.2), lineWidth: 0.6)
+                            )
+                        }
+                        .buttonStyle(.pressScale)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
+                }
+            }
+        }
+        .frame(height: 270)
+        .clipShape(RoundedRectangle(cornerRadius: r, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: r, style: .continuous)
+                .stroke(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.26), Color.white.opacity(0.06)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.7
+                )
+        )
+        .shadow(color: theme.accentColor.opacity(isWaveActivelyPlaying ? 0.28 : 0.14), radius: 18, y: 8)
+    }
+
+    // MARK: - Recently Played
+
+    private var recentlyPlayedSection: some View {
+        let cardSize: CGFloat = 126
+        return VStack(alignment: .leading, spacing: 12) {
+            NavigationLink {
+                RecentTracksListView()
+            } label: {
+                HStack(spacing: 6) {
+                    Text("Вы недавно слушали")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(theme.primaryTextColor)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(theme.secondaryTextColor)
+                    Spacer()
+                }
+            }
+            .buttonStyle(.pressScale)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 14) {
-                    Button {
-                        container.startWave(mode: .myWave)
-                    } label: {
-                        editorialCard(
-                            eyebrow: "ПЕРСОНАЛЬНАЯ СТАНЦИЯ",
-                            title: "Моя волна",
-                            subtitle: container.tracks.isEmpty
-                                ? "Добавьте треки для запуска"
-                                : "Бесконечный поток под ваш вкус",
-                            colors: [theme.accentColor, Color(red: 0.36, green: 0.06, blue: 0.16), Color(red: 0.08, green: 0.07, blue: 0.10)],
-                            icon: (player.activeWaveMode == .myWave && player.isPlaying) ? "waveform" : "infinity"
-                        )
-                    }
-                    .buttonStyle(.pressScale)
-
-                    Button {
-                        if container.likedTracks.isEmpty {
-                            container.startWave(mode: .myWave)
-                        } else {
-                            player.playQueue(container.likedTracks.shuffled(), startIndex: 0)
+                HStack(spacing: 12) {
+                    ForEach(Array(container.recentlyPlayed.enumerated()), id: \.element.id) { idx, track in
+                        Button {
+                            player.playQueue(container.recentlyPlayed, startIndex: idx)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ArtworkView(
+                                    track: track,
+                                    cornerRadius: CGFloat(theme.config.trackArtworkRadius + 2),
+                                    size: cardSize
+                                )
+                                Text(track.title)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(theme.primaryTextColor)
+                                    .lineLimit(1)
+                                Text(track.artist)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(theme.secondaryTextColor)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: cardSize, alignment: .leading)
                         }
-                    } label: {
-                        editorialCard(
-                            eyebrow: "ИЗБРАННОЕ",
-                            title: "Любимый микс",
-                            subtitle: container.likedTracks.isEmpty
-                                ? "Отмечайте любимые треки звёздочкой"
-                                : "\(container.likedTracks.count) любимых треков",
-                            colors: [Color(red: 0.88, green: 0.22, blue: 0.38), Color(red: 0.28, green: 0.08, blue: 0.22), Color(red: 0.08, green: 0.07, blue: 0.11)],
-                            icon: "star.fill"
-                        )
+                        .buttonStyle(.pressScale)
                     }
-                    .buttonStyle(.pressScale)
-
-                    Button {
-                        container.startWave(mode: .forgotten)
-                    } label: {
-                        editorialCard(
-                            eyebrow: "НОСТАЛЬГИЯ",
-                            title: "Забытое",
-                            subtitle: "Давно не звучавшие любимые треки",
-                            colors: [Color(red: 0.22, green: 0.42, blue: 0.86), Color(red: 0.09, green: 0.14, blue: 0.36), Color(red: 0.07, green: 0.08, blue: 0.12)],
-                            icon: "clock.arrow.circlepath"
-                        )
-                    }
-                    .buttonStyle(.pressScale)
                 }
             }
         }
     }
 
-    private func editorialCard(eyebrow: String, title: String, subtitle: String, colors: [Color], icon: String) -> some View {
-        let r = CGFloat(theme.config.cardCornerRadius)
-        return VStack(alignment: .leading, spacing: 0) {
-            Text(eyebrow)
-                .font(.system(size: 10, weight: .bold))
-                .tracking(0.8)
-                .foregroundStyle(.secondary)
-                .padding(.bottom, 6)
+    // MARK: - Smart Playlists
 
-            VStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("LPLAY")
-                            .font(.system(size: 10, weight: .heavy))
-                            .tracking(1.4)
-                            .foregroundStyle(.white.opacity(0.68))
-                        Spacer()
-                        Image(systemName: icon)
-                            .font(.system(size: 24, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.92))
+    private var smartPlaylistsSection: some View {
+        let featured: [SmartPlaylistKind] = [.topMonth, .neverPlayed, .recentlyAdded, .liked, .soundCloud, .youtubeMusic, .localFiles]
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Умные плейлисты")
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(theme.primaryTextColor)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(featured) { kind in
+                        let items = container.tracks(for: kind)
+                        NavigationLink {
+                            SmartPlaylistDetailView(kind: kind)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Image(systemName: kind.systemImage)
+                                        .font(.system(size: 18, weight: .bold))
+                                        .foregroundStyle(theme.accentColor)
+                                        .frame(width: 36, height: 36)
+                                        .background(theme.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    Spacer()
+                                    Text("\(items.count)")
+                                        .font(.caption.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(theme.secondaryTextColor)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(Color.white.opacity(0.08), in: Capsule())
+                                }
+                                Spacer(minLength: 4)
+                                Text(kind.rawValue)
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(theme.primaryTextColor)
+                                    .lineLimit(1)
+                                Text(kind.subtitle)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(theme.secondaryTextColor)
+                                    .lineLimit(2)
+                            }
+                            .padding(14)
+                            .frame(width: 176, height: 136, alignment: .leading)
+                            .adaptiveCard(radius: 16)
+                        }
+                        .buttonStyle(.pressScale)
                     }
-                    Spacer(minLength: 16)
-                    Text(title)
-                        .font(.system(size: 23, weight: .bold))
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.85)
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(subtitle)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.88))
-                        .lineLimit(2)
-                }
-                .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(.ultraThinMaterial)
             }
-            .background(
-                LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
-            )
-            .frame(width: 232, height: 256)
-            .clipShape(RoundedRectangle(cornerRadius: r, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: r, style: .continuous)
-                    .stroke(Color.white.opacity(0.14), lineWidth: 0.7)
-            )
         }
     }
+
+    // MARK: - Quick Import Glass Bar
 
     private var quickActionsRow: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Button {
                 container.isShowingImportSheet = true
             } label: {
@@ -281,12 +445,19 @@ struct HomeView: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(theme.accentColor)
                     Text("Плейлист по ссылке")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(theme.primaryTextColor)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
                 .frame(maxWidth: .infinity)
+                .padding(.horizontal, 10)
                 .padding(.vertical, 13)
-                .adaptiveCard(radius: 12)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.14), lineWidth: 0.6)
+                )
             }
             .buttonStyle(.pressScale)
 
@@ -308,100 +479,24 @@ struct HomeView: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(theme.accentColor)
                     Text("Импорт файлов")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(theme.primaryTextColor)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
                 .frame(maxWidth: .infinity)
+                .padding(.horizontal, 10)
                 .padding(.vertical, 13)
-                .adaptiveCard(radius: 12)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.14), lineWidth: 0.6)
+                )
             }
         }
     }
 
-    private var recentlyPlayedSection: some View {
-        let cardSize = CGFloat(theme.config.carouselCardSize)
-        return VStack(alignment: .leading, spacing: 12) {
-            NavigationLink {
-                RecentTracksListView()
-            } label: {
-                HStack(spacing: 6) {
-                    Text("Недавно прослушано")
-                        .font(.system(size: 21, weight: .bold))
-                        .foregroundStyle(.white)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
-            }
-            .buttonStyle(.plain)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 14) {
-                    ForEach(Array(container.recentlyPlayed.enumerated()), id: \.element.id) { idx, track in
-                        Button {
-                            player.playQueue(container.recentlyPlayed, startIndex: idx)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                ArtworkView(
-                                    track: track,
-                                    cornerRadius: CGFloat(theme.config.trackArtworkRadius),
-                                    size: cardSize
-                                )
-                                Text(track.title)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                                Text(track.artist)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            .frame(width: cardSize, alignment: .leading)
-                        }
-                        .buttonStyle(.pressScale)
-                    }
-                }
-            }
-        }
-    }
-
-    private var waveModesSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Станции по настроению")
-                .font(.system(size: 21, weight: .bold))
-                .foregroundStyle(.white)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
-                    ForEach(WaveMode.allCases) { mode in
-                        Button {
-                            container.startWave(mode: mode)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Image(systemName: mode.systemImage)
-                                    .font(.system(size: 18, weight: .semibold))
-                                    .foregroundStyle(theme.accentColor)
-
-                                Text(mode.rawValue)
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(.white)
-
-                                Text(mode.subtitle)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                            .frame(width: 162, alignment: .leading)
-                            .padding(14)
-                            .adaptiveCard()
-                        }
-                        .buttonStyle(.pressScale)
-                    }
-                }
-            }
-        }
-    }
+    // MARK: - Playlists with 2x2 Artwork Collage
 
     private var playlistsPreviewSection: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -409,48 +504,43 @@ struct HomeView: View {
                 PlaylistsListView()
             } label: {
                 HStack(spacing: 6) {
-                    Text("Плейлисты")
-                        .font(.system(size: 21, weight: .bold))
-                        .foregroundStyle(.white)
+                    Text("Ваши плейлисты")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(theme.primaryTextColor)
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(theme.secondaryTextColor)
                     Spacer()
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.pressScale)
 
             VStack(spacing: 10) {
-                ForEach(container.playlists.prefix(5)) { playlist in
+                ForEach(container.playlists.prefix(6)) { playlist in
                     NavigationLink {
                         PlaylistDetailView(playlist: playlist)
                     } label: {
                         HStack(spacing: 12) {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(theme.accentColor.opacity(0.18))
-                                .frame(width: 48, height: 48)
-                                .overlay(
-                                    Image(systemName: "music.note.list")
-                                        .foregroundStyle(theme.accentColor)
-                                )
+                            PlaylistCollageArtworkView(playlistID: playlist.id, size: 54, cornerRadius: 10)
+
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(playlist.title)
                                     .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(theme.primaryTextColor)
                                     .lineLimit(1)
                                 Text("\(playlist.trackCount) треков • Офлайн: \(playlist.offlineCount)")
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(theme.secondaryTextColor)
                             }
                             Spacer()
                             Image(systemName: "chevron.right")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(theme.secondaryTextColor)
                         }
                         .padding(12)
-                        .adaptiveCard()
+                        .adaptiveCard(radius: 14)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pressScale)
                 }
             }
         }
@@ -460,14 +550,106 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Медиатека пока пуста")
                 .font(.headline)
-                .foregroundStyle(.white)
+                .foregroundStyle(theme.primaryTextColor)
             Text("Нажмите «Плейлист по ссылке», чтобы импортировать плейлист из Spotify, SoundCloud или YouTube Music, либо добавьте локальные файлы через «Импорт файлов».")
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(theme.secondaryTextColor)
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .adaptiveCard()
+    }
+}
+
+// MARK: - Animated Organic Gradient for Yandex Wave Hero
+
+private struct OrganicWaveGradientView: View {
+    let accent: Color
+    let isPlaying: Bool
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate * (isPlaying ? 0.85 : 0.35)
+            let dx1 = CGFloat(sin(t) * 0.18)
+            let dy1 = CGFloat(cos(t * 0.7) * 0.18)
+            let dx2 = CGFloat(cos(t * 0.9) * 0.20)
+            let dy2 = CGFloat(sin(t * 0.6) * 0.20)
+
+            ZStack {
+                Color(red: 0.08, green: 0.07, blue: 0.11)
+
+                RadialGradient(
+                    colors: [accent.opacity(isPlaying ? 0.92 : 0.72), .clear],
+                    center: UnitPoint(x: 0.28 + dx1, y: 0.26 + dy1),
+                    startRadius: 10,
+                    endRadius: 230
+                )
+
+                RadialGradient(
+                    colors: [Color(red: 0.48, green: 0.16, blue: 0.86).opacity(isPlaying ? 0.72 : 0.52), .clear],
+                    center: UnitPoint(x: 0.76 + dx2, y: 0.72 + dy2),
+                    startRadius: 10,
+                    endRadius: 240
+                )
+
+                RadialGradient(
+                    colors: [Color(red: 0.98, green: 0.42, blue: 0.18).opacity(isPlaying ? 0.42 : 0.26), .clear],
+                    center: UnitPoint(x: 0.52 - dx1 * 0.7, y: 0.85 - dy2 * 0.5),
+                    startRadius: 8,
+                    endRadius: 200
+                )
+            }
+        }
+    }
+}
+
+// MARK: - 2x2 Artwork Collage for Playlist Cards
+
+struct PlaylistCollageArtworkView: View {
+    @EnvironmentObject private var theme: ThemeManager
+    let playlistID: String
+    var size: CGFloat = 54
+    var cornerRadius: CGFloat = 10
+
+    @State private var collageTracks: [Track] = []
+
+    var body: some View {
+        let half = (size - 2) / 2
+        Group {
+            if collageTracks.count >= 4 {
+                VStack(spacing: 2) {
+                    HStack(spacing: 2) {
+                        ArtworkView(track: collageTracks[0], cornerRadius: 0, size: half)
+                        ArtworkView(track: collageTracks[1], cornerRadius: 0, size: half)
+                    }
+                    HStack(spacing: 2) {
+                        ArtworkView(track: collageTracks[2], cornerRadius: 0, size: half)
+                        ArtworkView(track: collageTracks[3], cornerRadius: 0, size: half)
+                    }
+                }
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            } else if let first = collageTracks.first {
+                ArtworkView(track: first, cornerRadius: cornerRadius, size: size)
+            } else {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(theme.accentColor.opacity(0.18))
+                    .frame(width: size, height: size)
+                    .overlay(
+                        Image(systemName: "music.note.list")
+                            .foregroundStyle(theme.accentColor)
+                    )
+            }
+        }
+        .task(id: playlistID) {
+            let pid = playlistID
+            let fetched = await Task.detached(priority: .utility) {
+                Array(DatabaseManager.shared.fetchTracks(inPlaylist: pid).prefix(4))
+            }.value
+            await MainActor.run {
+                collageTracks = fetched
+            }
+        }
     }
 }
 
@@ -492,7 +674,7 @@ struct RecentTracksListView: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
         }
-        .navigationTitle("Недавно прослушано")
-        .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+        .navigationTitle("Вы недавно слушали")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
