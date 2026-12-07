@@ -597,20 +597,20 @@ final class DownloadManager: ObservableObject {
         beginResolveBackgroundTaskIfNeeded()
 
         let task = Task { [weak self] in
-            if initialDelayNs > 0 {
-                try? await Task.sleep(nanoseconds: initialDelayNs)
-                try Task.checkCancellation()
-            }
-            if track.relativeArtworkPath == nil, let artStr = track.artworkRemoteURL, let artURL = URL(string: artStr) {
-                Task.detached(priority: .utility) {
-                    if let (data, _) = try? await URLSession.shared.data(from: artURL),
-                       let relPath = StorageManager.shared.saveDownsampledArtwork(data: data, trackID: track.id) {
-                        DatabaseManager.shared.updateArtworkPath(trackID: track.id, relativeArtworkPath: relPath)
+            do {
+                if initialDelayNs > 0 {
+                    try? await Task.sleep(nanoseconds: initialDelayNs)
+                    try Task.checkCancellation()
+                }
+                if track.relativeArtworkPath == nil, let artStr = track.artworkRemoteURL, let artURL = URL(string: artStr) {
+                    Task.detached(priority: .utility) {
+                        if let (data, _) = try? await URLSession.shared.data(from: artURL),
+                           let relPath = StorageManager.shared.saveDownsampledArtwork(data: data, trackID: track.id) {
+                            DatabaseManager.shared.updateArtworkPath(trackID: track.id, relativeArtworkPath: relPath)
+                        }
                     }
                 }
-            }
 
-            do {
                 let remoteURL = track.remoteURL.flatMap { URL(string: $0) }
                 let dlQuality = ProviderRegistry.shared.audioQualitySettings.downloadQuality
                 let asset = try await provider.resolvePlaybackAsset(trackID: track.remoteID, remoteURL: remoteURL, preferredQuality: dlQuality)
