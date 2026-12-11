@@ -18,20 +18,20 @@ struct SettingsView: View {
     @State private var showEqualizerSheet: Bool = false
 
     @State private var remoteConfigURL: String = UserDefaults.standard.string(forKey: "lp_remote_config_url") ?? ""
+    @State private var ytRegion: String = ProviderRegistry.shared.remoteConfig.youtubeRegion ?? "US"
+    @State private var ytCookie: String = ProviderRegistry.shared.remoteConfig.youtubeCookie ?? ""
+    @State private var ytPoToken: String = ProviderRegistry.shared.remoteConfig.youtubePoToken ?? ""
     @State private var spClientID: String = ProviderRegistry.shared.remoteConfig.spotifyClientID ?? ""
     @State private var spClientSecret: String = ProviderRegistry.shared.remoteConfig.spotifyClientSecret ?? ""
     @State private var spDc: String = ProviderRegistry.shared.remoteConfig.spotifySpDc ?? ""
 
     @State private var isUpdatingConfig: Bool = false
     @State private var isProcessingBackup: Bool = false
-    @State private var isMigratingYouTube: Bool = false
     @State private var backupFileURL: URL?
     @State private var showRestoreImporter: Bool = false
     @State private var showResetConfirm: Bool = false
-    @State private var showDeleteAllOfflineConfirm: Bool = false
 
     @State private var usedMusicBytes: Int64 = 0
-    @State private var removableOfflineBytes: Int64 = 0
     @State private var usedArtworkBytes: Int64 = 0
     @State private var freeDeviceBytes: Int64 = 0
 
@@ -163,9 +163,7 @@ struct SettingsView: View {
                 }
 
                 Section("Хранилище и целостность") {
-                    NavigationLink(value: AppNavRoute.manageOffline) {
-                        LabeledContent("Музыка офлайн", value: StorageManager.formatBytes(usedMusicBytes))
-                    }
+                    LabeledContent("Музыка офлайн", value: StorageManager.formatBytes(usedMusicBytes))
                     LabeledContent("Кэш обложек", value: StorageManager.formatBytes(usedArtworkBytes))
                     LabeledContent("Свободно на iPhone", value: StorageManager.formatBytes(freeDeviceBytes))
 
@@ -195,37 +193,37 @@ struct SettingsView: View {
                         container.showToast("Кэш обложек очищен")
                         Task { await refreshStorageMetrics() }
                     }
-
-                    if container.tracks.contains(where: { $0.isAvailableOffline && $0.canStream }) {
-                        Button("Удалить всю загруженную музыку (\(StorageManager.formatBytes(removableOfflineBytes)))", role: .destructive) {
-                            showDeleteAllOfflineConfirm = true
-                        }
-                    }
-
-                    if container.tracks.contains(where: { $0.sourceID == "youtube" }) {
-                        Button {
-                            guard !isMigratingYouTube else { return }
-                            isMigratingYouTube = true
-                            Task {
-                                let res = await container.migrateLegacyYouTubeTracksToSoundCloud()
-                                await MainActor.run {
-                                    isMigratingYouTube = false
-                                    container.showToast("Перенесено в SoundCloud: \(res.migrated) • Не найдено: \(res.failed)")
-                                }
-                                await refreshStorageMetrics()
-                            }
-                        } label: {
-                            HStack {
-                                Text("Перенести старые YT-треки в SoundCloud")
-                                Spacer()
-                                if isMigratingYouTube { ProgressView() }
-                            }
-                        }
-                        .disabled(isMigratingYouTube)
-                    }
                 }
 
                 Section {
+                    HStack {
+                        Text("Регион YouTube (gl)")
+                        Spacer()
+                        TextField("US", text: $ytRegion)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                            .frame(width: 70)
+                    }
+
+                    SecureField("YouTube Cookie (опционально, хранится в Keychain)", text: $ytCookie)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    SecureField("YouTube PO Token (опционально, хранится в Keychain)", text: $ytPoToken)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    Button("Сохранить параметры YouTube") {
+                        ProviderRegistry.shared.updateLocalYouTubeOverrides(
+                            region: ytRegion,
+                            cookie: ytCookie,
+                            poToken: ytPoToken
+                        )
+                        container.showToast("Параметры YouTube сохранены")
+                    }
+                    .foregroundStyle(theme.accentColor)
+
                     TextField("URL JSON-конфига (GitHub Raw)", text: $remoteConfigURL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -235,16 +233,16 @@ struct SettingsView: View {
                         refreshConfig()
                     } label: {
                         HStack {
-                            Text("Обновить конфиг SoundCloud с GitHub")
+                            Text("Обновить версии клиентов с GitHub")
                             Spacer()
                             if isUpdatingConfig { ProgressView() }
                         }
                     }
                     .disabled(remoteConfigURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isUpdatingConfig)
                 } header: {
-                    Text("Настройки парсера без пересборки")
+                    Text("Настройки парсеров без пересборки")
                 } footer: {
-                    Text("По ссылке GitHub Raw можно обновить client_id SoundCloud в JSON без пересборки .ipa.")
+                    Text("Регион US рекомендуется для стабильного поиска в YouTube Music. По ссылке GitHub Raw можно обновлять версии клиентов в JSON без пересборки .ipa.")
                 }
 
                 Section {
@@ -326,11 +324,6 @@ struct SettingsView: View {
             .background(theme.backgroundColor)
             .navigationTitle("Настройки")
             .toolbar(theme.config.tabBarStyle == .floatingPill && !isPresentedAsSheet ? .hidden : .visible, for: .tabBar)
-            .navigationDestination(for: AppNavRoute.self) { route in
-                if case .manageOffline = route {
-                    ManageOfflineView()
-                }
-            }
             .toolbar {
                 if isPresentedAsSheet {
                     ToolbarItem(placement: .confirmationAction) {
@@ -377,41 +370,21 @@ struct SettingsView: View {
                 }
                 Button("Отмена", role: .cancel) {}
             }
-            .confirmationDialog(
-                "Удалить всю загруженную музыку?",
-                isPresented: $showDeleteAllOfflineConfirm,
-                titleVisibility: .visible
-            ) {
-                Button("Удалить (\(StorageManager.formatBytes(removableOfflineBytes)))", role: .destructive) {
-                    Task {
-                        let res = await downloads.removeAllOfflineCopies()
-                        container.showToast("Удалено загрузок: \(res.count) (освобождено \(StorageManager.formatBytes(res.freedBytes)))")
-                        await refreshStorageMetrics()
-                    }
-                }
-                Button("Отмена", role: .cancel) {}
-            } message: {
-                Text("Освободится \(StorageManager.formatBytes(removableOfflineBytes)). Треки останутся в плейлистах и избранном; локально импортированные файлы не будут удалены.")
-            }
         }
     }
 
     @MainActor
     private func refreshStorageMetrics() async {
-        let metrics = await Task.detached(priority: .utility) { () -> (Int64, Int64, Int64, Int64) in
+        let metrics = await Task.detached(priority: .utility) {
             let dirMusic = StorageManager.shared.totalMusicBytes()
             let hlsMusic = DatabaseManager.shared.totalHLSBytes()
             let art = StorageManager.shared.totalArtworkBytes()
             let free = StorageManager.shared.availableDeviceBytes()
-            let streamBytes = DatabaseManager.shared.fetchAllTracks()
-                .filter { $0.isAvailableOffline && $0.canStream }
-                .reduce(Int64(0)) { $0 + DownloadManager.diskBytesForTrack($1) }
-            return (dirMusic + hlsMusic, art, free, streamBytes)
+            return (dirMusic + hlsMusic, art, free)
         }.value
         usedMusicBytes = metrics.0
         usedArtworkBytes = metrics.1
         freeDeviceBytes = metrics.2
-        removableOfflineBytes = metrics.3
     }
 
     private func refreshConfig() {

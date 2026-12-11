@@ -21,7 +21,8 @@ struct NowPlayingView: View {
     @State private var currentLyrics: TrackLyrics?
     @State private var isLoadingLyrics = false
     @State private var preferredLyricsSource: LyricsSource? = nil
-    @State private var showLyricsSearchSheet = false
+    @State private var showLyricsSearchAlert = false
+    @State private var customLyricsQuery = ""
     @State private var artworkDragX: CGFloat = 0
 
     private var cfg: ThemeConfig { theme.config }
@@ -95,7 +96,8 @@ struct NowPlayingView: View {
                                 currentLyrics: currentLyrics,
                                 isLoadingLyrics: isLoadingLyrics,
                                 preferredLyricsSource: $preferredLyricsSource,
-                                showLyricsSearchSheet: $showLyricsSearchSheet,
+                                showLyricsSearchAlert: $showLyricsSearchAlert,
+                                customLyricsQuery: $customLyricsQuery,
                                 onSelectSource: { src in
                                     fetchLyrics(for: track, source: src, forceRefresh: true)
                                 }
@@ -374,14 +376,14 @@ struct NowPlayingView: View {
                 currentLyrics = nil
             }
         }
-        .sheet(isPresented: $showLyricsSearchSheet) {
-            if let t = player.currentTrack {
-                LyricsSearchSheet(track: t) { selectedLyrics in
-                    currentLyrics = selectedLyrics
-                    preferredLyricsSource = selectedLyrics.source
+        .alert("Найти другой текст", isPresented: $showLyricsSearchAlert) {
+            TextField("Артист и название трека", text: $customLyricsQuery)
+            Button("Искать") {
+                if let t = player.currentTrack {
+                    fetchLyrics(for: t, source: preferredLyricsSource, customQuery: customLyricsQuery, forceRefresh: true)
                 }
-                .environmentObject(theme)
             }
+            Button("Отмена", role: .cancel) {}
         }
     }
 
@@ -564,7 +566,8 @@ private struct NowPlayingLyricsStageView: View {
     let currentLyrics: TrackLyrics?
     let isLoadingLyrics: Bool
     @Binding var preferredLyricsSource: LyricsSource?
-    @Binding var showLyricsSearchSheet: Bool
+    @Binding var showLyricsSearchAlert: Bool
+    @Binding var customLyricsQuery: String
     let onSelectSource: (LyricsSource) -> Void
 
     @State private var manualScrollUntil: Date = .distantPast
@@ -603,9 +606,10 @@ private struct NowPlayingLyricsStageView: View {
                 Spacer()
 
                 Button {
-                    showLyricsSearchSheet = true
+                    customLyricsQuery = "\(track.artist) \(track.title)"
+                    showLyricsSearchAlert = true
                 } label: {
-                    Label("Другой вариант", systemImage: "magnifyingglass")
+                    Label("Другой текст", systemImage: "magnifyingglass")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.88))
                         .padding(.horizontal, 10)
@@ -717,8 +721,9 @@ private struct NowPlayingLyricsStageView: View {
                     Text("Текст не найден")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.85))
-                    Button("Другой вариант / Найти вручную") {
-                        showLyricsSearchSheet = true
+                    Button("Найти вручную") {
+                        customLyricsQuery = "\(track.artist) \(track.title)"
+                        showLyricsSearchAlert = true
                     }
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.white)
@@ -736,185 +741,6 @@ private struct NowPlayingLyricsStageView: View {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .stroke(Color.white.opacity(0.14), lineWidth: 0.7)
         )
-    }
-}
-
-// MARK: - Manual Lyrics Candidate Search Sheet
-
-private struct LyricsSearchSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var theme: ThemeManager
-
-    let track: Track
-    let onSelected: (TrackLyrics) -> Void
-
-    @State private var queryText: String = ""
-    @State private var candidates: [LyricsSearchCandidate] = []
-    @State private var isSearching: Bool = false
-    @State private var isResolvingID: String?
-    @State private var errorMessage: String?
-
-    var body: some View {
-        NavigationStack {
-            ZStack {
-                theme.backgroundColor.ignoresSafeArea()
-
-                VStack(spacing: 12) {
-                    HStack(spacing: 8) {
-                        TextField("Артист и название трека", text: $queryText)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .submitLabel(.search)
-                            .padding(10)
-                            .background(theme.elevatedColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .onSubmit { performSearch() }
-
-                        Button("Найти") {
-                            performSearch()
-                        }
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(theme.accentColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .foregroundStyle(theme.onAccentColor)
-                        .disabled(isSearching || queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-
-                    if isSearching {
-                        Spacer()
-                        ProgressView("Поиск вариантов текста...")
-                            .tint(theme.accentColor)
-                        Spacer()
-                    } else if let err = errorMessage {
-                        Spacer()
-                        Text(err)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding()
-                        Spacer()
-                    } else if candidates.isEmpty {
-                        Spacer()
-                        Text("Варианты не найдены. Попробуйте уточнить артиста и название.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding()
-                        Spacer()
-                    } else {
-                        List(candidates) { cand in
-                            Button {
-                                selectCandidate(cand)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    HStack {
-                                        Text(cand.title)
-                                            .font(.system(size: 15, weight: .semibold))
-                                            .foregroundStyle(theme.primaryTextColor)
-                                            .lineLimit(1)
-                                        Spacer()
-                                        if isResolvingID == cand.id {
-                                            ProgressView().controlSize(.small)
-                                        } else {
-                                            Text(cand.isSynced ? "\(cand.source.rawValue) • Синхр." : cand.source.rawValue)
-                                                .font(.caption2.weight(.bold))
-                                                .padding(.horizontal, 8)
-                                                .padding(.vertical, 3)
-                                                .background(
-                                                    (cand.isSynced ? Color.green : theme.accentColor).opacity(0.2),
-                                                    in: Capsule()
-                                                )
-                                                .foregroundStyle(cand.isSynced ? Color.green : theme.accentColor)
-                                        }
-                                    }
-
-                                    HStack(spacing: 6) {
-                                        Text(cand.artist.isEmpty ? "Неизвестный исполнитель" : cand.artist)
-                                            .font(.caption.weight(.medium))
-                                            .foregroundStyle(theme.secondaryTextColor)
-                                            .lineLimit(1)
-                                        if let dur = cand.durationSec, dur > 0 {
-                                            Text("• \(formatSec(dur))")
-                                                .font(.caption2.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-
-                                    if !cand.previewText.isEmpty {
-                                        Text(cand.previewText)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(3)
-                                    }
-                                }
-                                .padding(.vertical, 4)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .listRowBackground(Color.clear)
-                            .listRowSeparatorTint(Color.white.opacity(0.08))
-                        }
-                        .listStyle(.plain)
-                        .scrollContentBackground(.hidden)
-                    }
-                }
-            }
-            .navigationTitle("Поиск текста песни")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Закрыть") { dismiss() }
-                }
-            }
-            .onAppear {
-                if queryText.isEmpty {
-                    queryText = LyricsService.shared.cleanedQuerySuggestion(for: track)
-                    if queryText.isEmpty {
-                        queryText = "\(track.artist) \(track.title)".trimmingCharacters(in: .whitespacesAndNewlines)
-                    }
-                    performSearch()
-                }
-            }
-        }
-    }
-
-    private func performSearch() {
-        let q = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return }
-        isSearching = true
-        errorMessage = nil
-        Task {
-            let found = await LyricsService.shared.searchManualCandidates(query: q, track: track)
-            await MainActor.run {
-                candidates = found
-                isSearching = false
-            }
-        }
-    }
-
-    private func selectCandidate(_ cand: LyricsSearchCandidate) {
-        guard isResolvingID == nil else { return }
-        isResolvingID = cand.id
-        errorMessage = nil
-        Task {
-            let resolved = await LyricsService.shared.resolveAndSaveCandidate(cand, for: track.id)
-            await MainActor.run {
-                isResolvingID = nil
-                if let resolved {
-                    onSelected(resolved)
-                    dismiss()
-                } else {
-                    errorMessage = "Не удалось загрузить выбранный текст"
-                }
-            }
-        }
-    }
-
-    private func formatSec(_ sec: Double) -> String {
-        let total = Int(sec)
-        return String(format: "%d:%02d", total / 60, total % 60)
     }
 }
 

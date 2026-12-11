@@ -540,7 +540,10 @@ final class DownloadManager: ObservableObject {
         DatabaseManager.shared.bulkTransitionDownloadState(from: [.failed], to: .queued, clearError: true)
         onBatchLibraryChanged?()
         isPaused = false
-        pumpQueue()
+        Task { @MainActor [weak self] in
+            await ProviderRegistry.shared.youtubeMusic.invalidateSessionAfterStream403()
+            self?.pumpQueue()
+        }
     }
 
     @discardableResult
@@ -684,98 +687,9 @@ final class DownloadManager: ObservableObject {
 
     func removeOfflineCopy(for track: Track) {
         cancelDownload(trackID: track.id)
-        let tid = track.id
-        Task.detached(priority: .utility) { [weak self] in
-            StorageManager.shared.deleteAudio(for: track)
-            DatabaseManager.shared.updateDownloadState(trackID: tid, state: .notDownloaded, clearMediaPaths: true)
-            await MainActor.run { [weak self] in
-                self?.onTrackUpdated?(tid)
-            }
-        }
-    }
-
-    func removeOfflineCopies(for tracks: [Track]) async -> (count: Int, freedBytes: Int64) {
-        let streamingTracks = tracks.filter { $0.canStream }
-        guard !streamingTracks.isEmpty else { return (0, 0) }
-        for t in streamingTracks {
-            cancelDownload(trackID: t.id)
-        }
-
-        let result = await Task.detached(priority: .utility) { () -> (Int, Int64) in
-            var count = 0
-            var freed: Int64 = 0
-            for track in streamingTracks {
-                let bytes = Self.diskBytesForTrack(track)
-                StorageManager.shared.deleteAudio(for: track)
-                DatabaseManager.shared.updateDownloadState(trackID: track.id, state: .notDownloaded, clearMediaPaths: true)
-                if bytes > 0 || track.isAvailableOffline {
-                    count += 1
-                    freed += bytes
-                }
-            }
-            return (count, freed)
-        }.value
-
-        onBatchLibraryChanged?()
-        syncBackgroundKeepAliveState()
-        return result
-    }
-
-    func removeAllOfflineCopies() async -> (count: Int, freedBytes: Int64) {
-        cancelAndClearQueue()
-        isPaused = false
-
-        let result = await Task.detached(priority: .utility) { () -> (Int, Int64) in
-            let allTracks = DatabaseManager.shared.fetchAllTracks()
-            let streamingWithMedia = allTracks.filter {
-                $0.sourceID != "local" && ($0.isAvailableOffline || $0.relativeAudioPath != nil || $0.hlsBookmarkData != nil || $0.hlsRelativePath != nil)
-            }
-
-            var freed: Int64 = 0
-            var count = 0
-            for track in streamingWithMedia {
-                let bytes = Self.diskBytesForTrack(track)
-                StorageManager.shared.deleteAudio(for: track)
-                if track.isAvailableOffline || bytes > 0 {
-                    count += 1
-                }
-                freed += bytes
-            }
-
-            DatabaseManager.shared.resetAllStreamingDownloads()
-            _ = DatabaseManager.shared.cleanupOrphanedDiskFiles()
-            return (count, freed)
-        }.value
-
-        onBatchLibraryChanged?()
-        syncBackgroundKeepAliveState()
-        return result
-    }
-
-    nonisolated static func diskBytesForTrack(_ track: Track) -> Int64 {
-        let fm = FileManager.default
-        if let rel = track.relativeAudioPath {
-            let url = StorageManager.shared.resolveAudioURL(relativePath: rel)
-            if let attrs = try? fm.attributesOfItem(atPath: url.path),
-               let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0 {
-                return size
-            }
-        }
-        if let resolved = StorageManager.shared.resolveHLSAsset(
-            bookmarkData: track.hlsBookmarkData,
-            fallbackRelativePath: track.hlsRelativePath
-        ) {
-            if let enumr = fm.enumerator(at: resolved.url, includingPropertiesForKeys: [.fileSizeKey], options: []) {
-                var total: Int64 = 0
-                for case let f as URL in enumr {
-                    if let s = try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                        total += Int64(s)
-                    }
-                }
-                if total > 0 { return total }
-            }
-        }
-        return max(track.fileSize, 0)
+        StorageManager.shared.deleteAudio(for: track)
+        DatabaseManager.shared.updateDownloadState(trackID: track.id, state: .notDownloaded, clearMediaPaths: true)
+        onTrackUpdated?(track.id)
     }
 
     func pumpQueue() {
@@ -1287,6 +1201,7 @@ final class DownloadManager: ObservableObject {
 
             retryWaitTasks[trackID]?.cancel()
             retryWaitTasks[trackID] = Task { [weak self] in
+                await ProviderRegistry.shared.youtubeMusic.invalidateSessionAfterStream403()
                 try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
                 await MainActor.run {
                     guard let self = self else { return }

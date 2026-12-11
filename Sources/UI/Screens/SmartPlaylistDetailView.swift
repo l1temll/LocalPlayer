@@ -9,9 +9,6 @@ struct SmartPlaylistDetailView: View {
 
     let kind: SmartPlaylistKind
 
-    @State private var searchQuery: String = ""
-    @State private var filteredTracks: [Track] = []
-
     private var tracks: [Track] {
         container.tracks(for: kind)
     }
@@ -122,13 +119,12 @@ struct SmartPlaylistDetailView: View {
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
 
-                let displayTracks = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? tracks : filteredTracks
-                if displayTracks.isEmpty {
+                if tracks.isEmpty {
                     VStack(spacing: 8) {
-                        Text(tracks.isEmpty ? "Пока пусто" : "Ничего не найдено")
+                        Text("Пока пусто")
                             .font(.headline)
                             .foregroundStyle(theme.primaryTextColor)
-                        Text(tracks.isEmpty ? kind.subtitle : "Попробуйте изменить запрос")
+                        Text(kind.subtitle)
                             .font(.caption)
                             .foregroundStyle(theme.secondaryTextColor)
                     }
@@ -137,10 +133,9 @@ struct SmartPlaylistDetailView: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                 } else {
-                    ForEach(Array(displayTracks.enumerated()), id: \.element.id) { idx, track in
-                        let realIdx = tracks.firstIndex(where: { $0.id == track.id }) ?? idx
-                        TrackRowView(track: track, trackNumber: realIdx + 1) {
-                            player.playQueue(tracks, startIndex: realIdx)
+                    ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
+                        TrackRowView(track: track, trackNumber: idx + 1) {
+                            player.playQueue(tracks, startIndex: idx)
                         }
                         .listRowBackground(Color.clear)
                         .listRowSeparatorTint(Color.white.opacity(0.08))
@@ -168,31 +163,6 @@ struct SmartPlaylistDetailView: View {
             .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $searchQuery, prompt: "Поиск в плейлисте")
         .trackPushedDetail(container)
-        .onAppear { applySearchFilter(query: searchQuery) }
-        .onChange(of: searchQuery) { _, newValue in
-            applySearchFilter(query: newValue)
-        }
-        .onChange(of: container.tracks) { _, _ in
-            applySearchFilter(query: searchQuery)
-        }
-        .onChange(of: container.likedTracks) { _, _ in
-            applySearchFilter(query: searchQuery)
-        }
-    }
-
-    private func applySearchFilter(query: String) {
-        let all = tracks
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else {
-            filteredTracks = all
-            return
-        }
-        filteredTracks = all.filter {
-            $0.title.localizedCaseInsensitiveContains(q) ||
-            $0.artist.localizedCaseInsensitiveContains(q) ||
-            $0.album.localizedCaseInsensitiveContains(q)
-        }
     }
 }

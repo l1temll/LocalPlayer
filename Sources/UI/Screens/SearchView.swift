@@ -9,6 +9,7 @@ struct SearchView: View {
     enum SearchScope: String, CaseIterable {
         case local = "Медиатека"
         case soundcloud = "SoundCloud"
+        case youtube = "YouTube Music"
     }
 
     @Binding var path: NavigationPath
@@ -486,7 +487,9 @@ struct SearchView: View {
         session.isLoadingMore = false
         session.nextCursor = nil
         session.searchError = nil
-        let provider: RemoteMediaProvider = ProviderRegistry.shared.soundCloud
+        let provider: RemoteMediaProvider = (session.scope == .soundcloud)
+            ? ProviderRegistry.shared.soundCloud
+            : ProviderRegistry.shared.youtubeMusic
 
         Task {
             do {
@@ -514,7 +517,9 @@ struct SearchView: View {
 
         let token = activeSearchToken
         session.isLoadingMore = true
-        let provider: RemoteMediaProvider = ProviderRegistry.shared.soundCloud
+        let provider: RemoteMediaProvider = (session.scope == .soundcloud)
+            ? ProviderRegistry.shared.soundCloud
+            : ProviderRegistry.shared.youtubeMusic
 
         Task {
             do {

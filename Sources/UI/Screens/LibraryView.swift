@@ -106,8 +106,6 @@ struct LibraryView: View {
                     ArtistDetailView(group: group)
                 case .albumDetail(let album):
                     AlbumDetailView(album: album)
-                case .manageOffline:
-                    ManageOfflineView()
                 }
             }
             .toolbar {
@@ -534,6 +532,82 @@ struct ArtistsListView: View {
             .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
         .navigationTitle("Артисты")
+        .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+        .trackPushedDetail(container)
+    }
+}
+
+struct ArtistDetailView: View {
+    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
+    @EnvironmentObject private var container: AppContainer
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var theme: ThemeManager
+    let group: ArtistGroup
+
+    var body: some View {
+        ZStack {
+            theme.backgroundColor.ignoresSafeArea()
+
+            List {
+                HStack(spacing: 12) {
+                    Button {
+                        player.playQueue(group.tracks, startIndex: 0)
+                    } label: {
+                        Label("Слушать", systemImage: "play.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(theme.elevatedColor)
+                            .foregroundStyle(theme.accentColor)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        player.playQueue(group.tracks, startIndex: 0, shuffled: true)
+                    } label: {
+                        Label("Перемешать", systemImage: "shuffle")
+                            .font(.system(size: 15, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(theme.elevatedColor)
+                            .foregroundStyle(theme.accentColor)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+
+                ForEach(Array(group.tracks.enumerated()), id: \.element.id) { idx, track in
+                    TrackRowView(track: track) {
+                        player.playQueue(group.tracks, startIndex: idx)
+                    }
+                    .listRowBackground(Color.clear)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            container.deleteTrack(track)
+                        } label: {
+                            Label("Удалить", systemImage: "trash")
+                        }
+
+                        if track.isAvailableOffline && track.canStream {
+                            Button {
+                                downloads.removeOfflineCopy(for: track)
+                            } label: {
+                                Label("Удалить загрузку", systemImage: "arrow.down.circle.dotted")
+                            }
+                            .tint(.orange)
+                        }
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
+        }
+        .navigationTitle(group.name)
         .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
         .trackPushedDetail(container)
     }

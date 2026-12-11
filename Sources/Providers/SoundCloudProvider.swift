@@ -1,12 +1,5 @@
 import Foundation
 
-struct SoundCloudSearchCandidate: Sendable {
-    let track: RemoteTrack
-    let isSnippedOrPreview: Bool
-    let hasCompatibleNonOpusFormat: Bool
-    let policy: String
-}
-
 actor SoundCloudClientIDStore {
     private var cachedID: String?
     private var rejectedOverrideID: String?
@@ -154,22 +147,6 @@ final class SoundCloudProvider: RemoteMediaProvider {
 
     func search(query: String) async throws -> [RemoteTrack] {
         try await searchPage(query: query, cursor: nil).tracks
-    }
-
-    func searchCandidates(query: String, limit: Int = 20) async throws -> [SoundCloudSearchCandidate] {
-        let data = try await apiGet(
-            path: "/search/tracks",
-            queryItems: [
-                URLQueryItem(name: "q", value: query),
-                URLQueryItem(name: "limit", value: "\(limit)"),
-                URLQueryItem(name: "offset", value: "0")
-            ]
-        )
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let collection = json["collection"] as? [[String: Any]] else {
-            return []
-        }
-        return collection.compactMap { parseCandidateJSON($0) }
     }
 
     func searchPage(query: String, cursor: String?) async throws -> RemoteSearchPage {
@@ -445,29 +422,6 @@ final class SoundCloudProvider: RemoteMediaProvider {
     }
 
     func resolvePlaybackAsset(trackID: String, remoteURL: URL?, preferredQuality: AudioQualityTier) async throws -> PlaybackAsset {
-        try await resolvePlaybackAsset(
-            trackID: trackID,
-            remoteURL: remoteURL,
-            preferredQuality: preferredQuality,
-            avoidHLSAAC: false
-        )
-    }
-
-    func resolveFallbackNonHLSAACAsset(trackID: String, preferredQuality: AudioQualityTier) async -> PlaybackAsset? {
-        try? await resolvePlaybackAsset(
-            trackID: trackID,
-            remoteURL: nil,
-            preferredQuality: preferredQuality,
-            avoidHLSAAC: true
-        )
-    }
-
-    private func resolvePlaybackAsset(
-        trackID: String,
-        remoteURL: URL?,
-        preferredQuality: AudioQualityTier,
-        avoidHLSAAC: Bool
-    ) async throws -> PlaybackAsset {
         let data = try await apiGet(path: "/tracks/\(trackID)")
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let media = json["media"] as? [String: Any],
@@ -510,19 +464,10 @@ final class SoundCloudProvider: RemoteMediaProvider {
             if mime.contains("opus") || mime.contains("ogg") || preset.contains("opus") {
                 return -500
             }
-            // Encrypted SoundCloud HLS (ctr-encrypted-hls / cbc-encrypted-hls / encrypted-hls) uses custom/DRM keys
-            // that fail in AVPlayer with NSURLErrorUnsupportedURL (-1002).
-            if proto.contains("encrypted") {
-                return -500
-            }
             let isAAC = mime.contains("mp4") || mime.contains("aac") || preset.contains("aac")
             let isMP3 = mime.contains("mpeg") || preset.contains("mp3")
             let isABR = mime.contains("mpegurl") || preset.contains("abr")
             guard isAAC || isMP3 || isABR else { return -500 }
-
-            if avoidHLSAAC && !(proto == "progressive" || isMP3) {
-                return -500
-            }
 
             let kbps = inferredBitrateKbps(t)
             var s = 0
@@ -566,13 +511,6 @@ final class SoundCloudProvider: RemoteMediaProvider {
             .sorted { score($0) > score($1) }
 
         guard !compatible.isEmpty else {
-            let hasEncryptedOnly = fullTranscodings.contains {
-                let p = ((($0["format"] as? [String: Any])?["protocol"] as? String) ?? "").lowercased()
-                return p.contains("encrypted")
-            }
-            if hasEncryptedOnly {
-                throw ProviderError.streamUnavailable("Трек SoundCloud защищён DRM (encrypted-hls)")
-            }
             throw ProviderError.streamUnavailable("Трек доступен только в неподдерживаемом iOS формате (Opus/OGG)")
         }
 
@@ -592,9 +530,7 @@ final class SoundCloudProvider: RemoteMediaProvider {
                 let streamData = try await authorizedGet(baseURL: resolveURL, extraQueryItems: extraItems)
                 guard let streamJSON = try JSONSerialization.jsonObject(with: streamData) as? [String: Any],
                       let finalURLString = streamJSON["url"] as? String,
-                      let finalURL = URL(string: finalURLString),
-                      let scheme = finalURL.scheme?.lowercased(),
-                      scheme == "http" || scheme == "https" else {
+                      let finalURL = URL(string: finalURLString) else {
                     continue
                 }
 
@@ -633,82 +569,6 @@ final class SoundCloudProvider: RemoteMediaProvider {
         return collection.compactMap { parseTrackJSON($0) }
     }
 
-    // MARK: - Artist Profile & Top Tracks Helpers
-
-    func fetchTrackOwnerUserID(trackRemoteID: String) async -> Int? {
-        guard let data = try? await apiGet(path: "/tracks/\(trackRemoteID)"),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let user = json["user"] as? [String: Any] else {
-            return nil
-        }
-        return user["id"] as? Int
-    }
-
-    func fetchUserProfileJSON(userID: Int) async -> [String: Any]? {
-        guard let data = try? await apiGet(path: "/users/\(userID)"),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-        return json
-    }
-
-    func searchBestUserJSON(artistName: String) async -> [String: Any]? {
-        let trimmed = artistName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        guard let data = try? await apiGet(
-            path: "/search/users",
-            queryItems: [
-                URLQueryItem(name: "q", value: trimmed),
-                URLQueryItem(name: "limit", value: "5")
-            ]
-        ),
-        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-        let users = json["collection"] as? [[String: Any]],
-        !users.isEmpty else {
-            return nil
-        }
-
-        let norm = trimmed.lowercased()
-        if let exact = users.first(where: {
-            let u = (($0["username"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let p = (($0["permalink"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return u == norm || p == norm
-        }) {
-            return exact
-        }
-        return users.max { (($0["followers_count"] as? Int) ?? 0) < (($1["followers_count"] as? Int) ?? 0) }
-    }
-
-    func fetchUserTopOrRecentTracks(userID: Int) async -> [RemoteTrack] {
-        if let topData = try? await apiGet(
-            path: "/users/\(userID)/toptracks",
-            queryItems: [
-                URLQueryItem(name: "limit", value: "10"),
-                URLQueryItem(name: "linked_partitioning", value: "1")
-            ]
-        ),
-        let topJSON = try? JSONSerialization.jsonObject(with: topData) as? [String: Any],
-        let topCollection = topJSON["collection"] as? [[String: Any]] {
-            let parsed = topCollection.compactMap { parseTrackJSON($0) }
-            if !parsed.isEmpty {
-                return parsed
-            }
-        }
-
-        guard let tracksData = try? await apiGet(
-            path: "/users/\(userID)/tracks",
-            queryItems: [
-                URLQueryItem(name: "limit", value: "25"),
-                URLQueryItem(name: "linked_partitioning", value: "1")
-            ]
-        ),
-        let tracksJSON = try? JSONSerialization.jsonObject(with: tracksData) as? [String: Any],
-        let collection = tracksJSON["collection"] as? [[String: Any]] else {
-            return []
-        }
-        return collection.compactMap { parseTrackJSON($0) }
-    }
-
     private func expandShortURLIfNeeded(_ url: URL) async throws -> URL {
         guard let host = url.host?.lowercased(), host.hasPrefix("on.") || host == "snd.sc" else {
             return url
@@ -719,44 +579,6 @@ final class SoundCloudProvider: RemoteMediaProvider {
         req.timeoutInterval = 15
         let (_, response) = try await URLSession.shared.data(for: req)
         return response.url ?? url
-    }
-
-    private func parseCandidateJSON(_ json: [String: Any]) -> SoundCloudSearchCandidate? {
-        guard let track = parseTrackJSON(json) else { return nil }
-        let policy = ((json["policy"] as? String) ?? "").uppercased()
-        let transcodings = ((json["media"] as? [String: Any])?["transcodings"] as? [[String: Any]]) ?? []
-        let allSnipped = !transcodings.isEmpty && transcodings.allSatisfy { ($0["snipped"] as? Bool) == true }
-        let explicitSnipped = (json["snipped"] as? Bool) == true
-        let isPreview = (policy == "SNIP") || allSnipped || explicitSnipped
-
-        let hasCompatible: Bool
-        if transcodings.isEmpty {
-            hasCompatible = true
-        } else {
-            hasCompatible = transcodings.contains { t in
-                if (t["snipped"] as? Bool) == true { return false }
-                let format = t["format"] as? [String: Any]
-                let proto = ((format?["protocol"] as? String) ?? "").lowercased()
-                if proto.contains("encrypted") {
-                    return false
-                }
-                let mime = ((format?["mime_type"] as? String) ?? "").lowercased()
-                let preset = ((t["preset"] as? String) ?? "").lowercased()
-                if mime.contains("opus") || mime.contains("ogg") || preset.contains("opus") {
-                    return false
-                }
-                return mime.contains("mp4") || mime.contains("aac") || preset.contains("aac")
-                    || mime.contains("mpeg") || preset.contains("mp3")
-                    || mime.contains("mpegurl") || preset.contains("abr")
-            }
-        }
-
-        return SoundCloudSearchCandidate(
-            track: track,
-            isSnippedOrPreview: isPreview,
-            hasCompatibleNonOpusFormat: hasCompatible,
-            policy: policy
-        )
     }
 
     private func parseTrackJSON(_ json: [String: Any]) -> RemoteTrack? {

@@ -9,9 +9,7 @@ struct DownloadsView: View {
     @Binding var path: NavigationPath
 
     @State private var usedBytes: Int64 = 0
-    @State private var removableBytes: Int64 = 0
     @State private var freeBytes: Int64 = 0
-    @State private var showDeleteAllConfirm: Bool = false
 
     private var activeTracks: [Track] {
         container.tracks.filter { $0.downloadState == .downloading }
@@ -168,27 +166,6 @@ struct DownloadsView: View {
             }
             .navigationTitle("Загрузки")
             .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
-            .navigationDestination(for: AppNavRoute.self) { route in
-                if case .manageOffline = route {
-                    ManageOfflineView()
-                }
-            }
-            .confirmationDialog(
-                "Удалить всю загруженную музыку?",
-                isPresented: $showDeleteAllConfirm,
-                titleVisibility: .visible
-            ) {
-                Button("Удалить (\(StorageManager.formatBytes(removableBytes)))", role: .destructive) {
-                    Task {
-                        let res = await downloads.removeAllOfflineCopies()
-                        container.showToast("Удалено загрузок: \(res.count) (освобождено \(StorageManager.formatBytes(res.freedBytes)))")
-                        await refreshDiskMetrics()
-                    }
-                }
-                Button("Отмена", role: .cancel) {}
-            } message: {
-                Text("Освободится \(StorageManager.formatBytes(removableBytes)). Треки останутся в плейлистах и избранном; локально импортированные файлы не будут удалены.")
-            }
             .task(id: container.offlineTracksCount) {
                 await refreshDiskMetrics()
             }
@@ -197,46 +174,32 @@ struct DownloadsView: View {
 
     @MainActor
     private func refreshDiskMetrics() async {
-        let metrics = await Task.detached(priority: .utility) { () -> (Int64, Int64, Int64) in
+        let metrics = await Task.detached(priority: .utility) {
             let dirTotal = StorageManager.shared.totalMusicBytes()
             let hlsTotal = DatabaseManager.shared.totalHLSBytes()
             let free = StorageManager.shared.availableDeviceBytes()
-            let streamBytes = DatabaseManager.shared.fetchAllTracks()
-                .filter { $0.isAvailableOffline && $0.canStream }
-                .reduce(Int64(0)) { $0 + DownloadManager.diskBytesForTrack($1) }
-            return (dirTotal + hlsTotal, free, streamBytes)
+            return (dirTotal + hlsTotal, free)
         }.value
         usedBytes = metrics.0
         freeBytes = metrics.1
-        removableBytes = metrics.2
     }
 
     private var summaryCard: some View {
         let total = max(container.tracks.count, 1)
         let ratio = Double(downloadedTracks.count) / Double(total)
-        let hasRemovableOffline = container.tracks.contains { $0.isAvailableOffline && $0.canStream }
 
         return VStack(alignment: .leading, spacing: 14) {
-            Button {
-                path.append(AppNavRoute.manageOffline)
-            } label: {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("\(downloadedTracks.count) из \(container.tracks.count) треков офлайн")
-                            .font(.system(size: 17, weight: .bold))
-                            .foregroundStyle(theme.primaryTextColor)
-                        Text("Занято: \(StorageManager.formatBytes(usedBytes)) • Свободно: \(StorageManager.formatBytes(freeBytes))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("\(downloadedTracks.count) из \(container.tracks.count) треков офлайн")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(theme.primaryTextColor)
+                    Text("Занято: \(StorageManager.formatBytes(usedBytes)) • Свободно: \(StorageManager.formatBytes(freeBytes))")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                .contentShape(Rectangle())
+                Spacer()
             }
-            .buttonStyle(.plain)
 
             ProgressView(value: ratio)
                 .tint(theme.offlineGreen)
@@ -308,21 +271,6 @@ struct DownloadsView: View {
                         .padding(.vertical, 9)
                         .background(theme.accentColor.opacity(0.16))
                         .foregroundStyle(theme.accentColor)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-                .buttonStyle(.plain)
-            }
-
-            if hasRemovableOffline {
-                Button(role: .destructive) {
-                    showDeleteAllConfirm = true
-                } label: {
-                    Label("Удалить всю загруженную музыку (\(StorageManager.formatBytes(removableBytes)))", systemImage: "trash")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(theme.dangerColor.opacity(0.16))
-                        .foregroundStyle(theme.dangerColor)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 .buttonStyle(.plain)

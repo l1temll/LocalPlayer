@@ -26,7 +26,6 @@ enum AppNavRoute: Hashable {
     case smartPlaylist(SmartPlaylistKind)
     case artistDetail(ArtistGroup)
     case albumDetail(AlbumGroup)
-    case manageOffline
 }
 
 // MARK: - Persistent Search Session State (kept across tab switches without keeping 5 tabs mounted)

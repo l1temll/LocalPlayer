@@ -21,17 +21,10 @@ final class ProviderRegistry: Sendable {
     static let shared = ProviderRegistry()
 
     let soundCloud = SoundCloudProvider()
+    let youtubeMusic = YouTubeMusicProvider()
 
     var allProviders: [any RemoteMediaProvider] {
-        [soundCloud]
-    }
-
-    static func isYouTubeURL(_ raw: String) -> Bool {
-        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard let url = URL(string: lower), let host = url.host else {
-            return lower.contains("youtube.com/") || lower.contains("youtu.be/") || lower.contains("music.youtube.com/")
-        }
-        return host.contains("youtube.com") || host == "youtu.be" || host.hasSuffix(".youtu.be")
+        [soundCloud, youtubeMusic]
     }
 
     private let configLock = OSAllocatedUnfairLock(initialState: RemoteExtractorConfig())
@@ -218,18 +211,108 @@ final class ProviderRegistry: Sendable {
         if let scID = merged.soundCloudClientID, !scID.isEmpty {
             await soundCloud.overrideClientID(scID)
         }
+        await youtubeMusic.resetSessionCaches()
         return merged
     }
 
-    /// Automatic fallback for legacy YouTube tracks when streaming/migrating via SoundCloud.
+    /// Automatic fallback when a YouTube track is blocked by BotGuard HTTP 403.
     func resolveSoundCloudFallbackAsset(for track: Track, preferredQuality: AudioQualityTier) async -> PlaybackAsset? {
-        guard let match = await SoundCloudTrackMatcher.shared.findBestMatch(
-            title: track.title,
-            artist: track.artist,
-            durationSec: track.duration
-        ) else {
-            return nil
+        func clean(_ raw: String) -> String {
+            var s = raw
+            let patterns = [
+                #"\((?:official|audio|video|music\s*video|lyric\s*video|explicit|remaster[^)]*|feat\.?[^)]*|ft\.?[^)]*)\)"#,
+                #"\[(?:official|audio|video|explicit|lyrics|feat\.?[^\]]*|ft\.?[^\]]*)\]"#,
+                #"\s*-\s*Topic$"#,
+                #"\s*VEVO$"#
+            ]
+            for p in patterns {
+                if let rx = try? NSRegularExpression(pattern: p, options: [.caseInsensitive]) {
+                    s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+                }
+            }
+            return s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
         }
+
+        func norm(_ raw: String) -> String {
+            raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+                .lowercased()
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        func tokens(_ raw: String) -> Set<String> {
+            Set(norm(raw).components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count >= 2 })
+        }
+
+        var cleanTitle = clean(track.title)
+        var cleanArtist = clean(track.artist)
+        if cleanArtist.lowercased() == "youtube" || cleanArtist.isEmpty {
+            for sep in [" — ", " – ", " - "] {
+                if let r = cleanTitle.range(of: sep) {
+                    cleanArtist = String(cleanTitle[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    cleanTitle = String(cleanTitle[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    break
+                }
+            }
+        }
+
+        let queries = [
+            "\(cleanArtist) \(cleanTitle)".trimmingCharacters(in: .whitespacesAndNewlines),
+            cleanTitle
+        ].filter { !$0.isEmpty }
+
+        var candidates: [RemoteTrack] = []
+        for q in queries {
+            if let page = try? await soundCloud.searchPage(query: q, cursor: nil), !page.tracks.isEmpty {
+                candidates.append(contentsOf: page.tracks.prefix(15))
+                if candidates.count >= 12 { break }
+            }
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        let targetTitleToks = tokens(cleanTitle)
+        let targetArtistToks = tokens(cleanArtist)
+        let rawTitleLower = track.title.lowercased()
+        let noiseWords = ["slowed", "reverb", "nightcore", "speed up", "sped up", "8d", "karaoke", "cover", "remix", "bass boosted"]
+
+        var bestCandidate: RemoteTrack?
+        var bestScore = -10.0
+
+        for cand in candidates {
+            let candTitleToks = tokens(clean(cand.title))
+            let candArtistToks = tokens(clean(cand.artist))
+            guard !targetTitleToks.isEmpty, !candTitleToks.isEmpty else { continue }
+
+            let titleHits = targetTitleToks.intersection(candTitleToks).count
+            let titleRecall = Double(titleHits) / Double(targetTitleToks.count)
+            var score = titleRecall * 0.55
+
+            if !targetArtistToks.isEmpty {
+                let allCandToks = candArtistToks.union(candTitleToks)
+                let artistHits = targetArtistToks.intersection(allCandToks).count
+                score += 0.25 * (Double(artistHits) / Double(targetArtistToks.count))
+            }
+
+            if track.duration > 15 && cand.duration > 15 {
+                let diff = abs(cand.duration - track.duration)
+                if diff <= 5 { score += 0.25 }
+                else if diff <= 12 { score += 0.10 }
+                else if diff > 35 { score -= 0.45 }
+            }
+
+            let candLower = cand.title.lowercased()
+            for nw in noiseWords where candLower.contains(nw) && !rawTitleLower.contains(nw) {
+                score -= 0.50
+                break
+            }
+
+            if score > bestScore {
+                bestScore = score
+                bestCandidate = cand
+            }
+        }
+
+        guard bestScore >= 0.38, let match = bestCandidate else { return nil }
         return try? await soundCloud.resolvePlaybackAsset(
             trackID: match.remoteID,
             remoteURL: match.remoteURL,
