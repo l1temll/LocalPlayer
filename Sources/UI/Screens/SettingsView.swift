@@ -30,8 +30,10 @@ struct SettingsView: View {
     @State private var backupFileURL: URL?
     @State private var showRestoreImporter: Bool = false
     @State private var showResetConfirm: Bool = false
+    @State private var showDeleteAllOfflineConfirm: Bool = false
 
     @State private var usedMusicBytes: Int64 = 0
+    @State private var removableOfflineBytes: Int64 = 0
     @State private var usedArtworkBytes: Int64 = 0
     @State private var freeDeviceBytes: Int64 = 0
 
@@ -163,7 +165,9 @@ struct SettingsView: View {
                 }
 
                 Section("Хранилище и целостность") {
-                    LabeledContent("Музыка офлайн", value: StorageManager.formatBytes(usedMusicBytes))
+                    NavigationLink(value: AppNavRoute.manageOffline) {
+                        LabeledContent("Музыка офлайн", value: StorageManager.formatBytes(usedMusicBytes))
+                    }
                     LabeledContent("Кэш обложек", value: StorageManager.formatBytes(usedArtworkBytes))
                     LabeledContent("Свободно на iPhone", value: StorageManager.formatBytes(freeDeviceBytes))
 
@@ -192,6 +196,12 @@ struct SettingsView: View {
                         container.reloadLibrary()
                         container.showToast("Кэш обложек очищен")
                         Task { await refreshStorageMetrics() }
+                    }
+
+                    if container.tracks.contains(where: { $0.isAvailableOffline && $0.sourceID != "local" }) {
+                        Button("Удалить всю загруженную музыку (\(StorageManager.formatBytes(removableOfflineBytes)))", role: .destructive) {
+                            showDeleteAllOfflineConfirm = true
+                        }
                     }
                 }
 
@@ -324,6 +334,11 @@ struct SettingsView: View {
             .background(theme.backgroundColor)
             .navigationTitle("Настройки")
             .toolbar(theme.config.tabBarStyle == .floatingPill && !isPresentedAsSheet ? .hidden : .visible, for: .tabBar)
+            .navigationDestination(for: AppNavRoute.self) { route in
+                if case .manageOffline = route {
+                    ManageOfflineView()
+                }
+            }
             .toolbar {
                 if isPresentedAsSheet {
                     ToolbarItem(placement: .confirmationAction) {
@@ -370,21 +385,41 @@ struct SettingsView: View {
                 }
                 Button("Отмена", role: .cancel) {}
             }
+            .confirmationDialog(
+                "Удалить всю загруженную музыку?",
+                isPresented: $showDeleteAllOfflineConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Удалить (\(StorageManager.formatBytes(removableOfflineBytes)))", role: .destructive) {
+                    Task {
+                        let res = await downloads.removeAllOfflineCopies()
+                        container.showToast("Удалено загрузок: \(res.count) (освобождено \(StorageManager.formatBytes(res.freedBytes)))")
+                        await refreshStorageMetrics()
+                    }
+                }
+                Button("Отмена", role: .cancel) {}
+            } message: {
+                Text("Освободится \(StorageManager.formatBytes(removableOfflineBytes)). Треки останутся в плейлистах и избранном; локально импортированные файлы не будут удалены.")
+            }
         }
     }
 
     @MainActor
     private func refreshStorageMetrics() async {
-        let metrics = await Task.detached(priority: .utility) {
+        let metrics = await Task.detached(priority: .utility) { () -> (Int64, Int64, Int64, Int64) in
             let dirMusic = StorageManager.shared.totalMusicBytes()
             let hlsMusic = DatabaseManager.shared.totalHLSBytes()
             let art = StorageManager.shared.totalArtworkBytes()
             let free = StorageManager.shared.availableDeviceBytes()
-            return (dirMusic + hlsMusic, art, free)
+            let streamBytes = DatabaseManager.shared.fetchAllTracks()
+                .filter { $0.isAvailableOffline && $0.sourceID != "local" }
+                .reduce(Int64(0)) { $0 + DownloadManager.diskBytesForTrack($1) }
+            return (dirMusic + hlsMusic, art, free, streamBytes)
         }.value
         usedMusicBytes = metrics.0
         usedArtworkBytes = metrics.1
         freeDeviceBytes = metrics.2
+        removableOfflineBytes = metrics.3
     }
 
     private func refreshConfig() {

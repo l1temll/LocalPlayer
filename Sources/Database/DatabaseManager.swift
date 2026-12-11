@@ -1259,6 +1259,22 @@ final class DatabaseManager: @unchecked Sendable {
         }
     }
 
+    /// Resets download metadata for all streaming tracks (`source_id != 'local'`) while preserving playlists, feedback, and history.
+    func resetAllStreamingDownloads() {
+        queue.sync {
+            executeUnsafe("""
+            UPDATE tracks
+            SET download_state = 'notDownloaded',
+                relative_audio_path = NULL,
+                hls_bookmark_data = NULL,
+                hls_relative_path = NULL,
+                file_size = 0,
+                download_error = NULL
+            WHERE source_id != 'local';
+            """)
+        }
+    }
+
     func fetchPlaylist(bySourceURL sourceURL: String) -> Playlist? {
         queue.sync {
             guard let db = db else { return nil }

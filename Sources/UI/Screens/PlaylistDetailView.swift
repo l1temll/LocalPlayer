@@ -9,6 +9,8 @@ struct PlaylistDetailView: View {
 
     let playlist: Playlist
     @State private var tracks: [Track] = []
+    @State private var searchQuery: String = ""
+    @State private var filteredTracks: [Track] = []
     @State private var isRefreshing: Bool = false
 
     private var offlineCount: Int {
@@ -110,27 +112,44 @@ struct PlaylistDetailView: View {
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
 
-                ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
-                    TrackRowView(track: track, trackNumber: idx + 1) {
-                        player.playQueue(tracks, startIndex: idx)
+                let displayTracks = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? tracks : filteredTracks
+                if displayTracks.isEmpty && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    VStack(spacing: 8) {
+                        Text("Ничего не найдено")
+                            .font(.headline)
+                            .foregroundStyle(theme.primaryTextColor)
+                        Text("Попробуйте изменить запрос")
+                            .font(.caption)
+                            .foregroundStyle(theme.secondaryTextColor)
                     }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 28)
                     .listRowBackground(Color.clear)
-                    .listRowSeparatorTint(Color.white.opacity(0.08))
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button(role: .destructive) {
-                            container.deleteTrack(track)
-                            loadTracks()
-                        } label: {
-                            Label("Удалить", systemImage: "trash")
+                    .listRowSeparator(.hidden)
+                } else {
+                    ForEach(Array(displayTracks.enumerated()), id: \.element.id) { idx, track in
+                        let realIdx = tracks.firstIndex(where: { $0.id == track.id }) ?? idx
+                        TrackRowView(track: track, trackNumber: realIdx + 1) {
+                            player.playQueue(tracks, startIndex: realIdx)
                         }
+                        .listRowBackground(Color.clear)
+                        .listRowSeparatorTint(Color.white.opacity(0.08))
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                container.deleteTrack(track)
+                                loadTracks()
+                            } label: {
+                                Label("Удалить", systemImage: "trash")
+                            }
 
-                        Button {
-                            container.removeTrack(track, fromPlaylist: playlist)
-                            loadTracks()
-                        } label: {
-                            Label("Убрать из плейлиста", systemImage: "minus.circle")
+                            Button {
+                                container.removeTrack(track, fromPlaylist: playlist)
+                                loadTracks()
+                            } label: {
+                                Label("Убрать из плейлиста", systemImage: "minus.circle")
+                            }
+                            .tint(.orange)
                         }
-                        .tint(.orange)
                     }
                 }
             }
@@ -139,6 +158,7 @@ struct PlaylistDetailView: View {
             .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
         .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $searchQuery, prompt: "Поиск в плейлисте")
         .trackPushedDetail(container)
         .toolbar {
             if let src = playlist.sourceURL, !src.isEmpty {
@@ -160,6 +180,9 @@ struct PlaylistDetailView: View {
             }
         }
         .onAppear { loadTracks() }
+        .onChange(of: searchQuery) { _, newValue in
+            applySearchFilter(query: newValue)
+        }
         .onChange(of: container.playlists) { _, _ in
             loadTracks()
         }
@@ -174,6 +197,7 @@ struct PlaylistDetailView: View {
             let fetched = DatabaseManager.shared.fetchTracks(inPlaylist: pid)
             await MainActor.run {
                 tracks = fetched
+                applySearchFilter(query: searchQuery)
             }
         }
     }
@@ -185,6 +209,20 @@ struct PlaylistDetailView: View {
         }
         let lookup = Dictionary(uniqueKeysWithValues: allTracks.map { ($0.id, $0) })
         tracks = tracks.compactMap { lookup[$0.id] }
+        applySearchFilter(query: searchQuery)
+    }
+
+    private func applySearchFilter(query: String) {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            filteredTracks = tracks
+            return
+        }
+        filteredTracks = tracks.filter {
+            $0.title.localizedCaseInsensitiveContains(q) ||
+            $0.artist.localizedCaseInsensitiveContains(q) ||
+            $0.album.localizedCaseInsensitiveContains(q)
+        }
     }
 
     private func refreshFromSource() {

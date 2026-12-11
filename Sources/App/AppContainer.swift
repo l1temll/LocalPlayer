@@ -297,16 +297,23 @@ final class AppContainer: ObservableObject {
         showToast("Добавлено в «\(playlist.title)»")
     }
 
+    struct PlaylistImportSummary: Sendable {
+        let playlist: Playlist
+        let tracks: [Track]
+        let unmatchedTracks: [SpotifyTrackStub]
+    }
+
     func importPlaylist(
         from urlString: String,
         autoDownload: Bool,
         playImmediately: Bool,
-        spotifySource: SpotifyMatchSource = .auto,
+        spotifySource: SpotifyMatchSource = .soundcloud,
         onProgress: (@Sendable (Int, Int, String) -> Void)? = nil
-    ) async throws -> (Playlist, [Track]) {
+    ) async throws -> PlaylistImportSummary {
         let cleaned = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let remotePlaylist: RemotePlaylist
+        var unmatchedTracks: [SpotifyTrackStub] = []
         var customToast: String?
 
         if SpotifyImportService.shared.canHandle(urlString: cleaned) {
@@ -318,10 +325,13 @@ final class AppContainer: ObservableObject {
                 }
             )
             remotePlaylist = spotifyRes.playlist
+            unmatchedTracks = spotifyRes.unmatchedTracks
             if spotifyRes.usedEmbedFallback && spotifyRes.isPotentiallyTruncated {
                 customToast = "Embed-лимит (100): найдено \(spotifyRes.matchedCount) из \(spotifyRes.totalCount). Для 400+ добавь Spotify ключи в Настройках"
+            } else if !unmatchedTracks.isEmpty {
+                customToast = "Импортировано: \(spotifyRes.matchedCount) • Не найдено: \(unmatchedTracks.count)"
             } else {
-                customToast = "Spotify: найдено \(spotifyRes.matchedCount) из \(spotifyRes.totalCount) треков"
+                customToast = "Spotify: импортировано \(spotifyRes.matchedCount) из \(spotifyRes.totalCount)"
             }
         } else {
             guard let url = URL(string: cleaned),
@@ -335,23 +345,27 @@ final class AppContainer: ObservableObject {
             throw ProviderError.parseFailed("В плейлисте не найдено треков")
         }
 
-        let newTracks = remotePlaylist.tracks.map { $0.toTrack() }
-        let storedTracks = DatabaseManager.shared.batchUpsertTracks(newTracks)
-        let sourceURLString = remotePlaylist.sourceURL.absoluteString
-        let playlist: Playlist
-        if var existing = DatabaseManager.shared.fetchPlaylist(bySourceURL: sourceURLString) {
-            if !remotePlaylist.title.isEmpty && existing.title != remotePlaylist.title {
-                DatabaseManager.shared.updatePlaylistTitle(id: existing.id, title: remotePlaylist.title)
-                existing.title = remotePlaylist.title
+        let (playlist, storedTracks) = await Task.detached(priority: .utility) { () -> (Playlist, [Track]) in
+            let newTracks = remotePlaylist.tracks.map { $0.toTrack() }
+            let stored = DatabaseManager.shared.batchUpsertTracks(newTracks)
+            let sourceURLString = remotePlaylist.sourceURL.absoluteString
+            let pl: Playlist
+            if var existing = DatabaseManager.shared.fetchPlaylist(bySourceURL: sourceURLString) {
+                if !remotePlaylist.title.isEmpty && existing.title != remotePlaylist.title {
+                    DatabaseManager.shared.updatePlaylistTitle(id: existing.id, title: remotePlaylist.title)
+                    existing.title = remotePlaylist.title
+                }
+                pl = existing
+            } else {
+                pl = DatabaseManager.shared.createPlaylist(
+                    title: remotePlaylist.title,
+                    sourceURL: sourceURLString
+                )
             }
-            playlist = existing
-        } else {
-            playlist = DatabaseManager.shared.createPlaylist(
-                title: remotePlaylist.title,
-                sourceURL: sourceURLString
-            )
-        }
-        DatabaseManager.shared.setPlaylistTracks(playlistID: playlist.id, trackIDs: storedTracks.map(\.id))
+            DatabaseManager.shared.setPlaylistTracks(playlistID: pl.id, trackIDs: stored.map(\.id))
+            return (pl, stored)
+        }.value
+
         reloadLibrary()
 
         if playImmediately, !storedTracks.isEmpty {
@@ -361,7 +375,7 @@ final class AppContainer: ObservableObject {
             downloads.enqueue(storedTracks)
         }
         showToast(customToast ?? "Импортировано: \(storedTracks.count) треков")
-        return (playlist, storedTracks)
+        return PlaylistImportSummary(playlist: playlist, tracks: storedTracks, unmatchedTracks: unmatchedTracks)
     }
 
     @discardableResult
@@ -370,7 +384,9 @@ final class AppContainer: ObservableObject {
             throw ProviderError.invalidURL
         }
 
-        let existingTracks = DatabaseManager.shared.fetchTracks(inPlaylist: playlist.id)
+        let existingTracks = await Task.detached(priority: .utility) {
+            DatabaseManager.shared.fetchTracks(inPlaylist: playlist.id)
+        }.value
         let existingPairSet = Set(existingTracks.map { "\($0.sourceID)::\($0.remoteID)" })
         let hadOffline = existingTracks.contains { $0.isAvailableOffline }
 
@@ -378,7 +394,7 @@ final class AppContainer: ObservableObject {
         if SpotifyImportService.shared.canHandle(urlString: sourceStr) {
             let res = try await SpotifyImportService.shared.resolveAndMatchPlaylist(
                 from: sourceStr,
-                preferredSource: .auto,
+                preferredSource: .soundcloud,
                 onProgress: { _, _, _ in }
             )
             remotePlaylist = res.playlist
@@ -394,11 +410,14 @@ final class AppContainer: ObservableObject {
             throw ProviderError.parseFailed("Не удалось получить треки при обновлении")
         }
 
-        let storedTracks = DatabaseManager.shared.batchUpsertTracks(remotePlaylist.tracks.map { $0.toTrack() })
-        if !remotePlaylist.title.isEmpty && remotePlaylist.title != playlist.title {
-            DatabaseManager.shared.updatePlaylistTitle(id: playlist.id, title: remotePlaylist.title)
-        }
-        DatabaseManager.shared.setPlaylistTracks(playlistID: playlist.id, trackIDs: storedTracks.map(\.id))
+        let storedTracks = await Task.detached(priority: .utility) { () -> [Track] in
+            let stored = DatabaseManager.shared.batchUpsertTracks(remotePlaylist.tracks.map { $0.toTrack() })
+            if !remotePlaylist.title.isEmpty && remotePlaylist.title != playlist.title {
+                DatabaseManager.shared.updatePlaylistTitle(id: playlist.id, title: remotePlaylist.title)
+            }
+            DatabaseManager.shared.setPlaylistTracks(playlistID: playlist.id, trackIDs: stored.map(\.id))
+            return stored
+        }.value
 
         let newlyAdded = storedTracks.filter { !existingPairSet.contains("\($0.sourceID)::\($0.remoteID)") }
         reloadLibrary()

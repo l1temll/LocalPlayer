@@ -1,5 +1,12 @@
 import Foundation
 
+struct SoundCloudSearchCandidate: Sendable {
+    let track: RemoteTrack
+    let isSnippedOrPreview: Bool
+    let hasCompatibleNonOpusFormat: Bool
+    let policy: String
+}
+
 actor SoundCloudClientIDStore {
     private var cachedID: String?
     private var rejectedOverrideID: String?
@@ -147,6 +154,22 @@ final class SoundCloudProvider: RemoteMediaProvider {
 
     func search(query: String) async throws -> [RemoteTrack] {
         try await searchPage(query: query, cursor: nil).tracks
+    }
+
+    func searchCandidates(query: String, limit: Int = 20) async throws -> [SoundCloudSearchCandidate] {
+        let data = try await apiGet(
+            path: "/search/tracks",
+            queryItems: [
+                URLQueryItem(name: "q", value: query),
+                URLQueryItem(name: "limit", value: "\(limit)"),
+                URLQueryItem(name: "offset", value: "0")
+            ]
+        )
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let collection = json["collection"] as? [[String: Any]] else {
+            return []
+        }
+        return collection.compactMap { parseCandidateJSON($0) }
     }
 
     func searchPage(query: String, cursor: String?) async throws -> RemoteSearchPage {
@@ -579,6 +602,40 @@ final class SoundCloudProvider: RemoteMediaProvider {
         req.timeoutInterval = 15
         let (_, response) = try await URLSession.shared.data(for: req)
         return response.url ?? url
+    }
+
+    private func parseCandidateJSON(_ json: [String: Any]) -> SoundCloudSearchCandidate? {
+        guard let track = parseTrackJSON(json) else { return nil }
+        let policy = ((json["policy"] as? String) ?? "").uppercased()
+        let transcodings = ((json["media"] as? [String: Any])?["transcodings"] as? [[String: Any]]) ?? []
+        let allSnipped = !transcodings.isEmpty && transcodings.allSatisfy { ($0["snipped"] as? Bool) == true }
+        let explicitSnipped = (json["snipped"] as? Bool) == true
+        let isPreview = (policy == "SNIP") || allSnipped || explicitSnipped
+
+        let hasCompatible: Bool
+        if transcodings.isEmpty {
+            hasCompatible = true
+        } else {
+            hasCompatible = transcodings.contains { t in
+                if (t["snipped"] as? Bool) == true { return false }
+                let format = t["format"] as? [String: Any]
+                let mime = ((format?["mime_type"] as? String) ?? "").lowercased()
+                let preset = ((t["preset"] as? String) ?? "").lowercased()
+                if mime.contains("opus") || mime.contains("ogg") || preset.contains("opus") {
+                    return false
+                }
+                return mime.contains("mp4") || mime.contains("aac") || preset.contains("aac")
+                    || mime.contains("mpeg") || preset.contains("mp3")
+                    || mime.contains("mpegurl") || preset.contains("abr")
+            }
+        }
+
+        return SoundCloudSearchCandidate(
+            track: track,
+            isSnippedOrPreview: isPreview,
+            hasCompatibleNonOpusFormat: hasCompatible,
+            policy: policy
+        )
     }
 
     private func parseTrackJSON(_ json: [String: Any]) -> RemoteTrack? {
