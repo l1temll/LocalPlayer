@@ -1,17 +1,27 @@
 import Foundation
 
 enum SpotifyMatchSource: String, CaseIterable, Identifiable, Sendable {
-    case auto = "Авто (SC + YT)"
     case soundcloud = "SoundCloud"
-    case youtube = "YouTube Music"
 
     var id: String { rawValue }
 }
 
-struct SpotifyTrackStub: Sendable {
+struct SpotifyTrackStub: Sendable, Identifiable {
+    let id: UUID
+    let spotifyID: String?
     let title: String
     let artist: String
     let durationSec: Double
+    let isLocal: Bool
+
+    init(spotifyID: String? = nil, title: String, artist: String, durationSec: Double, isLocal: Bool = false) {
+        self.id = UUID()
+        self.spotifyID = spotifyID
+        self.title = title
+        self.artist = artist
+        self.durationSec = durationSec
+        self.isLocal = isLocal
+    }
 }
 
 struct SpotifyPlaylistStub: Sendable {
@@ -27,6 +37,7 @@ struct SpotifyImportResult: Sendable {
     let playlist: RemotePlaylist
     let totalCount: Int
     let matchedCount: Int
+    let unmatchedTracks: [SpotifyTrackStub]
     let usedEmbedFallback: Bool
     let isPotentiallyTruncated: Bool
 }
@@ -124,7 +135,7 @@ final class SpotifyImportService: Sendable {
 
     func resolveAndMatchPlaylist(
         from rawInput: String,
-        preferredSource: SpotifyMatchSource = .auto,
+        preferredSource: SpotifyMatchSource = .soundcloud,
         onProgress: @escaping @Sendable (Int, Int, String) -> Void
     ) async throws -> SpotifyImportResult {
         onProgress(0, 0, "Получаем список треков из Spotify...")
@@ -137,42 +148,16 @@ final class SpotifyImportService: Sendable {
         let embedPrefix = stub.usedEmbedFallback && stub.isPotentiallyTruncated
             ? "Embed-лимит (~100). "
             : ""
-        onProgress(0, total, "\(embedPrefix)Получено: \(total) • Подбор: 0 / \(total)...")
+        onProgress(0, total, "\(embedPrefix)Получено: \(total) • Подбор SoundCloud: 0 / \(total)...")
 
-        var indexedResults = Array<RemoteTrack?>(repeating: nil, count: total)
-        var completed = 0
-        var matched = 0
-        let batchSize = 6
+        let batchResult = try await SoundCloudTrackMatcher.shared.matchPlaylist(
+            stubs: stub.tracks,
+            statusPrefix: embedPrefix,
+            onProgress: onProgress
+        )
 
-        var start = 0
-        while start < total {
-            try Task.checkCancellation()
-            let end = min(start + batchSize, total)
-            let slice = Array(start..<end)
-
-            await withTaskGroup(of: (Int, RemoteTrack?).self) { group in
-                for idx in slice {
-                    let item = stub.tracks[idx]
-                    group.addTask {
-                        let match = await self.findBestMatchWithRetry(for: item, source: preferredSource)
-                        return (idx, match)
-                    }
-                }
-                for await (idx, track) in group {
-                    indexedResults[idx] = track
-                    completed += 1
-                    if track != nil { matched += 1 }
-                    let snapDone = completed
-                    let snapMatched = matched
-                    onProgress(snapDone, total, "\(embedPrefix)Получено: \(total) • Найдено: \(snapMatched) / \(snapDone)...")
-                }
-            }
-            start = end
-        }
-
-        let matchedTracks = indexedResults.compactMap { $0 }
-        guard !matchedTracks.isEmpty else {
-            throw ProviderError.parseFailed("Не удалось найти совпадения для треков из плейлиста Spotify")
+        guard !batchResult.matchedTracks.isEmpty else {
+            throw ProviderError.parseFailed("Не удалось найти точных совпадений в SoundCloud (0 из \(total))")
         }
 
         let playlist = RemotePlaylist(
@@ -180,12 +165,13 @@ final class SpotifyImportService: Sendable {
             title: stub.title,
             sourceURL: stub.sourceURL,
             artworkURL: stub.artworkURL,
-            tracks: matchedTracks
+            tracks: batchResult.matchedTracks
         )
         return SpotifyImportResult(
             playlist: playlist,
             totalCount: total,
-            matchedCount: matchedTracks.count,
+            matchedCount: batchResult.matchedTracks.count,
+            unmatchedTracks: batchResult.unmatchedTracks,
             usedEmbedFallback: stub.usedEmbedFallback,
             isPotentiallyTruncated: stub.isPotentiallyTruncated
         )
@@ -296,11 +282,12 @@ final class SpotifyImportService: Sendable {
         }
 
         guard !tracks.isEmpty else { return nil }
+        let deduped = deduplicateStubs(tracks)
         return SpotifyPlaylistStub(
             title: embedStub.title,
             sourceURL: embedStub.sourceURL,
             artworkURL: embedStub.artworkURL,
-            tracks: Array(tracks.prefix(maxSpotifyTracks)),
+            tracks: Array(deduped.prefix(maxSpotifyTracks)),
             usedEmbedFallback: false,
             isPotentiallyTruncated: false
         )
@@ -383,33 +370,36 @@ final class SpotifyImportService: Sendable {
 
         let typename = (data["__typename"] as? String) ?? (itemV2["__typename"] as? String) ?? ""
         if typename.contains("LocalTrack") {
-            guard let rawName = data["name"] as? String, !rawName.isEmpty else { return nil }
+            let rawName = ((data["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawName.isEmpty else { return nil }
             let rawArtist = cleanSpotifySubtitle((data["artistName"] as? String) ?? "")
             let durMs = ((data["localTrackDuration"] as? [String: Any])?["totalMilliseconds"] as? Double)
                 ?? Double(((data["localTrackDuration"] as? [String: Any])?["totalMilliseconds"] as? Int) ?? 0)
             let cleanedName = stripDomainTagFromLocalTrack(rawName)
+            guard !cleanedName.isEmpty else { return nil }
             if rawArtist.isEmpty {
                 for sep in [" — ", " – ", " - "] {
                     if let range = cleanedName.range(of: sep) {
                         let artistPart = String(cleanedName[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
                         let titlePart = String(cleanedName[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
                         if !artistPart.isEmpty && !titlePart.isEmpty {
-                            return SpotifyTrackStub(title: titlePart, artist: artistPart, durationSec: durMs / 1000.0)
+                            return SpotifyTrackStub(spotifyID: nil, title: titlePart, artist: artistPart, durationSec: durMs / 1000.0, isLocal: true)
                         }
                     }
                 }
             }
-            return SpotifyTrackStub(title: cleanedName, artist: rawArtist, durationSec: durMs / 1000.0)
+            return SpotifyTrackStub(spotifyID: nil, title: cleanedName, artist: rawArtist, durationSec: durMs / 1000.0, isLocal: true)
         }
 
-        guard let tTitle = data["name"] as? String, !tTitle.isEmpty else { return nil }
+        guard let tTitle = (data["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !tTitle.isEmpty else { return nil }
+        let spotifyID = extractSpotifyTrackID(fromURI: data["uri"] as? String)
         let artistItems = ((data["artists"] as? [String: Any])?["items"] as? [[String: Any]]) ?? []
         let artists = artistItems
             .compactMap { ($0["profile"] as? [String: Any])?["name"] as? String }
             .joined(separator: ", ")
         let durMs = ((data["trackDuration"] as? [String: Any])?["totalMilliseconds"] as? Double)
             ?? Double(((data["trackDuration"] as? [String: Any])?["totalMilliseconds"] as? Int) ?? 0)
-        return SpotifyTrackStub(title: tTitle, artist: artists, durationSec: durMs / 1000.0)
+        return SpotifyTrackStub(spotifyID: spotifyID, title: tTitle, artist: artists, durationSec: durMs / 1000.0, isLocal: false)
     }
 
     private func stripDomainTagFromLocalTrack(_ text: String) -> String {
@@ -489,6 +479,7 @@ final class SpotifyImportService: Sendable {
         if entityType == "track" {
             let json = try await apiGet("https://api.spotify.com/v1/tracks/\(entityID)")
             let title = (json["name"] as? String) ?? "Spotify Track"
+            let spotifyID = (json["id"] as? String) ?? entityID
             let artists = (json["artists"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: ", ")
             let durMs = (json["duration_ms"] as? Double) ?? Double((json["duration_ms"] as? Int) ?? 0)
             let albumImages = ((json["album"] as? [String: Any])?["images"] as? [[String: Any]]) ?? []
@@ -497,7 +488,7 @@ final class SpotifyImportService: Sendable {
                 title: title,
                 sourceURL: sourceURL,
                 artworkURL: artURL,
-                tracks: [SpotifyTrackStub(title: title, artist: artists, durationSec: durMs / 1000.0)],
+                tracks: [SpotifyTrackStub(spotifyID: spotifyID, title: title, artist: artists, durationSec: durMs / 1000.0)],
                 usedEmbedFallback: false,
                 isPotentiallyTruncated: false
             )
@@ -516,10 +507,11 @@ final class SpotifyImportService: Sendable {
                 let items = (page["items"] as? [[String: Any]]) ?? []
                 if items.isEmpty { break }
                 for item in items {
-                    guard let tTitle = item["name"] as? String, !tTitle.isEmpty else { continue }
+                    guard let tTitle = (item["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !tTitle.isEmpty else { continue }
+                    let spotifyID = (item["id"] as? String) ?? extractSpotifyTrackID(fromURI: item["uri"] as? String)
                     let artists = (item["artists"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: ", ")
                     let durMs = (item["duration_ms"] as? Double) ?? Double((item["duration_ms"] as? Int) ?? 0)
-                    tracks.append(SpotifyTrackStub(title: tTitle, artist: artists, durationSec: durMs / 1000.0))
+                    tracks.append(SpotifyTrackStub(spotifyID: spotifyID, title: tTitle, artist: artists, durationSec: durMs / 1000.0))
                 }
                 if page["next"] == nil || (page["next"] is NSNull) { break }
                 offset += 50
@@ -528,13 +520,13 @@ final class SpotifyImportService: Sendable {
                 title: title,
                 sourceURL: sourceURL,
                 artworkURL: artURL,
-                tracks: tracks,
+                tracks: deduplicateStubs(tracks),
                 usedEmbedFallback: false,
                 isPotentiallyTruncated: false
             )
         }
 
-        // Playlist pagination: limit=100, offset = 0, 100, 200... up to 2000
+        // Playlist pagination: strictly playlist tracks (limit=100, offset=0,100... up to 2000), ignoring recommended/empty local tracks
         let meta = try await apiGet("https://api.spotify.com/v1/playlists/\(entityID)?fields=name,images")
         let title = (meta["name"] as? String) ?? "Spotify Плейлист"
         let images = (meta["images"] as? [[String: Any]]) ?? []
@@ -550,7 +542,7 @@ final class SpotifyImportService: Sendable {
                 page = try await apiGet("https://api.spotify.com/v1/playlists/\(entityID)/items?limit=100&offset=\(offset)")
             } else {
                 do {
-                    page = try await apiGet("https://api.spotify.com/v1/playlists/\(entityID)/tracks?limit=100&offset=\(offset)&fields=items(track(name,duration_ms,artists(name),is_local)),next,total")
+                    page = try await apiGet("https://api.spotify.com/v1/playlists/\(entityID)/tracks?limit=100&offset=\(offset)&fields=items(is_local,track(id,uri,name,duration_ms,artists(name),is_local)),next,total")
                 } catch {
                     useItemsEndpoint = true
                     page = try await apiGet("https://api.spotify.com/v1/playlists/\(entityID)/items?limit=100&offset=\(offset)")
@@ -559,11 +551,16 @@ final class SpotifyImportService: Sendable {
             let items = (page["items"] as? [[String: Any]]) ?? []
             if items.isEmpty { break }
             for entry in items {
-                guard let track = (entry["track"] as? [String: Any]) ?? (entry["item"] as? [String: Any]),
-                      let tTitle = track["name"] as? String, !tTitle.isEmpty else { continue }
+                let entryIsLocal = (entry["is_local"] as? Bool) == true
+                guard let track = (entry["track"] as? [String: Any]) ?? (entry["item"] as? [String: Any]) else { continue }
+                let trackIsLocal = entryIsLocal || ((track["is_local"] as? Bool) == true)
+                let tTitle = ((track["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !tTitle.isEmpty else { continue }
+                let spotifyID = trackIsLocal ? nil : ((track["id"] as? String) ?? extractSpotifyTrackID(fromURI: track["uri"] as? String))
                 let artists = (track["artists"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: ", ")
                 let durMs = (track["duration_ms"] as? Double) ?? Double((track["duration_ms"] as? Int) ?? 0)
-                tracks.append(SpotifyTrackStub(title: tTitle, artist: artists, durationSec: durMs / 1000.0))
+                if trackIsLocal && artists.isEmpty && durMs <= 0 { continue }
+                tracks.append(SpotifyTrackStub(spotifyID: spotifyID, title: tTitle, artist: artists, durationSec: durMs / 1000.0, isLocal: trackIsLocal))
             }
             if page["next"] == nil || (page["next"] is NSNull) { break }
             offset += 100
@@ -573,7 +570,7 @@ final class SpotifyImportService: Sendable {
             title: title,
             sourceURL: sourceURL,
             artworkURL: artURL,
-            tracks: Array(tracks.prefix(maxSpotifyTracks)),
+            tracks: Array(deduplicateStubs(tracks).prefix(maxSpotifyTracks)),
             usedEmbedFallback: false,
             isPotentiallyTruncated: false
         )
@@ -624,10 +621,14 @@ final class SpotifyImportService: Sendable {
         var stubs: [SpotifyTrackStub] = []
         if let trackList = entity["trackList"] as? [[String: Any]], !trackList.isEmpty {
             for item in trackList {
-                guard let tTitle = item["title"] as? String, !tTitle.isEmpty else { continue }
+                let isLocal = (item["isLocal"] as? Bool == true) || (item["is_local"] as? Bool == true)
+                let tTitle = ((item["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !tTitle.isEmpty else { continue }
                 let subtitle = cleanSpotifySubtitle((item["subtitle"] as? String) ?? "")
                 let durMs = (item["duration"] as? Double) ?? Double((item["duration"] as? Int) ?? 0)
-                stubs.append(SpotifyTrackStub(title: tTitle, artist: subtitle, durationSec: durMs / 1000.0))
+                if isLocal && subtitle.isEmpty && durMs <= 0 { continue }
+                let sid = isLocal ? nil : (extractSpotifyTrackID(fromURI: item["uri"] as? String) ?? (item["uid"] as? String))
+                stubs.append(SpotifyTrackStub(spotifyID: sid, title: tTitle, artist: subtitle, durationSec: durMs / 1000.0, isLocal: isLocal))
             }
         } else if entityType == "track" {
             let artistsArr = (entity["artists"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
@@ -636,16 +637,17 @@ final class SpotifyImportService: Sendable {
                 : artistsArr.joined(separator: ", ")
             let durMs = (entity["duration"] as? Double) ?? Double((entity["duration"] as? Int) ?? 0)
             if !rawTitle.isEmpty {
-                stubs.append(SpotifyTrackStub(title: rawTitle, artist: artistStr, durationSec: durMs / 1000.0))
+                stubs.append(SpotifyTrackStub(spotifyID: entityID, title: rawTitle, artist: artistStr, durationSec: durMs / 1000.0))
             }
         }
 
-        let truncated = entityType == "playlist" && (isExcessive || stubs.count >= 95)
+        let deduped = deduplicateStubs(stubs)
+        let truncated = entityType == "playlist" && (isExcessive || deduped.count >= 95)
         let stub = SpotifyPlaylistStub(
             title: rawTitle,
             sourceURL: sourceURL,
             artworkURL: coverArt,
-            tracks: stubs,
+            tracks: deduped,
             usedEmbedFallback: true,
             isPotentiallyTruncated: truncated
         )
@@ -721,191 +723,32 @@ final class SpotifyImportService: Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    // MARK: - Smart Multi-Source Track Matching (with Retry & Provider Fallback)
-
-    private func findBestMatchWithRetry(for stub: SpotifyTrackStub, source: SpotifyMatchSource) async -> RemoteTrack? {
-        if let first = await findBestMatch(for: stub, source: source) {
-            return first
+    private func extractSpotifyTrackID(fromURI uri: String?) -> String? {
+        guard let uri = uri?.trimmingCharacters(in: .whitespacesAndNewlines), !uri.isEmpty else { return nil }
+        if uri.hasPrefix("spotify:track:") {
+            let id = String(uri.dropFirst("spotify:track:".count))
+            return id.isEmpty ? nil : id
         }
-        try? await Task.sleep(nanoseconds: 500_000_000)
-        return await findBestMatch(for: stub, source: source)
+        return nil
     }
 
-    private func findBestMatch(for stub: SpotifyTrackStub, source: SpotifyMatchSource) async -> RemoteTrack? {
-        let cleanedTitle = cleanTitleForQuery(stub.title)
-        let primaryArtist = primaryArtistName(from: stub.artist)
-        let query = primaryArtist.isEmpty ? cleanedTitle : "\(primaryArtist) \(cleanedTitle)"
-
-        var candidates: [RemoteTrack] = []
-        switch source {
-        case .soundcloud:
-            if let page = try? await ProviderRegistry.shared.soundCloud.searchPage(query: query, cursor: nil) {
-                candidates = Array(page.tracks.prefix(15))
-            }
-            if bestScore(candidates, stub: stub, cleanTitle: cleanedTitle, primaryArtist: primaryArtist) < 0.30,
-               let ytPage = try? await ProviderRegistry.shared.youtubeMusic.searchPage(query: query, cursor: nil) {
-                candidates.append(contentsOf: ytPage.tracks.prefix(12))
-            }
-
-        case .youtube:
-            if let page = try? await ProviderRegistry.shared.youtubeMusic.searchPage(query: query, cursor: nil) {
-                candidates = Array(page.tracks.prefix(15))
-            }
-            if bestScore(candidates, stub: stub, cleanTitle: cleanedTitle, primaryArtist: primaryArtist) < 0.30,
-               let scPage = try? await ProviderRegistry.shared.soundCloud.searchPage(query: query, cursor: nil) {
-                candidates.append(contentsOf: scPage.tracks.prefix(12))
-            }
-
-        case .auto:
-            async let scTask = try? ProviderRegistry.shared.soundCloud.searchPage(query: query, cursor: nil)
-            async let ytTask = try? ProviderRegistry.shared.youtubeMusic.searchPage(query: query, cursor: nil)
-            let sc = Array((await scTask)?.tracks.prefix(12) ?? [])
-            let yt = Array((await ytTask)?.tracks.prefix(12) ?? [])
-            candidates = sc + yt
-        }
-
-        if candidates.isEmpty && !primaryArtist.isEmpty && !cleanedTitle.isEmpty {
-            if let page = try? await ProviderRegistry.shared.soundCloud.searchPage(query: cleanedTitle, cursor: nil) {
-                candidates.append(contentsOf: page.tracks.prefix(10))
-            }
-            if let page = try? await ProviderRegistry.shared.youtubeMusic.searchPage(query: cleanedTitle, cursor: nil) {
-                candidates.append(contentsOf: page.tracks.prefix(10))
-            }
-        }
-
-        guard !candidates.isEmpty else { return nil }
-        let scored = candidates
-            .map { (track: $0, score: matchScore(candidate: $0, stub: stub, cleanStubTitle: cleanedTitle, primaryArtist: primaryArtist)) }
-            .sorted { $0.score > $1.score }
-        return scored.first?.track
-    }
-
-    private func bestScore(_ list: [RemoteTrack], stub: SpotifyTrackStub, cleanTitle: String, primaryArtist: String) -> Double {
-        list.map { matchScore(candidate: $0, stub: stub, cleanStubTitle: cleanTitle, primaryArtist: primaryArtist) }.max() ?? -1.0
-    }
-
-    private func matchScore(
-        candidate: RemoteTrack,
-        stub: SpotifyTrackStub,
-        cleanStubTitle: String,
-        primaryArtist: String
-    ) -> Double {
-        let stubTitleNorm = normalize(cleanStubTitle)
-        let stubRawLower = stub.title.lowercased()
-        let candTitleNorm = normalize(cleanTitleForQuery(candidate.title))
-        let candRawLower = candidate.title.lowercased()
-        let candArtistNorm = normalize(candidate.artist)
-        let primaryArtistNorm = normalize(primaryArtist)
-
-        let stubTitleTokens = Set(tokenize(stubTitleNorm))
-        let candTitleTokens = Set(tokenize(candTitleNorm))
-
-        var score = 0.0
-
-        if !stubTitleTokens.isEmpty && !candTitleTokens.isEmpty {
-            let intersection = stubTitleTokens.intersection(candTitleTokens).count
-            let union = stubTitleTokens.union(candTitleTokens).count
-            let jaccard = Double(intersection) / Double(max(union, 1))
-            let recall = Double(intersection) / Double(stubTitleTokens.count)
-            score += (jaccard * 0.25 + recall * 0.20)
-        }
-        if !stubTitleNorm.isEmpty && (candTitleNorm == stubTitleNorm || candTitleNorm.contains(stubTitleNorm)) {
-            score += 0.14
-        }
-
-        if !primaryArtistNorm.isEmpty {
-            if candArtistNorm == primaryArtistNorm || candArtistNorm.contains(primaryArtistNorm) {
-                score += 0.30
-            } else if candTitleNorm.contains(primaryArtistNorm) {
-                score += 0.24
+    private func deduplicateStubs(_ stubs: [SpotifyTrackStub]) -> [SpotifyTrackStub] {
+        var seenIDs = Set<String>()
+        var seenLocalKeys = Set<String>()
+        var result: [SpotifyTrackStub] = []
+        result.reserveCapacity(stubs.count)
+        for stub in stubs {
+            if let sid = stub.spotifyID, !sid.isEmpty {
+                if seenIDs.insert(sid).inserted {
+                    result.append(stub)
+                }
             } else {
-                let artistTokens = Set(tokenize(primaryArtistNorm))
-                let candAllTokens = Set(tokenize(candArtistNorm + " " + candTitleNorm))
-                if !artistTokens.isEmpty {
-                    let hit = artistTokens.intersection(candAllTokens).count
-                    score += 0.22 * (Double(hit) / Double(artistTokens.count))
+                let key = "\(stub.title.lowercased())::\(stub.artist.lowercased())"
+                if seenLocalKeys.insert(key).inserted {
+                    result.append(stub)
                 }
             }
         }
-
-        if stub.durationSec > 10 && candidate.duration > 0 {
-            if candidate.duration < 36 && stub.durationSec >= 55 {
-                score -= 0.85
-            } else {
-                let diff = abs(candidate.duration - stub.durationSec)
-                if diff <= 3 {
-                    score += 0.35
-                } else if diff <= 7 {
-                    score += 0.25
-                } else if diff <= 14 {
-                    score += 0.12
-                } else if diff <= 25 {
-                    score += 0.0
-                } else if diff <= 40 {
-                    score -= 0.25
-                } else {
-                    score -= 0.55
-                }
-            }
-        }
-
-        let noiseKeywords = [
-            "slowed", "reverb", "nightcore", "speed up", "sped up", "8d",
-            "karaoke", "instrumental", "cover", "bass boosted", "mashup",
-            "live", "tiktok", "remix", "flip", "bootleg"
-        ]
-        for kw in noiseKeywords {
-            if candRawLower.contains(kw) && !stubRawLower.contains(kw) {
-                score -= 0.60
-                break
-            }
-        }
-
-        if candidate.sourceID == "soundcloud" {
-            score += 0.03
-        }
-
-        return score
-    }
-
-    private func cleanTitleForQuery(_ title: String) -> String {
-        var result = title
-        let patterns = [
-            #"\((?:feat|ft|with)\.?\s+[^)]+\)"#,
-            #"\[(?:feat|ft|with)\.?\s+[^\]]+\]"#,
-            #"\s*-\s*(?:remaster(?:ed)?|explicit|radio edit|single version|album version).*$"#,
-            #"\[(explicit|remastered.*?)\]"#,
-            #"\((explicit|remastered.*?)\)"#
-        ]
-        for p in patterns {
-            if let regex = try? NSRegularExpression(pattern: p, options: [.caseInsensitive]) {
-                let range = NSRange(result.startIndex..., in: result)
-                result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
-            }
-        }
-        return result.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func primaryArtistName(from raw: String) -> String {
-        let cleaned = cleanSpotifySubtitle(raw)
-        for sep in [", ", " & ", "; ", " x ", " X "] {
-            if let range = cleaned.range(of: sep) {
-                let first = String(cleaned[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !first.isEmpty { return first }
-            }
-        }
-        return cleaned
-    }
-
-    private func normalize(_ text: String) -> String {
-        text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-            .lowercased()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func tokenize(_ text: String) -> [String] {
-        text.components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { $0.count >= 2 }
+        return result
     }
 }

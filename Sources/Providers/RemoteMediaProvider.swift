@@ -6,6 +6,7 @@ enum ProviderError: LocalizedError {
     case streamUnavailable(String)
     case httpStatus(Int, String)
     case parseFailed(String)
+    case providerDisabled(String)
 
     var errorDescription: String? {
         switch self {
@@ -19,6 +20,8 @@ enum ProviderError: LocalizedError {
             return "HTTP \(code): \(msg)"
         case .parseFailed(let msg):
             return "Ошибка разбора ответа: \(msg)"
+        case .providerDisabled(let msg):
+            return msg
         }
     }
 }

@@ -69,6 +69,8 @@ struct HomeView: View {
                     ArtistDetailView(group: group)
                 case .albumDetail(let album):
                     AlbumDetailView(album: album)
+                case .manageOffline:
+                    ManageOfflineView()
                 }
             }
             .sheet(isPresented: $showSettingsSheet) {
@@ -422,7 +424,10 @@ struct HomeView: View {
     // MARK: - Smart Playlists
 
     private var smartPlaylistsSection: some View {
-        let featured: [SmartPlaylistKind] = [.topMonth, .neverPlayed, .recentlyAdded, .liked, .soundCloud, .youtubeMusic, .localFiles]
+        let hasLegacyYT = container.tracks.contains { $0.sourceID == "youtube" }
+        let featured: [SmartPlaylistKind] = hasLegacyYT
+            ? [.topMonth, .neverPlayed, .recentlyAdded, .liked, .soundCloud, .youtubeMusic, .localFiles]
+            : [.topMonth, .neverPlayed, .recentlyAdded, .liked, .soundCloud, .localFiles]
         return VStack(alignment: .leading, spacing: 12) {
             Text("Умные плейлисты")
                 .font(.system(size: 20, weight: .bold))
@@ -590,7 +595,7 @@ struct HomeView: View {
             Text("Медиатека пока пуста")
                 .font(.headline)
                 .foregroundStyle(theme.primaryTextColor)
-            Text("Нажмите «Плейлист по ссылке», чтобы импортировать плейлист из Spotify, SoundCloud или YouTube Music, либо добавьте локальные файлы через «Импорт файлов».")
+            Text("Нажмите «Плейлист по ссылке», чтобы импортировать плейлист из Spotify или SoundCloud, либо добавьте локальные файлы через «Импорт файлов».")
                 .font(.subheadline)
                 .foregroundStyle(theme.secondaryTextColor)
         }

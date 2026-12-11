@@ -307,16 +307,16 @@ final class RecommendationEngine: Sendable {
             ?? (scriptScores.max { $0.value < $1.value }?.key ?? .mixed)
 
         var seeds: [Track] = []
-        if let s = seedTrack, s.canStream {
+        if let s = seedTrack, s.sourceID == "soundcloud" {
             seeds.append(s)
         }
         let streamableLiked = allTracks
-            .filter { $0.canStream && feedback[$0.id] == .liked && $0.id != seedTrack?.id }
+            .filter { $0.sourceID == "soundcloud" && feedback[$0.id] == .liked && $0.id != seedTrack?.id }
             .shuffled()
             .prefix(3)
         seeds.append(contentsOf: streamableLiked)
         if seeds.isEmpty {
-            seeds.append(contentsOf: allTracks.filter { $0.canStream }.shuffled().prefix(3))
+            seeds.append(contentsOf: allTracks.filter { $0.sourceID == "soundcloud" }.shuffled().prefix(3))
         }
 
         return WaveTasteProfile(

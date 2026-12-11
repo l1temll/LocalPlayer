@@ -297,16 +297,27 @@ final class AppContainer: ObservableObject {
         showToast("Добавлено в «\(playlist.title)»")
     }
 
+    struct PlaylistImportSummary: Sendable {
+        let playlist: Playlist
+        let tracks: [Track]
+        let unmatchedTracks: [SpotifyTrackStub]
+    }
+
     func importPlaylist(
         from urlString: String,
         autoDownload: Bool,
         playImmediately: Bool,
-        spotifySource: SpotifyMatchSource = .auto,
+        spotifySource: SpotifyMatchSource = .soundcloud,
         onProgress: (@Sendable (Int, Int, String) -> Void)? = nil
-    ) async throws -> (Playlist, [Track]) {
+    ) async throws -> PlaylistImportSummary {
         let cleaned = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        if ProviderRegistry.isYouTubeURL(cleaned) {
+            throw ProviderError.providerDisabled("YouTube отключён, используйте SoundCloud или Spotify")
+        }
+
         let remotePlaylist: RemotePlaylist
+        var unmatchedTracks: [SpotifyTrackStub] = []
         var customToast: String?
 
         if SpotifyImportService.shared.canHandle(urlString: cleaned) {
@@ -318,10 +329,13 @@ final class AppContainer: ObservableObject {
                 }
             )
             remotePlaylist = spotifyRes.playlist
+            unmatchedTracks = spotifyRes.unmatchedTracks
             if spotifyRes.usedEmbedFallback && spotifyRes.isPotentiallyTruncated {
                 customToast = "Embed-лимит (100): найдено \(spotifyRes.matchedCount) из \(spotifyRes.totalCount). Для 400+ добавь Spotify ключи в Настройках"
+            } else if !unmatchedTracks.isEmpty {
+                customToast = "Импортировано: \(spotifyRes.matchedCount) • Не найдено в SoundCloud: \(unmatchedTracks.count)"
             } else {
-                customToast = "Spotify: найдено \(spotifyRes.matchedCount) из \(spotifyRes.totalCount) треков"
+                customToast = "Spotify: импортировано \(spotifyRes.matchedCount) из \(spotifyRes.totalCount)"
             }
         } else {
             guard let url = URL(string: cleaned),
@@ -335,23 +349,27 @@ final class AppContainer: ObservableObject {
             throw ProviderError.parseFailed("В плейлисте не найдено треков")
         }
 
-        let newTracks = remotePlaylist.tracks.map { $0.toTrack() }
-        let storedTracks = DatabaseManager.shared.batchUpsertTracks(newTracks)
-        let sourceURLString = remotePlaylist.sourceURL.absoluteString
-        let playlist: Playlist
-        if var existing = DatabaseManager.shared.fetchPlaylist(bySourceURL: sourceURLString) {
-            if !remotePlaylist.title.isEmpty && existing.title != remotePlaylist.title {
-                DatabaseManager.shared.updatePlaylistTitle(id: existing.id, title: remotePlaylist.title)
-                existing.title = remotePlaylist.title
+        let (playlist, storedTracks) = await Task.detached(priority: .utility) { () -> (Playlist, [Track]) in
+            let newTracks = remotePlaylist.tracks.map { $0.toTrack() }
+            let stored = DatabaseManager.shared.batchUpsertTracks(newTracks)
+            let sourceURLString = remotePlaylist.sourceURL.absoluteString
+            let pl: Playlist
+            if var existing = DatabaseManager.shared.fetchPlaylist(bySourceURL: sourceURLString) {
+                if !remotePlaylist.title.isEmpty && existing.title != remotePlaylist.title {
+                    DatabaseManager.shared.updatePlaylistTitle(id: existing.id, title: remotePlaylist.title)
+                    existing.title = remotePlaylist.title
+                }
+                pl = existing
+            } else {
+                pl = DatabaseManager.shared.createPlaylist(
+                    title: remotePlaylist.title,
+                    sourceURL: sourceURLString
+                )
             }
-            playlist = existing
-        } else {
-            playlist = DatabaseManager.shared.createPlaylist(
-                title: remotePlaylist.title,
-                sourceURL: sourceURLString
-            )
-        }
-        DatabaseManager.shared.setPlaylistTracks(playlistID: playlist.id, trackIDs: storedTracks.map(\.id))
+            DatabaseManager.shared.setPlaylistTracks(playlistID: pl.id, trackIDs: stored.map(\.id))
+            return (pl, stored)
+        }.value
+
         reloadLibrary()
 
         if playImmediately, !storedTracks.isEmpty {
@@ -361,7 +379,7 @@ final class AppContainer: ObservableObject {
             downloads.enqueue(storedTracks)
         }
         showToast(customToast ?? "Импортировано: \(storedTracks.count) треков")
-        return (playlist, storedTracks)
+        return PlaylistImportSummary(playlist: playlist, tracks: storedTracks, unmatchedTracks: unmatchedTracks)
     }
 
     @discardableResult
@@ -369,8 +387,13 @@ final class AppContainer: ObservableObject {
         guard let sourceStr = playlist.sourceURL, !sourceStr.isEmpty else {
             throw ProviderError.invalidURL
         }
+        if ProviderRegistry.isYouTubeURL(sourceStr) {
+            throw ProviderError.providerDisabled("YouTube отключён, используйте SoundCloud или Spotify")
+        }
 
-        let existingTracks = DatabaseManager.shared.fetchTracks(inPlaylist: playlist.id)
+        let existingTracks = await Task.detached(priority: .utility) {
+            DatabaseManager.shared.fetchTracks(inPlaylist: playlist.id)
+        }.value
         let existingPairSet = Set(existingTracks.map { "\($0.sourceID)::\($0.remoteID)" })
         let hadOffline = existingTracks.contains { $0.isAvailableOffline }
 
@@ -378,7 +401,7 @@ final class AppContainer: ObservableObject {
         if SpotifyImportService.shared.canHandle(urlString: sourceStr) {
             let res = try await SpotifyImportService.shared.resolveAndMatchPlaylist(
                 from: sourceStr,
-                preferredSource: .auto,
+                preferredSource: .soundcloud,
                 onProgress: { _, _, _ in }
             )
             remotePlaylist = res.playlist
@@ -394,11 +417,14 @@ final class AppContainer: ObservableObject {
             throw ProviderError.parseFailed("Не удалось получить треки при обновлении")
         }
 
-        let storedTracks = DatabaseManager.shared.batchUpsertTracks(remotePlaylist.tracks.map { $0.toTrack() })
-        if !remotePlaylist.title.isEmpty && remotePlaylist.title != playlist.title {
-            DatabaseManager.shared.updatePlaylistTitle(id: playlist.id, title: remotePlaylist.title)
-        }
-        DatabaseManager.shared.setPlaylistTracks(playlistID: playlist.id, trackIDs: storedTracks.map(\.id))
+        let storedTracks = await Task.detached(priority: .utility) { () -> [Track] in
+            let stored = DatabaseManager.shared.batchUpsertTracks(remotePlaylist.tracks.map { $0.toTrack() })
+            if !remotePlaylist.title.isEmpty && remotePlaylist.title != playlist.title {
+                DatabaseManager.shared.updatePlaylistTitle(id: playlist.id, title: remotePlaylist.title)
+            }
+            DatabaseManager.shared.setPlaylistTracks(playlistID: playlist.id, trackIDs: stored.map(\.id))
+            return stored
+        }.value
 
         let newlyAdded = storedTracks.filter { !existingPairSet.contains("\($0.sourceID)::\($0.remoteID)") }
         reloadLibrary()
@@ -413,6 +439,59 @@ final class AppContainer: ObservableObject {
             showToast("Добавлено новых треков: \(newlyAdded.count)")
         }
         return newlyAdded.count
+    }
+
+    func migrateLegacyYouTubeTracksToSoundCloud() async -> (migrated: Int, skippedDownloaded: Int, failed: Int) {
+        let result = await Task.detached(priority: .utility) { () -> (Int, Int, Int) in
+            let ytTracks = DatabaseManager.shared.fetchAllTracks().filter { $0.sourceID == "youtube" }
+            let downloaded = ytTracks.filter { $0.isAvailableOffline }
+            let toMigrate = ytTracks.filter { !$0.isAvailableOffline }
+
+            var migrated = 0
+            var failed = 0
+
+            await withTaskGroup(of: (Track, RemoteTrack?).self) { group in
+                var nextIdx = 0
+                let concurrency = 3
+                let initial = min(concurrency, toMigrate.count)
+                for _ in 0..<initial {
+                    let t = toMigrate[nextIdx]
+                    nextIdx += 1
+                    group.addTask {
+                        let match = await SoundCloudTrackMatcher.shared.findBestMatch(
+                            title: t.title,
+                            artist: t.artist,
+                            durationSec: t.duration
+                        )
+                        return (t, match)
+                    }
+                }
+                while let (oldTrack, scMatch) = await group.next() {
+                    if let scMatch {
+                        DatabaseManager.shared.migrateYouTubeTrackToSoundCloud(oldTrackID: oldTrack.id, replacement: scMatch)
+                        migrated += 1
+                    } else {
+                        failed += 1
+                    }
+                    if nextIdx < toMigrate.count {
+                        let nextT = toMigrate[nextIdx]
+                        nextIdx += 1
+                        group.addTask {
+                            let match = await SoundCloudTrackMatcher.shared.findBestMatch(
+                                title: nextT.title,
+                                artist: nextT.artist,
+                                durationSec: nextT.duration
+                            )
+                            return (nextT, match)
+                        }
+                    }
+                }
+            }
+            return (migrated, downloaded.count, failed)
+        }.value
+
+        reloadLibrary()
+        return result
     }
 
     func removeTrack(_ track: Track, fromPlaylist playlist: Playlist) {

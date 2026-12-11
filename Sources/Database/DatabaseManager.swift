@@ -1259,6 +1259,112 @@ final class DatabaseManager: @unchecked Sendable {
         }
     }
 
+    /// Resets download metadata for all streaming tracks (`source_id != 'local'`) while preserving playlists, feedback, and history.
+    func resetAllStreamingDownloads() {
+        queue.sync {
+            executeUnsafe("""
+            UPDATE tracks
+            SET download_state = 'notDownloaded',
+                relative_audio_path = NULL,
+                hls_bookmark_data = NULL,
+                hls_relative_path = NULL,
+                file_size = 0,
+                download_error = NULL
+            WHERE source_id != 'local';
+            """)
+        }
+    }
+
+    /// Rebinds a legacy YouTube track to a matched SoundCloud track without losing playlists, likes, or listening history.
+    func migrateYouTubeTrackToSoundCloud(oldTrackID: String, replacement: RemoteTrack) {
+        queue.sync {
+            guard let db = db else { return }
+            let began = executeUnsafe("BEGIN IMMEDIATE;")
+
+            if let existingSC = fetchTrackBySourceUnsafe(sourceID: "soundcloud", remoteID: replacement.remoteID) {
+                // Merge playlist memberships, feedback, and listening history into existing SoundCloud track
+                if existingSC.id != oldTrackID {
+                    var movePlaylistStmt: OpaquePointer?
+                    if sqlite3_prepare_v2(db, """
+                        INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position)
+                        SELECT playlist_id, ?, position FROM playlist_tracks WHERE track_id = ?;
+                        """, -1, &movePlaylistStmt, nil) == SQLITE_OK {
+                        bindText(movePlaylistStmt, 1, existingSC.id)
+                        bindText(movePlaylistStmt, 2, oldTrackID)
+                        stepWriteUnsafe(movePlaylistStmt, context: "migrateYT.movePlaylists")
+                    }
+                    sqlite3_finalize(movePlaylistStmt)
+
+                    var moveFeedbackStmt: OpaquePointer?
+                    if sqlite3_prepare_v2(db, """
+                        INSERT OR IGNORE INTO track_feedback (track_id, status, updated_at)
+                        SELECT ?, status, updated_at FROM track_feedback WHERE track_id = ?;
+                        """, -1, &moveFeedbackStmt, nil) == SQLITE_OK {
+                        bindText(moveFeedbackStmt, 1, existingSC.id)
+                        bindText(moveFeedbackStmt, 2, oldTrackID)
+                        stepWriteUnsafe(moveFeedbackStmt, context: "migrateYT.moveFeedback")
+                    }
+                    sqlite3_finalize(moveFeedbackStmt)
+
+                    var moveEventsStmt: OpaquePointer?
+                    if sqlite3_prepare_v2(db, "UPDATE listening_events SET track_id = ? WHERE track_id = ?;", -1, &moveEventsStmt, nil) == SQLITE_OK {
+                        bindText(moveEventsStmt, 1, existingSC.id)
+                        bindText(moveEventsStmt, 2, oldTrackID)
+                        stepWriteUnsafe(moveEventsStmt, context: "migrateYT.moveEvents")
+                    }
+                    sqlite3_finalize(moveEventsStmt)
+
+                    var deleteOldStmt: OpaquePointer?
+                    if sqlite3_prepare_v2(db, "DELETE FROM tracks WHERE id = ?;", -1, &deleteOldStmt, nil) == SQLITE_OK {
+                        bindText(deleteOldStmt, 1, oldTrackID)
+                        stepWriteUnsafe(deleteOldStmt, context: "migrateYT.deleteOld")
+                    }
+                    sqlite3_finalize(deleteOldStmt)
+                }
+            } else {
+                // Rebind row in place so all foreign keys (playlists, feedback, history, lyrics) stay untouched
+                var updateStmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, """
+                    UPDATE tracks
+                    SET source_id = 'soundcloud',
+                        remote_id = ?,
+                        remote_url = ?,
+                        artwork_remote_url = COALESCE(?, artwork_remote_url),
+                        duration = CASE WHEN ? > 0 THEN ? ELSE duration END,
+                        genre = CASE WHEN ? != '' THEN ? ELSE genre END,
+                        tags = CASE WHEN ? != '' THEN ? ELSE tags END,
+                        relative_audio_path = NULL,
+                        hls_bookmark_data = NULL,
+                        hls_relative_path = NULL,
+                        format = '',
+                        file_size = 0,
+                        download_state = 'notDownloaded',
+                        download_error = NULL
+                    WHERE id = ?;
+                    """, -1, &updateStmt, nil) == SQLITE_OK {
+                    bindText(updateStmt, 1, replacement.remoteID)
+                    bindText(updateStmt, 2, replacement.remoteURL?.absoluteString)
+                    bindText(updateStmt, 3, replacement.artworkURL?.absoluteString)
+                    sqlite3_bind_double(updateStmt, 4, replacement.duration)
+                    sqlite3_bind_double(updateStmt, 5, replacement.duration)
+                    bindText(updateStmt, 6, replacement.genre)
+                    bindText(updateStmt, 7, replacement.genre)
+                    bindText(updateStmt, 8, replacement.tags)
+                    bindText(updateStmt, 9, replacement.tags)
+                    bindText(updateStmt, 10, oldTrackID)
+                    stepWriteUnsafe(updateStmt, context: "migrateYT.rebind")
+                }
+                sqlite3_finalize(updateStmt)
+            }
+
+            if began {
+                if !executeUnsafe("COMMIT;") {
+                    executeUnsafe("ROLLBACK;")
+                }
+            }
+        }
+    }
+
     func fetchPlaylist(bySourceURL sourceURL: String) -> Playlist? {
         queue.sync {
             guard let db = db else { return nil }
