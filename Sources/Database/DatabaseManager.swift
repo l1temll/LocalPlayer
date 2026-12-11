@@ -652,6 +652,64 @@ final class DatabaseManager: @unchecked Sendable {
         return invalidIDs.count
     }
 
+    /// Deep decodability check for manually triggered integrity verification in Settings.
+    /// Removes corrupted files and resets their state to `.notDownloaded`.
+    func verifyOfflineAudioDecodability() async -> Int {
+        let downloaded = fetchTracks(byDownloadStates: [.downloaded])
+        var brokenTracks: [Track] = []
+
+        for track in downloaded {
+            if Task.isCancelled { break }
+            if let rel = track.relativeAudioPath {
+                let url = StorageManager.shared.resolveAudioURL(relativePath: rel)
+                if await StorageManager.validateAudioDecodability(at: url, fileExtension: url.pathExtension) != nil {
+                    brokenTracks.append(track)
+                }
+            } else if track.hlsBookmarkData != nil || track.hlsRelativePath != nil {
+                if let resolved = StorageManager.shared.resolveHLSAsset(
+                    bookmarkData: track.hlsBookmarkData,
+                    fallbackRelativePath: track.hlsRelativePath
+                ) {
+                    if await StorageManager.validateAudioDecodability(at: resolved.url, fileExtension: "movpkg") != nil {
+                        brokenTracks.append(track)
+                    }
+                } else {
+                    brokenTracks.append(track)
+                }
+            } else {
+                brokenTracks.append(track)
+            }
+        }
+
+        guard !brokenTracks.isEmpty else { return 0 }
+
+        for track in brokenTracks {
+            StorageManager.shared.deleteAudio(for: track)
+        }
+
+        let brokenIDs = brokenTracks.map(\.id)
+        queue.sync {
+            guard let db = db else { return }
+            let began = executeUnsafe("BEGIN IMMEDIATE;")
+            let sql = "UPDATE tracks SET download_state = 'notDownloaded', relative_audio_path = NULL, hls_bookmark_data = NULL, hls_relative_path = NULL, file_size = 0, download_error = NULL WHERE id = ?;"
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                for tid in brokenIDs {
+                    sqlite3_reset(stmt)
+                    bindText(stmt, 1, tid)
+                    stepWriteUnsafe(stmt, context: "verifyOfflineAudioDecodability")
+                }
+            }
+            sqlite3_finalize(stmt)
+            if began {
+                if !executeUnsafe("COMMIT;") {
+                    executeUnsafe("ROLLBACK;")
+                }
+            }
+        }
+        return brokenIDs.count
+    }
+
     @discardableResult
     func cleanupOrphanedDiskFiles() -> Int {
         let all = fetchAllTracks()

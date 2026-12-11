@@ -178,6 +178,7 @@ struct ThemeConfig: Codable, Equatable {
     var tabOrder: [AppTabID] = AppTabID.allCases
     var enabledTabs: [AppTabID] = AppTabID.allCases
     var tabBarStyle: TabBarStyle = .standard
+    var tabSwipeEnabled: Bool = true
 
     var homeSectionsOrder: [HomeSectionID] = HomeSectionID.allCases
     var enabledHomeSections: [HomeSectionID] = HomeSectionID.allCases
@@ -206,6 +207,50 @@ struct ThemeConfig: Codable, Equatable {
     var showAirPlayButton: Bool = true
     var showQualityBadge: Bool = true
     var animateArtworkScaleOnPause: Bool = true
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = ThemeConfig()
+        accentHex = try c.decodeIfPresent(String.self, forKey: .accentHex) ?? d.accentHex
+        backgroundHex = try c.decodeIfPresent(String.self, forKey: .backgroundHex) ?? d.backgroundHex
+        elevatedHex = try c.decodeIfPresent(String.self, forKey: .elevatedHex) ?? d.elevatedHex
+        cardStyle = try c.decodeIfPresent(CardSurfaceStyle.self, forKey: .cardStyle) ?? d.cardStyle
+        surfaceOpacity = try c.decodeIfPresent(Double.self, forKey: .surfaceOpacity) ?? d.surfaceOpacity
+        borderOpacity = try c.decodeIfPresent(Double.self, forKey: .borderOpacity) ?? d.borderOpacity
+        cardCornerRadius = try c.decodeIfPresent(Double.self, forKey: .cardCornerRadius) ?? d.cardCornerRadius
+        fontDesign = try c.decodeIfPresent(AppFontDesign.self, forKey: .fontDesign) ?? d.fontDesign
+        hapticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? d.hapticsEnabled
+        springResponse = try c.decodeIfPresent(Double.self, forKey: .springResponse) ?? d.springResponse
+        tabOrder = try c.decodeIfPresent([AppTabID].self, forKey: .tabOrder) ?? d.tabOrder
+        enabledTabs = try c.decodeIfPresent([AppTabID].self, forKey: .enabledTabs) ?? d.enabledTabs
+        tabBarStyle = try c.decodeIfPresent(TabBarStyle.self, forKey: .tabBarStyle) ?? d.tabBarStyle
+        tabSwipeEnabled = try c.decodeIfPresent(Bool.self, forKey: .tabSwipeEnabled) ?? d.tabSwipeEnabled
+        homeSectionsOrder = try c.decodeIfPresent([HomeSectionID].self, forKey: .homeSectionsOrder) ?? d.homeSectionsOrder
+        enabledHomeSections = try c.decodeIfPresent([HomeSectionID].self, forKey: .enabledHomeSections) ?? d.enabledHomeSections
+        carouselCardSize = try c.decodeIfPresent(Double.self, forKey: .carouselCardSize) ?? d.carouselCardSize
+        enabledLibraryCategories = try c.decodeIfPresent([LibraryCategoryID].self, forKey: .enabledLibraryCategories) ?? d.enabledLibraryCategories
+        showRecentlyAddedGrid = try c.decodeIfPresent(Bool.self, forKey: .showRecentlyAddedGrid) ?? d.showRecentlyAddedGrid
+        rowDensity = try c.decodeIfPresent(RowDensity.self, forKey: .rowDensity) ?? d.rowDensity
+        trackArtworkRadius = try c.decodeIfPresent(Double.self, forKey: .trackArtworkRadius) ?? d.trackArtworkRadius
+        showRowArtwork = try c.decodeIfPresent(Bool.self, forKey: .showRowArtwork) ?? d.showRowArtwork
+        showRowSourceBadge = try c.decodeIfPresent(Bool.self, forKey: .showRowSourceBadge) ?? d.showRowSourceBadge
+        showRowOfflineBadge = try c.decodeIfPresent(Bool.self, forKey: .showRowOfflineBadge) ?? d.showRowOfflineBadge
+        showRowDuration = try c.decodeIfPresent(Bool.self, forKey: .showRowDuration) ?? d.showRowDuration
+        showRowMenuButton = try c.decodeIfPresent(Bool.self, forKey: .showRowMenuButton) ?? d.showRowMenuButton
+        miniPlayerStyle = try c.decodeIfPresent(MiniPlayerStyle.self, forKey: .miniPlayerStyle) ?? d.miniPlayerStyle
+        miniPlayerShowProgress = try c.decodeIfPresent(Bool.self, forKey: .miniPlayerShowProgress) ?? d.miniPlayerShowProgress
+        miniPlayerShowNextButton = try c.decodeIfPresent(Bool.self, forKey: .miniPlayerShowNextButton) ?? d.miniPlayerShowNextButton
+        nowPlayingBackground = try c.decodeIfPresent(NowPlayingBackdropStyle.self, forKey: .nowPlayingBackground) ?? d.nowPlayingBackground
+        artworkPresentation = try c.decodeIfPresent(ArtworkPresentation.self, forKey: .artworkPresentation) ?? d.artworkPresentation
+        nowPlayingArtworkRadius = try c.decodeIfPresent(Double.self, forKey: .nowPlayingArtworkRadius) ?? d.nowPlayingArtworkRadius
+        showVolumeSlider = try c.decodeIfPresent(Bool.self, forKey: .showVolumeSlider) ?? d.showVolumeSlider
+        showFeedbackButtons = try c.decodeIfPresent(Bool.self, forKey: .showFeedbackButtons) ?? d.showFeedbackButtons
+        showAirPlayButton = try c.decodeIfPresent(Bool.self, forKey: .showAirPlayButton) ?? d.showAirPlayButton
+        showQualityBadge = try c.decodeIfPresent(Bool.self, forKey: .showQualityBadge) ?? d.showQualityBadge
+        animateArtworkScaleOnPause = try c.decodeIfPresent(Bool.self, forKey: .animateArtworkScaleOnPause) ?? d.animateArtworkScaleOnPause
+    }
 
     static func preset(_ preset: ThemePreset) -> ThemeConfig {
         var cfg = ThemeConfig()

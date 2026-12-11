@@ -33,6 +33,7 @@ struct LocalPlayerApp: App {
             RootTabView()
                 .environmentObject(container)
                 .environmentObject(container.player)
+                .environmentObject(container.player.progressStore)
                 .environmentObject(container.downloads)
                 .environmentObject(container.network)
                 .environmentObject(AudioEffectsEngine.shared)

@@ -30,6 +30,8 @@ final class AppContainer: ObservableObject {
     @Published private(set) var downloadedTracks: [Track] = []
     @Published private(set) var groupedArtists: [ArtistGroup] = []
     @Published private(set) var groupedAlbums: [AlbumGroup] = []
+    @Published private(set) var cachedTopMonthIDs: [String] = []
+    @Published private(set) var cachedPlayedTrackIDs: Set<String> = []
 
     @Published var selectedTab: AppTabID = .listen
     @Published var isShowingNowPlaying: Bool = false
@@ -146,6 +148,19 @@ final class AppContainer: ObservableObject {
         feedbackMap = DatabaseManager.shared.fetchAllFeedback()
         recentlyPlayed = DatabaseManager.shared.fetchRecentlyPlayedTracks(limit: 14)
         rebuildDerivedCaches(includeGroups: true)
+        refreshSmartPlaylistCachesAsync()
+    }
+
+    private func refreshSmartPlaylistCachesAsync() {
+        let since = Date().timeIntervalSince1970 - (30.0 * 24.0 * 3600.0)
+        Task.detached(priority: .utility) { [weak self] in
+            let topIDs = DatabaseManager.shared.fetchTopTrackIDs(since: since, limit: 25)
+            let playedIDs = DatabaseManager.shared.fetchPlayedTrackIDs()
+            await MainActor.run { [weak self] in
+                self?.cachedTopMonthIDs = topIDs
+                self?.cachedPlayedTrackIDs = playedIDs
+            }
+        }
     }
 
     func updateSingleTrackInMemory(id: String) {
@@ -181,7 +196,17 @@ final class AppContainer: ObservableObject {
     }
 
     func refreshRecent() {
-        recentlyPlayed = DatabaseManager.shared.fetchRecentlyPlayedTracks(limit: 14)
+        Task.detached(priority: .utility) { [weak self] in
+            let recent = DatabaseManager.shared.fetchRecentlyPlayedTracks(limit: 14)
+            let since = Date().timeIntervalSince1970 - (30.0 * 24.0 * 3600.0)
+            let topIDs = DatabaseManager.shared.fetchTopTrackIDs(since: since, limit: 25)
+            let playedIDs = DatabaseManager.shared.fetchPlayedTrackIDs()
+            await MainActor.run { [weak self] in
+                self?.recentlyPlayed = recent
+                self?.cachedTopMonthIDs = topIDs
+                self?.cachedPlayedTrackIDs = playedIDs
+            }
+        }
     }
 
     func showToast(_ message: String) {
@@ -249,7 +274,7 @@ final class AppContainer: ObservableObject {
             showToast("Нет доступных треков")
             return
         }
-        player.playQueue(pool.shuffled(), startIndex: 0)
+        player.playQueue(pool, startIndex: 0, shuffled: true)
     }
 
     func updateTrackMetadata(trackID: String, title: String, artist: String, album: String, genre: String) {
@@ -399,13 +424,10 @@ final class AppContainer: ObservableObject {
     func tracks(for smartKind: SmartPlaylistKind) -> [Track] {
         switch smartKind {
         case .topMonth:
-            let since = Date().timeIntervalSince1970 - (30.0 * 24.0 * 3600.0)
-            let topIDs = DatabaseManager.shared.fetchTopTrackIDs(since: since, limit: 25)
             let byID = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
-            return topIDs.compactMap { byID[$0] }
+            return cachedTopMonthIDs.compactMap { byID[$0] }
         case .neverPlayed:
-            let played = DatabaseManager.shared.fetchPlayedTrackIDs()
-            return tracks.filter { !played.contains($0.id) }
+            return tracks.filter { !cachedPlayedTrackIDs.contains($0.id) }
         case .recentlyAdded:
             return Array(tracks.prefix(40))
         case .liked:

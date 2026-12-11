@@ -2,6 +2,7 @@ import Foundation
 import UIKit
 import ImageIO
 import CryptoKit
+import AVFoundation
 
 /// Thread-safety: all stored URL properties are immutable `let` constants,
 /// `NSCache` is thread-safe per Foundation documentation, and `FileManager.default`
@@ -332,6 +333,10 @@ final class StorageManager: @unchecked Sendable {
         }
     }
 
+    func cachedArtwork(relativePath: String) -> UIImage? {
+        imageCache.object(forKey: relativePath as NSString)
+    }
+
     func loadArtwork(relativePath: String) -> UIImage? {
         if let cached = imageCache.object(forKey: relativePath as NSString) {
             return cached
@@ -343,6 +348,62 @@ final class StorageManager: @unchecked Sendable {
         }
         imageCache.setObject(image, forKey: relativePath as NSString, cost: data.count)
         return image
+    }
+
+    /// Validates that an audio asset on disk is actually decodable by AVFoundation / AVAudioFile.
+    /// Returns `nil` when valid, or a short error description when corrupted/unplayable.
+    static func validateAudioDecodability(at url: URL, fileExtension: String? = nil) async -> String? {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else {
+            return "Файл не найден на диске"
+        }
+
+        if !isDir.boolValue {
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if size < 4096 {
+                return "Пустой или слишком маленький аудиофайл"
+            }
+        }
+
+        let asset = AVURLAsset(url: url)
+        do {
+            let isPlayable = try await asset.load(.isPlayable)
+            guard isPlayable else {
+                return "Файл не воспроизводится iOS (isPlayable = false)"
+            }
+            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+            guard !audioTracks.isEmpty else {
+                return "В файле отсутствует аудиодорожка"
+            }
+            let durationCM = try await asset.load(.duration)
+            let seconds = durationCM.seconds
+            guard seconds.isFinite && seconds > 1.0 else {
+                return "Некорректная длительность аудиофайла"
+            }
+        } catch {
+            return "Повреждённый контейнер: \(error.localizedDescription)"
+        }
+
+        let ext = (fileExtension ?? url.pathExtension).lowercased()
+        let directFileExtensions: Set<String> = ["m4a", "mp3", "mp4"]
+        if !isDir.boolValue && directFileExtensions.contains(ext) {
+            do {
+                let audioFile = try AVAudioFile(forReading: url)
+                let frameCount = min(AVAudioFrameCount(4096), AVAudioFrameCount(max(audioFile.length, 0)))
+                if frameCount > 0,
+                   let buffer = AVAudioPCMBuffer(pcmFormat: audioFile.processingFormat, frameCapacity: frameCount) {
+                    try audioFile.read(into: buffer)
+                    if buffer.frameLength == 0 {
+                        return "Не удалось декодировать аудиофреймы"
+                    }
+                }
+            } catch {
+                return "Ошибка декодирования аудио: \(error.localizedDescription)"
+            }
+        }
+
+        return nil
     }
 
     func downsample(data: Data, maxPixelSize: Int) -> UIImage? {

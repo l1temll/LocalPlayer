@@ -1,9 +1,12 @@
 import SwiftUI
 
 struct DownloadsView: View {
+    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var theme: ThemeManager
+
+    @Binding var path: NavigationPath
 
     @State private var usedBytes: Int64 = 0
     @State private var freeBytes: Int64 = 0
@@ -25,7 +28,7 @@ struct DownloadsView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             ZStack {
                 theme.backgroundColor.ignoresSafeArea()
 
@@ -159,6 +162,7 @@ struct DownloadsView: View {
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
+                .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
             }
             .navigationTitle("Загрузки")
             .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)

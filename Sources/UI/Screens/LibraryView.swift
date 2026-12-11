@@ -2,10 +2,13 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct LibraryView: View {
+    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var theme: ThemeManager
+
+    @Binding var path: NavigationPath
 
     @State private var showAudioImporter: Bool = false
     @State private var showFolderImporter: Bool = false
@@ -23,7 +26,7 @@ struct LibraryView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             ZStack {
                 theme.backgroundColor.ignoresSafeArea()
 
@@ -31,9 +34,7 @@ struct LibraryView: View {
                     VStack(alignment: .leading, spacing: 24) {
                         VStack(spacing: 0) {
                             ForEach(Array(theme.config.enabledLibraryCategories.enumerated()), id: \.element.id) { idx, category in
-                                NavigationLink {
-                                    categoryDestination(for: category)
-                                } label: {
+                                NavigationLink(value: route(for: category)) {
                                     HStack(spacing: 14) {
                                         Image(systemName: category.systemImage)
                                             .font(.system(size: 19, weight: .regular))
@@ -78,12 +79,35 @@ struct LibraryView: View {
                     }
                     .padding(.horizontal, 18)
                     .padding(.top, 4)
-                    .padding(.bottom, 20)
+                    .padding(.bottom, 12)
                 }
+                .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
             }
             .navigationTitle("Медиатека")
             .navigationBarTitleDisplayMode(.large)
             .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+            .navigationDestination(for: AppNavRoute.self) { route in
+                switch route {
+                case .recentTracks:
+                    RecentTracksListView()
+                case .playlistsList:
+                    PlaylistsListView()
+                case .artistsList:
+                    ArtistsListView()
+                case .albumsList:
+                    AlbumsListView()
+                case .songsCollection(let title, let mode):
+                    SongsCollectionView(title: title, sourceMode: mode)
+                case .playlistDetail(let playlist):
+                    PlaylistDetailView(playlist: playlist)
+                case .smartPlaylist(let kind):
+                    SmartPlaylistDetailView(kind: kind)
+                case .artistDetail(let group):
+                    ArtistDetailView(group: group)
+                case .albumDetail(let album):
+                    AlbumDetailView(album: album)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
@@ -171,21 +195,14 @@ struct LibraryView: View {
         }
     }
 
-    @ViewBuilder
-    private func categoryDestination(for category: LibraryCategoryID) -> some View {
+    private func route(for category: LibraryCategoryID) -> AppNavRoute {
         switch category {
-        case .playlists:
-            PlaylistsListView()
-        case .artists:
-            ArtistsListView()
-        case .albums:
-            AlbumsListView()
-        case .songs:
-            SongsCollectionView(title: "Песни", sourceMode: .all)
-        case .downloaded:
-            SongsCollectionView(title: "Загруженная музыка", sourceMode: .downloaded)
-        case .liked:
-            SongsCollectionView(title: "Избранное", sourceMode: .liked)
+        case .playlists: return .playlistsList
+        case .artists: return .artistsList
+        case .albums: return .albumsList
+        case .songs: return .songsCollection(title: "Песни", mode: .all)
+        case .downloaded: return .songsCollection(title: "Загруженная музыка", mode: .downloaded)
+        case .liked: return .songsCollection(title: "Избранное", mode: .liked)
         }
     }
 
@@ -199,9 +216,7 @@ struct LibraryView: View {
                 HStack(spacing: 12) {
                     ForEach(SmartPlaylistKind.allCases) { kind in
                         let count = container.tracks(for: kind).count
-                        NavigationLink {
-                            SmartPlaylistDetailView(kind: kind)
-                        } label: {
+                        NavigationLink(value: AppNavRoute.smartPlaylist(kind)) {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
                                     Image(systemName: kind.systemImage)
@@ -252,9 +267,7 @@ struct LibraryView: View {
 
             LazyVGrid(columns: columns, spacing: 16) {
                 ForEach(container.playlists.prefix(4)) { playlist in
-                    NavigationLink {
-                        PlaylistDetailView(playlist: playlist)
-                    } label: {
+                    NavigationLink(value: AppNavRoute.playlistDetail(playlist)) {
                         VStack(alignment: .leading, spacing: 6) {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(
@@ -328,8 +341,9 @@ struct LibraryView: View {
 // MARK: - Songs Collection View (Songs / Downloaded / Liked)
 
 struct SongsCollectionView: View {
-    enum Mode { case all, downloaded, liked }
+    enum Mode: Hashable { case all, downloaded, liked }
 
+    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadManager
@@ -372,7 +386,7 @@ struct SongsCollectionView: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        player.playQueue(tracks.shuffled(), startIndex: 0)
+                        player.playQueue(tracks, startIndex: 0, shuffled: true)
                     } label: {
                         Label("Перемешать", systemImage: "shuffle")
                             .font(.system(size: 15, weight: .semibold))
@@ -413,6 +427,7 @@ struct SongsCollectionView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
         .navigationTitle(title)
         .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
@@ -424,6 +439,7 @@ struct SongsCollectionView: View {
 // MARK: - Playlists List View
 
 struct PlaylistsListView: View {
+    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var theme: ThemeManager
 
@@ -433,9 +449,7 @@ struct PlaylistsListView: View {
 
             List {
                 ForEach(container.playlists) { playlist in
-                    NavigationLink {
-                        PlaylistDetailView(playlist: playlist)
-                    } label: {
+                    NavigationLink(value: AppNavRoute.playlistDetail(playlist)) {
                         HStack(spacing: 14) {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(theme.accentColor.opacity(0.2))
@@ -465,6 +479,7 @@ struct PlaylistsListView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
         .navigationTitle("Плейлисты")
         .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
@@ -485,6 +500,7 @@ struct PlaylistsListView: View {
 // MARK: - Artists List & Detail
 
 struct ArtistsListView: View {
+    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var theme: ThemeManager
 
@@ -494,9 +510,7 @@ struct ArtistsListView: View {
 
             List {
                 ForEach(container.groupedArtists) { artistGroup in
-                    NavigationLink {
-                        ArtistDetailView(group: artistGroup)
-                    } label: {
+                    NavigationLink(value: AppNavRoute.artistDetail(artistGroup)) {
                         HStack(spacing: 14) {
                             ArtworkView(track: artistGroup.representativeTrack, cornerRadius: 24, size: 48)
                             VStack(alignment: .leading, spacing: 2) {
@@ -515,13 +529,16 @@ struct ArtistsListView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
         .navigationTitle("Артисты")
         .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+        .trackPushedDetail(container)
     }
 }
 
 struct ArtistDetailView: View {
+    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadManager
@@ -548,7 +565,7 @@ struct ArtistDetailView: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        player.playQueue(group.tracks.shuffled(), startIndex: 0)
+                        player.playQueue(group.tracks, startIndex: 0, shuffled: true)
                     } label: {
                         Label("Перемешать", systemImage: "shuffle")
                             .font(.system(size: 15, weight: .semibold))
@@ -588,6 +605,7 @@ struct ArtistDetailView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
         .navigationTitle(group.name)
         .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
@@ -598,6 +616,7 @@ struct ArtistDetailView: View {
 // MARK: - Albums List & Detail
 
 struct AlbumsListView: View {
+    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var theme: ThemeManager
 
@@ -624,9 +643,7 @@ struct AlbumsListView: View {
                 ScrollView {
                     LazyVGrid(columns: columns, spacing: 16) {
                         ForEach(container.groupedAlbums) { album in
-                            NavigationLink {
-                                AlbumDetailView(album: album)
-                            } label: {
+                            NavigationLink(value: AppNavRoute.albumDetail(album)) {
                                 VStack(alignment: .leading, spacing: 6) {
                                     Color.clear
                                         .aspectRatio(1, contentMode: .fit)
@@ -651,14 +668,17 @@ struct AlbumsListView: View {
                     }
                     .padding(16)
                 }
+                .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
             }
         }
         .navigationTitle("Альбомы")
         .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+        .trackPushedDetail(container)
     }
 }
 
 struct AlbumDetailView: View {
+    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadManager
@@ -696,7 +716,7 @@ struct AlbumDetailView: View {
                         .buttonStyle(.plain)
 
                         Button {
-                            player.playQueue(album.tracks.shuffled(), startIndex: 0)
+                            player.playQueue(album.tracks, startIndex: 0, shuffled: true)
                         } label: {
                             Label("Перемешать", systemImage: "shuffle")
                                 .font(.system(size: 15, weight: .semibold))
@@ -738,6 +758,7 @@ struct AlbumDetailView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)

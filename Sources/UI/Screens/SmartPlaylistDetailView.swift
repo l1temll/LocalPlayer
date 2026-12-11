@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SmartPlaylistDetailView: View {
+    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadManager
@@ -84,7 +85,7 @@ struct SmartPlaylistDetailView: View {
                         .disabled(tracks.isEmpty)
 
                         Button {
-                            player.playQueue(tracks.shuffled(), startIndex: 0)
+                            player.playQueue(tracks, startIndex: 0, shuffled: true)
                         } label: {
                             Label("Перемешать", systemImage: "shuffle")
                                 .font(.system(size: 15, weight: .semibold))
@@ -159,6 +160,7 @@ struct SmartPlaylistDetailView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
         .navigationBarTitleDisplayMode(.inline)
         .trackPushedDetail(container)

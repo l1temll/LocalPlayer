@@ -9,9 +9,6 @@ struct NowPlayingView: View {
     @EnvironmentObject private var effects: AudioEffectsEngine
     @EnvironmentObject private var theme: ThemeManager
 
-    @State private var isDraggingSlider = false
-    @State private var dragValue: Double = 0
-
     // Local sheet states so nested sheets open reliably on iOS
     @State private var showQueue = false
     @State private var showCustomization = false
@@ -26,7 +23,6 @@ struct NowPlayingView: View {
     @State private var preferredLyricsSource: LyricsSource? = nil
     @State private var showLyricsSearchAlert = false
     @State private var customLyricsQuery = ""
-    @State private var manualScrollUntil: Date = .distantPast
     @State private var artworkDragX: CGFloat = 0
 
     private var cfg: ThemeConfig { theme.config }
@@ -94,8 +90,19 @@ struct NowPlayingView: View {
                         Spacer(minLength: 2)
 
                         if showLyrics {
-                            lyricsStage(for: track, height: max(250, artworkSize + 20))
-                                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                            NowPlayingLyricsStageView(
+                                track: track,
+                                height: max(250, artworkSize + 20),
+                                currentLyrics: currentLyrics,
+                                isLoadingLyrics: isLoadingLyrics,
+                                preferredLyricsSource: $preferredLyricsSource,
+                                showLyricsSearchAlert: $showLyricsSearchAlert,
+                                customLyricsQuery: $customLyricsQuery,
+                                onSelectSource: { src in
+                                    fetchLyrics(for: track, source: src, forceRefresh: true)
+                                }
+                            )
+                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
                         } else {
                             artworkStage(for: track, size: artworkSize)
                                 .offset(x: artworkDragX)
@@ -214,7 +221,7 @@ struct NowPlayingView: View {
                             }
                         }
 
-                        interactiveScrubber
+                        NowPlayingScrubberView()
 
                         HStack(spacing: 42) {
                             Button {
@@ -380,11 +387,194 @@ struct NowPlayingView: View {
         }
     }
 
-    // MARK: - Synced Lyrics Stage
+    // MARK: - Lyrics Fetch
+
+    private func fetchLyrics(for track: Track, source: LyricsSource?, customQuery: String? = nil, forceRefresh: Bool = false) {
+        let targetID = track.id
+        isLoadingLyrics = true
+        Task {
+            let result = await LyricsService.shared.loadLyrics(
+                for: track,
+                preferredSource: source,
+                customQuery: customQuery,
+                forceRefresh: forceRefresh
+            )
+            await MainActor.run {
+                guard player.currentTrack?.id == targetID else { return }
+                currentLyrics = result
+                isLoadingLyrics = false
+            }
+        }
+    }
+
+    // MARK: - Backdrop Styles
+
+    @ViewBuilder
+    private var backdropLayer: some View {
+        switch cfg.nowPlayingBackground {
+        case .dynamicCoverMesh:
+            let c1 = player.artworkColors.first ?? theme.accentColor.opacity(0.5)
+            let c2 = player.artworkColors.last ?? Color(white: 0.1)
+            ZStack {
+                Color.black
+                RadialGradient(colors: [c1, .clear], center: .topLeading, startRadius: 20, endRadius: 460)
+                RadialGradient(colors: [c2, .clear], center: .bottomTrailing, startRadius: 30, endRadius: 500)
+                Color.black.opacity(0.32)
+            }
+            .animation(.easeInOut(duration: 0.8), value: player.currentTrack?.id)
+
+        case .blurredArtwork:
+            ZStack {
+                Color.black
+                if let img = player.currentArtworkImage {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .blur(radius: 55)
+                        .opacity(0.55)
+                } else {
+                    RadialGradient(colors: [theme.accentColor.opacity(0.35), .black], center: .top, startRadius: 20, endRadius: 500)
+                }
+                Color.black.opacity(0.38)
+            }
+
+        case .accentGlow:
+            ZStack {
+                Color.black
+                RadialGradient(colors: [theme.accentColor.opacity(0.35), .black], center: .top, startRadius: 20, endRadius: 520)
+            }
+
+        case .pureOLED:
+            Color.black
+        }
+    }
+
+    // MARK: - Responsive Artwork Styles
+
+    @ViewBuilder
+    private func artworkStage(for track: Track, size: CGFloat) -> some View {
+        let shouldShrink = cfg.animateArtworkScaleOnPause && !player.isPlaying
+
+        switch cfg.artworkPresentation {
+        case .appleSquare:
+            ArtworkView(
+                track: track,
+                cornerRadius: CGFloat(cfg.nowPlayingArtworkRadius),
+                size: size
+            )
+            .scaleEffect(shouldShrink ? 0.88 : 1.0)
+            .shadow(color: .black.opacity(0.55), radius: 24, y: 12)
+            .animation(theme.springAnimation, value: player.isPlaying)
+
+        case .vinylDisc:
+            VinylDiscStageView(track: track, size: size, isPlaying: player.isPlaying)
+
+        case .neonFrame:
+            ArtworkView(
+                track: track,
+                cornerRadius: CGFloat(cfg.nowPlayingArtworkRadius),
+                size: size
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: CGFloat(cfg.nowPlayingArtworkRadius), style: .continuous)
+                    .stroke(theme.accentColor.opacity(0.75), lineWidth: 2)
+            )
+            .shadow(color: theme.accentColor.opacity(0.42), radius: 22)
+            .scaleEffect(shouldShrink ? 0.89 : 1.0)
+            .animation(theme.springAnimation, value: player.isPlaying)
+        }
+    }
+}
+
+// MARK: - Dedicated Scrubber Observing PlaybackProgressStore Only
+
+private struct NowPlayingScrubberView: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var progressStore: PlaybackProgressStore
+
+    @State private var isDraggingSlider = false
+    @State private var dragValue: Double = 0
+
+    var body: some View {
+        let maxDur = max(progressStore.duration, 1)
+        let current = isDraggingSlider ? dragValue : min(progressStore.currentTime, maxDur)
+        let progress = min(max(current / maxDur, 0), 1)
+
+        VStack(spacing: 6) {
+            GeometryReader { geo in
+                let barHeight: CGFloat = isDraggingSlider ? 9 : 5
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.22))
+                        .frame(height: barHeight)
+
+                    Capsule()
+                        .fill(isDraggingSlider ? Color.white : Color.white.opacity(0.88))
+                        .frame(width: max(barHeight, geo.size.width * progress), height: barHeight)
+                }
+                .frame(maxHeight: .infinity, alignment: .center)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            if !isDraggingSlider {
+                                withAnimation(.easeOut(duration: 0.15)) {
+                                    isDraggingSlider = true
+                                }
+                            }
+                            let ratio = min(max(value.location.x / max(geo.size.width, 1), 0), 1)
+                            dragValue = ratio * maxDur
+                        }
+                        .onEnded { value in
+                            let ratio = min(max(value.location.x / max(geo.size.width, 1), 0), 1)
+                            let target = ratio * maxDur
+                            player.seek(to: target)
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                isDraggingSlider = false
+                            }
+                        }
+                )
+            }
+            .frame(height: 22)
+
+            HStack {
+                Text(formatTime(current))
+                Spacer()
+                Text("-" + formatTime(max(0, maxDur - current)))
+            }
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .foregroundStyle(.white.opacity(0.58))
+        }
+    }
+
+    private func formatTime(_ sec: Double) -> String {
+        guard sec.isFinite && sec >= 0 else { return "0:00" }
+        let total = Int(sec)
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+// MARK: - Dedicated Synced Lyrics Stage Observing PlaybackProgressStore Only
+
+private struct NowPlayingLyricsStageView: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var progressStore: PlaybackProgressStore
+    @EnvironmentObject private var theme: ThemeManager
+
+    let track: Track
+    let height: CGFloat
+    let currentLyrics: TrackLyrics?
+    let isLoadingLyrics: Bool
+    @Binding var preferredLyricsSource: LyricsSource?
+    @Binding var showLyricsSearchAlert: Bool
+    @Binding var customLyricsQuery: String
+    let onSelectSource: (LyricsSource) -> Void
+
+    @State private var manualScrollUntil: Date = .distantPast
 
     private func activeLyricIndex(in lyrics: TrackLyrics) -> Int? {
         guard lyrics.isSynced else { return nil }
-        let t = player.currentTime + 0.15
+        let t = progressStore.currentTime + 0.15
         var idxFound: Int?
         for (idx, line) in lyrics.lines.enumerated() {
             if let time = line.timeSec, time <= t {
@@ -394,14 +584,14 @@ struct NowPlayingView: View {
         return idxFound
     }
 
-    private func lyricsStage(for track: Track, height: CGFloat) -> some View {
+    var body: some View {
         VStack(spacing: 10) {
             HStack(spacing: 8) {
                 ForEach(LyricsSource.allCases) { src in
                     let isSelected = (currentLyrics?.source ?? preferredLyricsSource ?? .lrclib) == src
                     Button {
                         preferredLyricsSource = src
-                        fetchLyrics(for: track, source: src, forceRefresh: true)
+                        onSelectSource(src)
                     } label: {
                         Text(src.rawValue)
                             .font(.system(size: 11, weight: .bold))
@@ -552,162 +742,6 @@ struct NowPlayingView: View {
                 .stroke(Color.white.opacity(0.14), lineWidth: 0.7)
         )
     }
-
-    private func fetchLyrics(for track: Track, source: LyricsSource?, customQuery: String? = nil, forceRefresh: Bool = false) {
-        let targetID = track.id
-        isLoadingLyrics = true
-        Task {
-            let result = await LyricsService.shared.loadLyrics(
-                for: track,
-                preferredSource: source,
-                customQuery: customQuery,
-                forceRefresh: forceRefresh
-            )
-            await MainActor.run {
-                guard player.currentTrack?.id == targetID else { return }
-                currentLyrics = result
-                isLoadingLyrics = false
-            }
-        }
-    }
-
-    // MARK: - Backdrop Styles
-
-    @ViewBuilder
-    private var backdropLayer: some View {
-        switch cfg.nowPlayingBackground {
-        case .dynamicCoverMesh:
-            let c1 = player.artworkColors.first ?? theme.accentColor.opacity(0.5)
-            let c2 = player.artworkColors.last ?? Color(white: 0.1)
-            ZStack {
-                Color.black
-                RadialGradient(colors: [c1, .clear], center: .topLeading, startRadius: 20, endRadius: 460)
-                RadialGradient(colors: [c2, .clear], center: .bottomTrailing, startRadius: 30, endRadius: 500)
-                Color.black.opacity(0.32)
-            }
-            .animation(.easeInOut(duration: 0.8), value: player.currentTrack?.id)
-
-        case .blurredArtwork:
-            ZStack {
-                Color.black
-                if let img = player.currentArtworkImage {
-                    Image(uiImage: img)
-                        .resizable()
-                        .scaledToFill()
-                        .blur(radius: 55)
-                        .opacity(0.55)
-                } else {
-                    RadialGradient(colors: [theme.accentColor.opacity(0.35), .black], center: .top, startRadius: 20, endRadius: 500)
-                }
-                Color.black.opacity(0.38)
-            }
-
-        case .accentGlow:
-            ZStack {
-                Color.black
-                RadialGradient(colors: [theme.accentColor.opacity(0.35), .black], center: .top, startRadius: 20, endRadius: 520)
-            }
-
-        case .pureOLED:
-            Color.black
-        }
-    }
-
-    // MARK: - Responsive Artwork Styles
-
-    @ViewBuilder
-    private func artworkStage(for track: Track, size: CGFloat) -> some View {
-        let shouldShrink = cfg.animateArtworkScaleOnPause && !player.isPlaying
-
-        switch cfg.artworkPresentation {
-        case .appleSquare:
-            ArtworkView(
-                track: track,
-                cornerRadius: CGFloat(cfg.nowPlayingArtworkRadius),
-                size: size
-            )
-            .scaleEffect(shouldShrink ? 0.88 : 1.0)
-            .shadow(color: .black.opacity(0.55), radius: 24, y: 12)
-            .animation(theme.springAnimation, value: player.isPlaying)
-
-        case .vinylDisc:
-            VinylDiscStageView(track: track, size: size, isPlaying: player.isPlaying)
-
-        case .neonFrame:
-            ArtworkView(
-                track: track,
-                cornerRadius: CGFloat(cfg.nowPlayingArtworkRadius),
-                size: size
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: CGFloat(cfg.nowPlayingArtworkRadius), style: .continuous)
-                    .stroke(theme.accentColor.opacity(0.75), lineWidth: 2)
-            )
-            .shadow(color: theme.accentColor.opacity(0.42), radius: 22)
-            .scaleEffect(shouldShrink ? 0.89 : 1.0)
-            .animation(theme.springAnimation, value: player.isPlaying)
-        }
-    }
-
-    // MARK: - Interactive Scrubber
-
-    private var interactiveScrubber: some View {
-        let maxDur = max(player.duration, 1)
-        let current = isDraggingSlider ? dragValue : min(player.currentTime, maxDur)
-        let progress = min(max(current / maxDur, 0), 1)
-
-        return VStack(spacing: 6) {
-            GeometryReader { geo in
-                let barHeight: CGFloat = isDraggingSlider ? 9 : 5
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(Color.white.opacity(0.22))
-                        .frame(height: barHeight)
-
-                    Capsule()
-                        .fill(isDraggingSlider ? Color.white : Color.white.opacity(0.88))
-                        .frame(width: max(barHeight, geo.size.width * progress), height: barHeight)
-                }
-                .frame(maxHeight: .infinity, alignment: .center)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            if !isDraggingSlider {
-                                withAnimation(.easeOut(duration: 0.15)) {
-                                    isDraggingSlider = true
-                                }
-                            }
-                            let ratio = min(max(value.location.x / geo.size.width, 0), 1)
-                            dragValue = ratio * maxDur
-                        }
-                        .onEnded { value in
-                            let ratio = min(max(value.location.x / geo.size.width, 0), 1)
-                            let target = ratio * maxDur
-                            player.seek(to: target)
-                            withAnimation(.easeOut(duration: 0.15)) {
-                                isDraggingSlider = false
-                            }
-                        }
-                )
-            }
-            .frame(height: 22)
-
-            HStack {
-                Text(formatTime(current))
-                Spacer()
-                Text("-" + formatTime(max(0, maxDur - current)))
-            }
-            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-            .foregroundStyle(.white.opacity(0.58))
-        }
-    }
-
-    private func formatTime(_ sec: Double) -> String {
-        guard sec.isFinite && sec >= 0 else { return "0:00" }
-        let total = Int(sec)
-        return String(format: "%d:%02d", total / 60, total % 60)
-    }
 }
 
 // MARK: - Smooth TimelineView Vinyl Disc (freezes cleanly on pause, never stacks animations)
@@ -806,45 +840,73 @@ struct QueueSheetView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 6)
 
+                    let upNextStart = min(player.currentIndex + 1, player.queueItems.count)
+                    let upNextItems = Array(player.queueItems[upNextStart...])
+
                     List {
-                        ForEach(Array(player.queueItems.enumerated()), id: \.element.id) { idx, item in
-                            Button {
-                                player.playQueueItem(at: idx)
-                            } label: {
+                        if player.queueItems.indices.contains(player.currentIndex) {
+                            let currentItem = player.queueItems[player.currentIndex]
+                            Section("Сейчас играет") {
                                 HStack(spacing: 12) {
-                                    ArtworkView(track: item.track, cornerRadius: 8, size: 44)
+                                    ArtworkView(track: currentItem.track, cornerRadius: 8, size: 44)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.track.title)
-                                            .font(.system(size: 14, weight: idx == player.currentIndex ? .bold : .medium))
-                                            .foregroundStyle(idx == player.currentIndex ? theme.accentColor : .white)
+                                        Text(currentItem.track.title)
+                                            .font(.system(size: 14, weight: .bold))
+                                            .foregroundStyle(theme.accentColor)
                                             .lineLimit(1)
-                                        Text(item.track.artist)
+                                        Text(currentItem.track.artist)
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
                                     }
                                     Spacer()
-                                    if idx == player.currentIndex {
-                                        Image(systemName: "waveform")
-                                            .foregroundStyle(theme.accentColor)
+                                    Image(systemName: "waveform")
+                                        .foregroundStyle(theme.accentColor)
+                                }
+                                .listRowBackground(Color.clear)
+                            }
+                        }
+
+                        Section("Далее в очереди (\(upNextItems.count))") {
+                            ForEach(Array(upNextItems.enumerated()), id: \.element.id) { offset, item in
+                                let realIndex = upNextStart + offset
+                                Button {
+                                    player.playQueueItem(at: realIndex)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        ArtworkView(track: item.track, cornerRadius: 8, size: 44)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.track.title)
+                                                .font(.system(size: 14, weight: .medium))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(1)
+                                            Text(item.track.artist)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
                                     }
                                 }
+                                .buttonStyle(.plain)
+                                .listRowBackground(Color.clear)
                             }
-                            .buttonStyle(.plain)
-                            .listRowBackground(Color.clear)
-                        }
-                        .onDelete { offsets in
-                            player.removeFromQueue(at: offsets)
-                        }
-                        .onMove { from, to in
-                            player.moveInQueue(from: from, to: to)
+                            .onDelete { offsets in
+                                let mapped = IndexSet(offsets.map { $0 + upNextStart })
+                                player.removeFromQueue(at: mapped)
+                            }
+                            .onMove { from, to in
+                                let mappedFrom = IndexSet(from.map { $0 + upNextStart })
+                                let mappedTo = to + upNextStart
+                                player.moveInQueue(from: mappedFrom, to: mappedTo)
+                            }
                         }
                     }
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
                 }
             }
-            .navigationTitle("Далее в очереди (\(player.queueItems.count))")
+            .navigationTitle("Очередь")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { EditButton() }

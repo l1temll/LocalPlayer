@@ -2,10 +2,13 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct HomeView: View {
+    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var network: NetworkMonitor
     @EnvironmentObject private var theme: ThemeManager
+
+    @Binding var path: NavigationPath
 
     @State private var showAudioImporter = false
     @State private var showFolderImporter = false
@@ -23,7 +26,7 @@ struct HomeView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             ZStack {
                 theme.backgroundColor.ignoresSafeArea()
 
@@ -41,10 +44,33 @@ struct HomeView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
-                    .padding(.bottom, 26)
+                    .padding(.bottom, 12)
                 }
+                .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
             }
             .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(for: AppNavRoute.self) { route in
+                switch route {
+                case .recentTracks:
+                    RecentTracksListView()
+                case .playlistsList:
+                    PlaylistsListView()
+                case .artistsList:
+                    ArtistsListView()
+                case .albumsList:
+                    AlbumsListView()
+                case .songsCollection(let title, let mode):
+                    SongsCollectionView(title: title, sourceMode: mode)
+                case .playlistDetail(let playlist):
+                    PlaylistDetailView(playlist: playlist)
+                case .smartPlaylist(let kind):
+                    SmartPlaylistDetailView(kind: kind)
+                case .artistDetail(let group):
+                    ArtistDetailView(group: group)
+                case .albumDetail(let album):
+                    AlbumDetailView(album: album)
+                }
+            }
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsView(isPresentedAsSheet: true)
                     .environmentObject(container)
@@ -343,9 +369,7 @@ struct HomeView: View {
     private var recentlyPlayedSection: some View {
         let cardSize: CGFloat = 126
         return VStack(alignment: .leading, spacing: 12) {
-            NavigationLink {
-                RecentTracksListView()
-            } label: {
+            NavigationLink(value: AppNavRoute.recentTracks) {
                 HStack(spacing: 6) {
                     Text("Вы недавно слушали")
                         .font(.system(size: 20, weight: .bold))
@@ -408,9 +432,7 @@ struct HomeView: View {
                 HStack(spacing: 12) {
                     ForEach(featured) { kind in
                         let items = container.tracks(for: kind)
-                        NavigationLink {
-                            SmartPlaylistDetailView(kind: kind)
-                        } label: {
+                        NavigationLink(value: AppNavRoute.smartPlaylist(kind)) {
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack {
                                     Image(systemName: kind.systemImage)
@@ -521,9 +543,7 @@ struct HomeView: View {
 
     private var playlistsPreviewSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            NavigationLink {
-                PlaylistsListView()
-            } label: {
+            NavigationLink(value: AppNavRoute.playlistsList) {
                 HStack(spacing: 6) {
                     Text("Ваши плейлисты")
                         .font(.system(size: 20, weight: .bold))
@@ -538,9 +558,7 @@ struct HomeView: View {
 
             VStack(spacing: 10) {
                 ForEach(container.playlists.prefix(6)) { playlist in
-                    NavigationLink {
-                        PlaylistDetailView(playlist: playlist)
-                    } label: {
+                    NavigationLink(value: AppNavRoute.playlistDetail(playlist)) {
                         HStack(spacing: 12) {
                             PlaylistCollageArtworkView(playlistID: playlist.id, size: 54, cornerRadius: 10)
 
@@ -675,6 +693,7 @@ struct PlaylistCollageArtworkView: View {
 }
 
 struct RecentTracksListView: View {
+    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
@@ -694,8 +713,10 @@ struct RecentTracksListView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
         .navigationTitle("Вы недавно слушали")
         .navigationBarTitleDisplayMode(.inline)
+        .trackPushedDetail(container)
     }
 }

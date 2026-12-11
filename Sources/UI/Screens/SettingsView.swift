@@ -3,12 +3,16 @@ import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var theme: ThemeManager
 
+    var path: Binding<NavigationPath>? = nil
     var isPresentedAsSheet: Bool = false
+
+    @State private var sheetPath = NavigationPath()
 
     @State private var showCustomizationSheet: Bool = false
     @State private var showEqualizerSheet: Bool = false
@@ -42,7 +46,7 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: path ?? $sheetPath) {
             Form {
                 // Prominent Customization Entry
                 Section("Внешний вид и интерфейс") {
@@ -167,13 +171,14 @@ struct SettingsView: View {
                         Task {
                             let liveIDs = await downloads.reconcileActiveBackgroundTasks()
                             let result = await Task.detached(priority: .utility) {
-                                let fixed = DatabaseManager.shared.verifyOfflineIntegrity(activeDownloadTrackIDs: liveIDs)
+                                let fixedMissing = DatabaseManager.shared.verifyOfflineIntegrity(activeDownloadTrackIDs: liveIDs)
+                                let fixedBroken = await DatabaseManager.shared.verifyOfflineAudioDecodability()
                                 let cleaned = DatabaseManager.shared.cleanupOrphanedDiskFiles()
-                                return (fixed, cleaned)
+                                return (fixedMissing + fixedBroken, cleaned)
                             }.value
                             container.reloadLibrary()
                             if result.0 == 0 && result.1 == 0 {
-                                container.showToast("Все файлы на месте")
+                                container.showToast("Все файлы на месте и декодируются")
                             } else {
                                 container.showToast("Исправлено: \(result.0), удалено лишних файлов: \(result.1)")
                             }
@@ -315,6 +320,7 @@ struct SettingsView: View {
                 }
             }
             .scrollContentBackground(.hidden)
+            .contentMargins(.bottom, isPresentedAsSheet ? 20 : bottomScrollClearance, for: .scrollContent)
             .background(theme.backgroundColor)
             .navigationTitle("Настройки")
             .toolbar(theme.config.tabBarStyle == .floatingPill && !isPresentedAsSheet ? .hidden : .visible, for: .tabBar)

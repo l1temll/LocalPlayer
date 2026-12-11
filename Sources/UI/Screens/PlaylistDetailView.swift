@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct PlaylistDetailView: View {
+    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadManager
@@ -76,7 +77,7 @@ struct PlaylistDetailView: View {
                         .buttonStyle(.pressScale)
 
                         Button {
-                            player.playQueue(tracks.shuffled(), startIndex: 0)
+                            player.playQueue(tracks, startIndex: 0, shuffled: true)
                         } label: {
                             Label("Перемешать", systemImage: "shuffle")
                                 .font(.system(size: 15, weight: .semibold))
@@ -135,6 +136,7 @@ struct PlaylistDetailView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
         .navigationBarTitleDisplayMode(.inline)
         .trackPushedDetail(container)
@@ -167,7 +169,13 @@ struct PlaylistDetailView: View {
     }
 
     private func loadTracks() {
-        tracks = DatabaseManager.shared.fetchTracks(inPlaylist: playlist.id)
+        let pid = playlist.id
+        Task.detached(priority: .utility) {
+            let fetched = DatabaseManager.shared.fetchTracks(inPlaylist: pid)
+            await MainActor.run {
+                tracks = fetched
+            }
+        }
     }
 
     private func syncTracksInMemory(from allTracks: [Track]) {

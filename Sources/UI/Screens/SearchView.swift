@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SearchView: View {
+    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
@@ -11,19 +12,15 @@ struct SearchView: View {
         case youtube = "YouTube Music"
     }
 
-    @State private var scope: SearchScope = .soundcloud
-    @State private var query: String = ""
-    @State private var remoteResults: [RemoteTrack] = []
-    @State private var nextCursor: String? = nil
-    @State private var isSearching: Bool = false
-    @State private var isLoadingMore: Bool = false
-    @State private var searchError: String?
+    @Binding var path: NavigationPath
+    @ObservedObject var session: SearchSessionState
+
     @State private var activeSearchToken = UUID()
     @State private var debounceTask: Task<Void, Never>?
     @State private var recentQueries: [String] = UserDefaults.standard.stringArray(forKey: "lp_recent_search_queries_v1") ?? []
 
     private var localMatches: [Track] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let q = session.query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return [] }
         return container.tracks.filter {
             $0.title.lowercased().contains(q) || $0.artist.lowercased().contains(q)
@@ -33,7 +30,7 @@ struct SearchView: View {
     private let browseColumns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             ZStack {
                 theme.backgroundColor.ignoresSafeArea()
 
@@ -42,7 +39,7 @@ struct SearchView: View {
                         HStack(spacing: 8) {
                             Image(systemName: "magnifyingglass")
                                 .foregroundStyle(.secondary)
-                            TextField("Артисты, песни, ссылки...", text: $query)
+                            TextField("Артисты, песни, ссылки...", text: $session.query)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .submitLabel(.search)
@@ -50,16 +47,16 @@ struct SearchView: View {
                                     debounceTask?.cancel()
                                     performSearch(recordHistory: true)
                                 }
-                                .onChange(of: query) { _, newValue in
+                                .onChange(of: session.query) { _, newValue in
                                     scheduleLiveSearch(for: newValue)
                                 }
-                            if !query.isEmpty {
+                            if !session.query.isEmpty {
                                 Button {
                                     debounceTask?.cancel()
-                                    query = ""
-                                    remoteResults = []
-                                    nextCursor = nil
-                                    searchError = nil
+                                    session.query = ""
+                                    session.remoteResults = []
+                                    session.nextCursor = nil
+                                    session.searchError = nil
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .foregroundStyle(.secondary)
@@ -74,14 +71,14 @@ struct SearchView: View {
                                 .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
                         )
 
-                        Picker("Источник", selection: $scope) {
+                        Picker("Источник", selection: $session.scope) {
                             ForEach(SearchScope.allCases, id: \.self) { s in
                                 Text(s.rawValue).tag(s)
                             }
                         }
                         .pickerStyle(.segmented)
-                        .onChange(of: scope) { _, _ in
-                            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && scope != .local {
+                        .onChange(of: session.scope) { _, _ in
+                            if !session.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && session.scope != .local {
                                 performSearch()
                             }
                         }
@@ -94,14 +91,14 @@ struct SearchView: View {
                     Divider()
                         .background(Color.white.opacity(0.08))
 
-                    if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if session.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         appleMusicBrowseGrid
-                    } else if isSearching {
+                    } else if session.isSearching {
                         Spacer()
-                        ProgressView("Ищем в \(scope.rawValue)...")
+                        ProgressView("Ищем в \(session.scope.rawValue)...")
                             .tint(theme.accentColor)
                         Spacer()
-                    } else if let err = searchError {
+                    } else if let err = session.searchError {
                         Spacer()
                         VStack(spacing: 10) {
                             Image(systemName: "exclamationmark.triangle")
@@ -116,7 +113,7 @@ struct SearchView: View {
                         }
                         .padding()
                         Spacer()
-                    } else if scope == .local {
+                    } else if session.scope == .local {
                         localResultsList
                     } else {
                         remoteResultsList
@@ -151,7 +148,7 @@ struct SearchView: View {
                             HStack(spacing: 8) {
                                 ForEach(recentQueries, id: \.self) { hist in
                                     Button {
-                                        query = hist
+                                        session.query = hist
                                         performSearch(recordHistory: false)
                                     } label: {
                                         HStack(spacing: 5) {
@@ -242,8 +239,9 @@ struct SearchView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
-            .padding(.bottom, 20)
+            .padding(.bottom, 12)
         }
+        .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
     }
 
     private func browseCard(title: String, subtitle: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
@@ -297,19 +295,20 @@ struct SearchView: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
     }
 
     private var remoteResultsList: some View {
         List {
-            if !remoteResults.isEmpty {
-                Text("Найдено треков: \(remoteResults.count)\(nextCursor != nil ? "+" : "")")
+            if !session.remoteResults.isEmpty {
+                Text("Найдено треков: \(session.remoteResults.count)\(session.nextCursor != nil ? "+" : "")")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
             }
 
-            ForEach(remoteResults) { remote in
+            ForEach(session.remoteResults) { remote in
                 HStack(spacing: 12) {
                     AsyncImage(url: remote.artworkURL) { phase in
                         if let img = phase.image {
@@ -367,7 +366,7 @@ struct SearchView: View {
                 }
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    recordSearchQueryIfNeeded(query)
+                    recordSearchQueryIfNeeded(session.query)
                     _ = container.saveRemoteTrack(remote, playImmediately: true, download: false)
                 }
                 .contextMenu {
@@ -392,7 +391,7 @@ struct SearchView: View {
                     }
                 }
                 .onAppear {
-                    if remote.id == remoteResults.last?.id, nextCursor != nil {
+                    if remote.id == session.remoteResults.last?.id, session.nextCursor != nil {
                         loadMoreResults()
                     }
                 }
@@ -400,10 +399,10 @@ struct SearchView: View {
                 .listRowSeparatorTint(Color.white.opacity(0.08))
             }
 
-            if nextCursor != nil {
+            if session.nextCursor != nil {
                 HStack {
                     Spacer()
-                    if isLoadingMore {
+                    if session.isLoadingMore {
                         ProgressView("Загружаем ещё...")
                             .tint(theme.accentColor)
                     } else {
@@ -422,6 +421,7 @@ struct SearchView: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
     }
 
     private func formatDuration(_ seconds: Double) -> String {
@@ -435,13 +435,13 @@ struct SearchView: View {
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if q.isEmpty {
             activeSearchToken = UUID()
-            remoteResults = []
-            nextCursor = nil
-            searchError = nil
-            isSearching = false
+            session.remoteResults = []
+            session.nextCursor = nil
+            session.searchError = nil
+            session.isSearching = false
             return
         }
-        guard scope != .local else { return }
+        guard session.scope != .local else { return }
         if q.lowercased().hasPrefix("http://") || q.lowercased().hasPrefix("https://") {
             return
         }
@@ -467,27 +467,27 @@ struct SearchView: View {
     }
 
     private func performSearch(recordHistory: Bool = false) {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = session.query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
 
         if q.lowercased().hasPrefix("http://") || q.lowercased().hasPrefix("https://") {
             container.pendingImportURL = q
-            query = ""
+            session.query = ""
             container.isShowingImportSheet = true
             return
         }
         if recordHistory {
             recordSearchQueryIfNeeded(q)
         }
-        guard scope != .local else { return }
+        guard session.scope != .local else { return }
 
         let token = UUID()
         activeSearchToken = token
-        isSearching = true
-        isLoadingMore = false
-        nextCursor = nil
-        searchError = nil
-        let provider: RemoteMediaProvider = (scope == .soundcloud)
+        session.isSearching = true
+        session.isLoadingMore = false
+        session.nextCursor = nil
+        session.searchError = nil
+        let provider: RemoteMediaProvider = (session.scope == .soundcloud)
             ? ProviderRegistry.shared.soundCloud
             : ProviderRegistry.shared.youtubeMusic
 
@@ -496,28 +496,28 @@ struct SearchView: View {
                 let page = try await provider.searchPage(query: q, cursor: nil)
                 await MainActor.run {
                     guard self.activeSearchToken == token else { return }
-                    self.remoteResults = page.tracks
-                    self.nextCursor = page.nextCursor
-                    self.isSearching = false
+                    self.session.remoteResults = page.tracks
+                    self.session.nextCursor = page.nextCursor
+                    self.session.isSearching = false
                 }
             } catch {
                 await MainActor.run {
                     guard self.activeSearchToken == token else { return }
-                    self.searchError = error.localizedDescription
-                    self.isSearching = false
+                    self.session.searchError = error.localizedDescription
+                    self.session.isSearching = false
                 }
             }
         }
     }
 
     private func loadMoreResults() {
-        guard let cursor = nextCursor, !isLoadingMore, !isSearching, scope != .local else { return }
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let cursor = session.nextCursor, !session.isLoadingMore, !session.isSearching, session.scope != .local else { return }
+        let q = session.query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
 
         let token = activeSearchToken
-        isLoadingMore = true
-        let provider: RemoteMediaProvider = (scope == .soundcloud)
+        session.isLoadingMore = true
+        let provider: RemoteMediaProvider = (session.scope == .soundcloud)
             ? ProviderRegistry.shared.soundCloud
             : ProviderRegistry.shared.youtubeMusic
 
@@ -526,17 +526,17 @@ struct SearchView: View {
                 let page = try await provider.searchPage(query: q, cursor: cursor)
                 await MainActor.run {
                     guard self.activeSearchToken == token else { return }
-                    var seen = Set(self.remoteResults.map(\.id))
+                    var seen = Set(self.session.remoteResults.map(\.id))
                     for item in page.tracks where seen.insert(item.id).inserted {
-                        self.remoteResults.append(item)
+                        self.session.remoteResults.append(item)
                     }
-                    self.nextCursor = page.nextCursor
-                    self.isLoadingMore = false
+                    self.session.nextCursor = page.nextCursor
+                    self.session.isLoadingMore = false
                 }
             } catch {
                 await MainActor.run {
                     guard self.activeSearchToken == token else { return }
-                    self.isLoadingMore = false
+                    self.session.isLoadingMore = false
                 }
             }
         }

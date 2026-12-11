@@ -74,16 +74,7 @@ struct MiniPlayerBar: View {
                 .padding(.vertical, isCompact ? 6 : 8)
 
                 if cfg.miniPlayerShowProgress {
-                    GeometryReader { geo in
-                        let ratio = player.duration > 0 ? min(max(player.currentTime / player.duration, 0), 1) : 0
-                        ZStack(alignment: .leading) {
-                            Rectangle().fill(Color.white.opacity(0.08))
-                            Rectangle()
-                                .fill(theme.accentColor)
-                                .frame(width: geo.size.width * ratio)
-                        }
-                    }
-                    .frame(height: 2)
+                    MiniPlayerProgressBar()
                 }
             }
             .background(.ultraThinMaterial)
@@ -133,5 +124,21 @@ struct MiniPlayerBar: View {
                     }
             )
         }
+    }
+}
+
+private struct MiniPlayerProgressBar: View {
+    @EnvironmentObject private var progressStore: PlaybackProgressStore
+    @EnvironmentObject private var theme: ThemeManager
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            Rectangle()
+                .fill(Color.white.opacity(0.08))
+            Rectangle()
+                .fill(theme.accentColor)
+                .scaleEffect(x: progressStore.progress, y: 1, anchor: .leading)
+        }
+        .frame(height: 2)
     }
 }

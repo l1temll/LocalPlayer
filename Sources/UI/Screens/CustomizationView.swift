@@ -184,6 +184,8 @@ struct CustomizationView: View {
                             }
                         }
 
+                        Toggle("Свайп между вкладками", isOn: $theme.config.tabSwipeEnabled)
+
                         ForEach(Array(theme.config.tabOrder.enumerated()), id: \.element.id) { idx, tab in
                             HStack(spacing: 12) {
                                 Image(systemName: tab.systemImage)

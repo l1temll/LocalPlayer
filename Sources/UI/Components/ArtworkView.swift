@@ -82,10 +82,19 @@ struct ArtworkView: View {
             loadedImage = nil
             return
         }
-        if let rel = track.relativeArtworkPath,
-           let local = StorageManager.shared.loadArtwork(relativePath: rel) {
-            loadedImage = local
-            return
+        if let rel = track.relativeArtworkPath {
+            if let cached = StorageManager.shared.cachedArtwork(relativePath: rel) {
+                loadedImage = cached
+                return
+            }
+            let diskImg = await Task.detached(priority: .utility) {
+                StorageManager.shared.loadArtwork(relativePath: rel)
+            }.value
+            guard !Task.isCancelled else { return }
+            if let diskImg {
+                loadedImage = diskImg
+                return
+            }
         }
         guard let remoteStr = track.artworkRemoteURL,
               let url = URL(string: remoteStr),
@@ -95,7 +104,11 @@ struct ArtworkView: View {
         }
         if let relPath = await ArtworkDownloadCoordinator.shared.fetchAndCache(trackID: track.id, url: url) {
             guard !Task.isCancelled else { return }
-            loadedImage = StorageManager.shared.loadArtwork(relativePath: relPath)
+            let fetchedImg = await Task.detached(priority: .utility) {
+                StorageManager.shared.loadArtwork(relativePath: relPath)
+            }.value
+            guard !Task.isCancelled else { return }
+            loadedImage = fetchedImg
         }
     }
 }
