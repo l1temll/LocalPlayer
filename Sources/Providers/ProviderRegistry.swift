@@ -319,4 +319,132 @@ final class ProviderRegistry: Sendable {
             preferredQuality: preferredQuality
         )
     }
+
+    /// Resolves an alternative playable stream when a SoundCloud track uses DRM (`encrypted-hls`), Opus-only, or fails in AVPlayer:
+    /// 1) tries another unencrypted SoundCloud upload of the same song, 2) falls back to YouTube Music M4A.
+    func resolveAlternativePlaybackAsset(for track: Track, preferredQuality: AudioQualityTier) async -> (asset: PlaybackAsset, sourceLabel: String)? {
+        // 1. Try another unencrypted SoundCloud upload of the same song
+        let scAlternatives = await SoundCloudTrackMatcher.shared.findBestPlayableAlternatives(
+            title: track.title,
+            artist: track.artist,
+            durationSec: track.duration,
+            excludingRemoteID: track.remoteID
+        )
+        for cand in scAlternatives.prefix(3) {
+            if let asset = try? await soundCloud.resolvePlaybackAsset(
+                trackID: cand.remoteID,
+                remoteURL: cand.remoteURL,
+                preferredQuality: preferredQuality
+            ) {
+                return (asset, "SC")
+            }
+        }
+
+        // 2. Fallback to YouTube Music (which probes M4A stream URL before returning)
+        if let ytAsset = await resolveYouTubeFallbackAsset(for: track, preferredQuality: preferredQuality) {
+            return (ytAsset, "YT")
+        }
+        return nil
+    }
+
+    private func resolveYouTubeFallbackAsset(for track: Track, preferredQuality: AudioQualityTier) async -> PlaybackAsset? {
+        func clean(_ raw: String) -> String {
+            var s = raw
+            let patterns = [
+                #"\((?:official|audio|video|music\s*video|lyric\s*video|explicit|remaster[^)]*|feat\.?[^)]*|ft\.?[^)]*|prod\.?[^)]*)\)"#,
+                #"\[(?:official|audio|video|explicit|lyrics|feat\.?[^\]]*|ft\.?[^\]]*|prod\.?[^\]]*)\]"#
+            ]
+            for p in patterns {
+                if let rx = try? NSRegularExpression(pattern: p, options: [.caseInsensitive]) {
+                    s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+                }
+            }
+            return s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        func norm(_ raw: String) -> String {
+            raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+                .lowercased()
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        func tokens(_ raw: String) -> Set<String> {
+            Set(norm(raw).components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count >= 2 })
+        }
+
+        var cleanTitle = clean(track.title)
+        var cleanArtist = clean(track.artist)
+        for sep in [" — ", " – ", " - "] {
+            if let r = cleanTitle.range(of: sep) {
+                let left = String(cleanTitle[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let right = String(cleanTitle[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !left.isEmpty && !right.isEmpty {
+                    if cleanArtist.isEmpty || cleanArtist.lowercased().contains("soundcloud") {
+                        cleanArtist = left
+                    }
+                    cleanTitle = right
+                    break
+                }
+            }
+        }
+        guard !cleanTitle.isEmpty else { return nil }
+
+        let query = cleanArtist.isEmpty ? cleanTitle : "\(cleanArtist) \(cleanTitle)"
+        guard let page = try? await youtubeMusic.searchPage(query: query, cursor: nil), !page.tracks.isEmpty else {
+            return nil
+        }
+
+        let targetTitleToks = tokens(cleanTitle)
+        let targetArtistToks = tokens(cleanArtist)
+        let rawTitleLower = norm(track.title)
+        let junkWords = ["slowed", "reverb", "nightcore", "speed up", "sped up", "8d", "karaoke", "cover", "кавер", "remix", "bass boosted", "type beat"]
+
+        var bestCandidate: RemoteTrack?
+        var bestScore = 0.45
+
+        for cand in page.tracks.prefix(12) {
+            let candLower = norm(cand.title)
+            var isJunk = false
+            for jw in junkWords where candLower.contains(jw) && !rawTitleLower.contains(jw) {
+                isJunk = true
+                break
+            }
+            if isJunk { continue }
+
+            if track.duration > 15 && cand.duration > 15 && abs(cand.duration - track.duration) > 35 {
+                continue
+            }
+
+            let candTitleToks = tokens(clean(cand.title))
+            let candArtistToks = tokens(clean(cand.artist))
+            guard !targetTitleToks.isEmpty, !candTitleToks.isEmpty else { continue }
+
+            let titleRecall = Double(targetTitleToks.intersection(candTitleToks).count) / Double(targetTitleToks.count)
+            guard titleRecall >= 0.50 else { continue }
+            var score = titleRecall * 0.52
+
+            if !targetArtistToks.isEmpty {
+                let pool = candArtistToks.union(candTitleToks)
+                let artistHit = Double(targetArtistToks.intersection(pool).count) / Double(targetArtistToks.count)
+                score += artistHit * 0.28
+            }
+
+            if track.duration > 15 && cand.duration > 15 {
+                let diff = abs(cand.duration - track.duration)
+                if diff <= 5 { score += 0.25 }
+                else if diff <= 15 { score += 0.10 }
+            }
+
+            if score > bestScore {
+                bestScore = score
+                bestCandidate = cand
+            }
+        }
+
+        guard let match = bestCandidate else { return nil }
+        return try? await youtubeMusic.resolvePlaybackAsset(
+            trackID: match.remoteID,
+            remoteURL: match.remoteURL,
+            preferredQuality: preferredQuality
+        )
+    }
 }

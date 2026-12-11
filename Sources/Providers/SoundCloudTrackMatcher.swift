@@ -95,6 +95,36 @@ final class SoundCloudTrackMatcher: Sendable {
         return await findBestMatchWithRetry(for: stub)
     }
 
+    func findBestPlayableAlternatives(
+        title: String,
+        artist: String,
+        durationSec: Double,
+        excludingRemoteID: String
+    ) async -> [RemoteTrack] {
+        let cleanTitle = cleanTitleForMatching(title)
+        let primaryArtist = primaryArtistName(from: artist)
+        guard !cleanTitle.isEmpty else { return [] }
+        let stub = SpotifyTrackStub(spotifyID: nil, title: title, artist: artist, durationSec: durationSec, isLocal: false)
+
+        let query = primaryArtist.isEmpty ? cleanTitle : "\(primaryArtist) \(cleanTitle)"
+        var candidates = (try? await ProviderRegistry.shared.soundCloud.searchCandidates(query: query, limit: 20)) ?? []
+        if candidates.isEmpty, !primaryArtist.isEmpty {
+            candidates = (try? await ProviderRegistry.shared.soundCloud.searchCandidates(query: cleanTitle, limit: 15)) ?? []
+        }
+
+        return candidates
+            .filter { $0.track.remoteID != excludingRemoteID }
+            .compactMap { cand -> (RemoteTrack, Double)? in
+                guard let score = scoreCandidate(cand, stub: stub, cleanStubTitle: cleanTitle),
+                      score >= confidenceThreshold else {
+                    return nil
+                }
+                return (cand.track, score)
+            }
+            .sorted { $0.1 > $1.1 }
+            .map(\.0)
+    }
+
     private func findBestMatchWithRetry(for stub: SpotifyTrackStub) async -> RemoteTrack? {
         if let first = await searchAndScore(for: stub) {
             return first

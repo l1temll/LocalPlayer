@@ -870,6 +870,9 @@ final class DownloadManager: ObservableObject {
                     if track.sourceID == "youtube",
                        let scAsset = await ProviderRegistry.shared.resolveSoundCloudFallbackAsset(for: track, preferredQuality: dlQuality) {
                         asset = scAsset
+                    } else if track.sourceID == "soundcloud",
+                              let alt = await ProviderRegistry.shared.resolveAlternativePlaybackAsset(for: track, preferredQuality: dlQuality) {
+                        asset = alt.asset
                     } else {
                         throw resolveErr
                     }
