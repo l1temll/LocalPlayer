@@ -106,6 +106,8 @@ struct LibraryView: View {
                     ArtistDetailView(group: group)
                 case .albumDetail(let album):
                     AlbumDetailView(album: album)
+                case .manageOffline:
+                    ManageOfflineView()
                 }
             }
             .toolbar {

@@ -69,6 +69,8 @@ struct HomeView: View {
                     ArtistDetailView(group: group)
                 case .albumDetail(let album):
                     AlbumDetailView(album: album)
+                case .manageOffline:
+                    ManageOfflineView()
                 }
             }
             .sheet(isPresented: $showSettingsSheet) {
