@@ -1958,6 +1958,7 @@ final class AudioPlayerManager: ObservableObject {
     private func handlePlaybackFailure(message: String) {
         endResolveBackgroundTask()
         lastError = message
+        isPlaying = false
         consecutiveErrors += 1
 
         if !NetworkMonitor.shared.isConnected || consecutiveErrors >= 3 {
@@ -2068,16 +2069,18 @@ final class AudioPlayerManager: ObservableObject {
     private func attachItemObservers(to item: AVPlayerItem) {
         itemStatusObserver = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
             let st = observedItem.status
-            let errMsg = observedItem.error?.localizedDescription
+            let itemErr = observedItem.error
             Task { @MainActor [weak self] in
-                guard let self = self, !self.isUsingEffectsEngine else { return }
+                guard let self = self,
+                      !self.isUsingEffectsEngine,
+                      self.activePlayer.currentItem === observedItem else { return }
                 if st == .failed {
                     self.isLoadingStream = false
                     if self.recoverFromBrokenOfflineTrackIfNeeded() {
                         return
                     }
-                    if !self.trySoundCloudFallbackAfterItemFailure() {
-                        self.handlePlaybackFailure(message: errMsg ?? "Не удалось загрузить аудиопоток")
+                    if !self.trySoundCloudFallbackAfterItemFailure(failedError: itemErr) {
+                        self.handlePlaybackFailure(message: self.humanReadableItemError(itemErr, fallback: "Не удалось загрузить аудиопоток"))
                     }
                 } else if st == .readyToPlay {
                     self.lastError = nil
@@ -2094,9 +2097,13 @@ final class AudioPlayerManager: ObservableObject {
             forName: .AVPlayerItemDidPlayToEndTime,
             object: item,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self, weak item] _ in
             Task { @MainActor [weak self] in
-                guard let self = self, !self.isUsingEffectsEngine, !self.isCrossfading else { return }
+                guard let self = self,
+                      let item = item,
+                      !self.isUsingEffectsEngine,
+                      !self.isCrossfading,
+                      self.activePlayer.currentItem === item else { return }
                 self.consecutiveErrors = 0
                 self.nextTrack(userInitiated: false)
             }
@@ -2106,15 +2113,18 @@ final class AudioPlayerManager: ObservableObject {
             forName: .AVPlayerItemFailedToPlayToEndTime,
             object: item,
             queue: .main
-        ) { [weak self] notif in
+        ) { [weak self, weak item] notif in
             let err = notif.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
             Task { @MainActor [weak self] in
-                guard let self = self, !self.isUsingEffectsEngine else { return }
+                guard let self = self,
+                      let item = item,
+                      !self.isUsingEffectsEngine,
+                      self.activePlayer.currentItem === item else { return }
                 if self.recoverFromBrokenOfflineTrackIfNeeded() {
                     return
                 }
-                if !self.trySoundCloudFallbackAfterItemFailure() {
-                    self.handlePlaybackFailure(message: err?.localizedDescription ?? "Ошибка воспроизведения")
+                if !self.trySoundCloudFallbackAfterItemFailure(failedError: err) {
+                    self.handlePlaybackFailure(message: self.humanReadableItemError(err, fallback: "Ошибка воспроизведения"))
                 }
             }
         }
@@ -2161,18 +2171,72 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
-    private func trySoundCloudFallbackAfterItemFailure() -> Bool {
-        guard let track = currentTrack,
-              track.sourceID == "youtube",
-              NetworkMonitor.shared.isConnected else {
+    private func humanReadableItemError(_ error: Error?, fallback: String) -> String {
+        guard let error = error else { return fallback }
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorUnsupportedURL {
+            return "Формат потока SoundCloud не поддерживается iOS (DRM)"
+        }
+        return error.localizedDescription
+    }
+
+    private func trySoundCloudFallbackAfterItemFailure(failedError: Error? = nil) -> Bool {
+        guard let track = currentTrack, NetworkMonitor.shared.isConnected else {
+            return false
+        }
+
+        let streamTier = ProviderRegistry.shared.audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi)
+        let gen = queueGeneration
+
+        if track.sourceID == "soundcloud" && playbackBadge.contains("HLS") {
+            let attemptKey = "\(queueGeneration.uuidString)::\(track.id)::sc_nonhls"
+            guard !scFallbackStreamAttemptedKeys.contains(attemptKey) else { return false }
+            scFallbackStreamAttemptedKeys.insert(attemptKey)
+
+            isLoadingStream = true
+            playbackBadge = "Подбор альтернативного потока SC..."
+
+            loadTask?.cancel()
+            loadTask = Task.detached(priority: .utility) { [weak self] in
+                let sc = await ProviderRegistry.shared.soundCloud.resolveFallbackNonHLSAACAsset(
+                    trackID: track.remoteID,
+                    preferredQuality: streamTier
+                )
+                await MainActor.run { [weak self] in
+                    guard let self = self, self.queueGeneration == gen, self.currentTrack?.id == track.id else { return }
+                    self.isLoadingStream = false
+                    guard let sc else {
+                        self.handlePlaybackFailure(
+                            message: self.humanReadableItemError(failedError, fallback: "Поток SoundCloud недоступен")
+                        )
+                        return
+                    }
+                    let kbpsSuffix = sc.bitrateKbps.map { " \($0)k" } ?? ""
+                    let peak = streamTier.preferredPeakBitRate
+                    switch sc.kind {
+                    case .remoteDirect(let url, let headers, let fmt):
+                        self.playbackBadge = "Поток • SC \(fmt)\(kbpsSuffix)"
+                        let avAsset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+                        self.attachAndPlay(asset: avAsset, track: track, autoPlay: true, preferredPeakBitRate: peak)
+                    case .remoteHLS(let url, let headers, _):
+                        self.playbackBadge = "Поток • SC HLS\(kbpsSuffix)"
+                        let avAsset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+                        self.attachAndPlay(asset: avAsset, track: track, autoPlay: true, preferredPeakBitRate: peak)
+                    default:
+                        self.handlePlaybackFailure(message: "Ошибка потока")
+                    }
+                }
+            }
+            return true
+        }
+
+        guard track.sourceID == "youtube" else {
             return false
         }
         let attemptKey = "\(queueGeneration.uuidString)::\(track.id)"
         guard !scFallbackStreamAttemptedKeys.contains(attemptKey) else { return false }
         scFallbackStreamAttemptedKeys.insert(attemptKey)
 
-        let streamTier = ProviderRegistry.shared.audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi)
-        let gen = queueGeneration
         isLoadingStream = true
         playbackBadge = "Переключение на SoundCloud..."
 

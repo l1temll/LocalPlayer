@@ -445,6 +445,29 @@ final class SoundCloudProvider: RemoteMediaProvider {
     }
 
     func resolvePlaybackAsset(trackID: String, remoteURL: URL?, preferredQuality: AudioQualityTier) async throws -> PlaybackAsset {
+        try await resolvePlaybackAsset(
+            trackID: trackID,
+            remoteURL: remoteURL,
+            preferredQuality: preferredQuality,
+            avoidHLSAAC: false
+        )
+    }
+
+    func resolveFallbackNonHLSAACAsset(trackID: String, preferredQuality: AudioQualityTier) async -> PlaybackAsset? {
+        try? await resolvePlaybackAsset(
+            trackID: trackID,
+            remoteURL: nil,
+            preferredQuality: preferredQuality,
+            avoidHLSAAC: true
+        )
+    }
+
+    private func resolvePlaybackAsset(
+        trackID: String,
+        remoteURL: URL?,
+        preferredQuality: AudioQualityTier,
+        avoidHLSAAC: Bool
+    ) async throws -> PlaybackAsset {
         let data = try await apiGet(path: "/tracks/\(trackID)")
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let media = json["media"] as? [String: Any],
@@ -487,10 +510,19 @@ final class SoundCloudProvider: RemoteMediaProvider {
             if mime.contains("opus") || mime.contains("ogg") || preset.contains("opus") {
                 return -500
             }
+            // Encrypted SoundCloud HLS (ctr-encrypted-hls / cbc-encrypted-hls / encrypted-hls) uses custom/DRM keys
+            // that fail in AVPlayer with NSURLErrorUnsupportedURL (-1002).
+            if proto.contains("encrypted") {
+                return -500
+            }
             let isAAC = mime.contains("mp4") || mime.contains("aac") || preset.contains("aac")
             let isMP3 = mime.contains("mpeg") || preset.contains("mp3")
             let isABR = mime.contains("mpegurl") || preset.contains("abr")
             guard isAAC || isMP3 || isABR else { return -500 }
+
+            if avoidHLSAAC && !(proto == "progressive" || isMP3) {
+                return -500
+            }
 
             let kbps = inferredBitrateKbps(t)
             var s = 0
@@ -534,6 +566,13 @@ final class SoundCloudProvider: RemoteMediaProvider {
             .sorted { score($0) > score($1) }
 
         guard !compatible.isEmpty else {
+            let hasEncryptedOnly = fullTranscodings.contains {
+                let p = ((($0["format"] as? [String: Any])?["protocol"] as? String) ?? "").lowercased()
+                return p.contains("encrypted")
+            }
+            if hasEncryptedOnly {
+                throw ProviderError.streamUnavailable("Трек SoundCloud защищён DRM (encrypted-hls)")
+            }
             throw ProviderError.streamUnavailable("Трек доступен только в неподдерживаемом iOS формате (Opus/OGG)")
         }
 
@@ -553,7 +592,9 @@ final class SoundCloudProvider: RemoteMediaProvider {
                 let streamData = try await authorizedGet(baseURL: resolveURL, extraQueryItems: extraItems)
                 guard let streamJSON = try JSONSerialization.jsonObject(with: streamData) as? [String: Any],
                       let finalURLString = streamJSON["url"] as? String,
-                      let finalURL = URL(string: finalURLString) else {
+                      let finalURL = URL(string: finalURLString),
+                      let scheme = finalURL.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https" else {
                     continue
                 }
 
@@ -695,6 +736,10 @@ final class SoundCloudProvider: RemoteMediaProvider {
             hasCompatible = transcodings.contains { t in
                 if (t["snipped"] as? Bool) == true { return false }
                 let format = t["format"] as? [String: Any]
+                let proto = ((format?["protocol"] as? String) ?? "").lowercased()
+                if proto.contains("encrypted") {
+                    return false
+                }
                 let mime = ((format?["mime_type"] as? String) ?? "").lowercased()
                 let preset = ((t["preset"] as? String) ?? "").lowercased()
                 if mime.contains("opus") || mime.contains("ogg") || preset.contains("opus") {
