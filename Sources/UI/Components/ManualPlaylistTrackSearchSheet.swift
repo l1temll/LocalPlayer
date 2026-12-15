@@ -28,13 +28,13 @@ private final class TrackPreviewPlayerController: ObservableObject {
         let sourceID = remote.sourceID
         let remoteID = remote.remoteID
         let remoteURL = remote.remoteURL
+        let tier = ProviderRegistry.shared.audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi)
 
         resolveTask = Task.detached(priority: .utility) { [weak self] in
             guard let provider = ProviderRegistry.shared.provider(for: sourceID) else {
                 await MainActor.run { [weak self] in self?.loadingID = nil }
                 return
             }
-            let tier = ProviderRegistry.shared.audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi)
             let asset = try? await provider.resolvePlaybackAsset(trackID: remoteID, remoteURL: remoteURL, preferredQuality: tier)
             guard !Task.isCancelled else { return }
 
