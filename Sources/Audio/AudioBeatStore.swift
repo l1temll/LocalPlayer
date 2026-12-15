@@ -32,7 +32,7 @@ final class AudioBeatStore: ObservableObject {
 
     nonisolated func canDispatchAudioTapSample(now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
         lastDispatchLock.withLock { last in
-            guard now - last >= 0.030 else { return false }
+            guard now - last >= 0.040 else { return false }
             last = now
             return true
         }
@@ -101,7 +101,7 @@ final class AudioBeatStore: ObservableObject {
         envelopeTask = Task { [weak self] in
             var phase: Double = Double.random(in: 0...(.pi * 2))
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 28_000_000) // ~35 Hz
+                try? await Task.sleep(nanoseconds: 42_000_000) // ~24 Hz
                 guard !Task.isCancelled, let self = self else { return }
                 guard self.isPlaying && self.isNowPlayingVisible && self.isSceneActive else {
                     self.decayToZero()

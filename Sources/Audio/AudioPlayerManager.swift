@@ -1721,9 +1721,12 @@ final class AudioPlayerManager: ObservableObject {
     private func applyCachedArtworkInBackground(_ img: UIImage, for trackID: String) {
         let fallback = ThemeManager.shared.accentColor
         self.currentArtworkImage = img
+        if let cachedColors = ArtworkColorExtractor.cachedColors(for: trackID) {
+            self.artworkColors = cachedColors
+        }
 
         Task.detached(priority: .utility) { [weak self] in
-            let extracted = ArtworkColorExtractor.extractColors(from: img, fallbackAccent: fallback)
+            let extracted = ArtworkColorExtractor.extractColors(from: img, trackID: trackID, fallbackAccent: fallback)
             let mediaArtwork = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
             await MainActor.run { [weak self] in
                 guard let self = self, self.currentTrack?.id == trackID else { return }
@@ -1747,7 +1750,7 @@ final class AudioPlayerManager: ObservableObject {
 
         self.currentArtworkImage = nil
         self.cachedNowPlayingArtwork = nil
-        self.artworkColors = [fallback.opacity(0.45), Color(white: 0.08)]
+        self.artworkColors = ArtworkColorExtractor.cachedColors(for: trackID) ?? [Color(red: 0.18, green: 0.18, blue: 0.24), Color(white: 0.08)]
 
         let isConnected = NetworkMonitor.shared.isConnected
         Task.detached(priority: .utility) { [weak self] in
@@ -1763,7 +1766,7 @@ final class AudioPlayerManager: ObservableObject {
                 }
             }
             guard let img = resolvedImg else { return }
-            let extracted = ArtworkColorExtractor.extractColors(from: img, fallbackAccent: fallback)
+            let extracted = ArtworkColorExtractor.extractColors(from: img, trackID: trackID, fallbackAccent: fallback)
             let mediaArtwork = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
             await MainActor.run { [weak self] in
                 guard let self = self, self.currentTrack?.id == trackID else { return }

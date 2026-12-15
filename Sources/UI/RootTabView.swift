@@ -154,9 +154,89 @@ struct RootTabView: View {
 
     var body: some View {
         let tabs = theme.visibleTabs
+
+        Group {
+            if #available(iOS 26.0, *) {
+                nativeLiquidGlassRoot(tabs: tabs)
+            } else {
+                legacyRoot(tabs: tabs)
+            }
+        }
+        .animation(theme.springAnimation, value: player.currentTrack?.id)
+        .animation(theme.springAnimation, value: container.toastMessage)
+        .environmentObject(navRouter)
+        .onAppear {
+            visitedTabs.insert(container.selectedTab)
+        }
+        .onChange(of: container.selectedTab) { _, newTab in
+            visitedTabs.insert(newTab)
+            theme.triggerHaptic(.light)
+        }
+        .onChange(of: navRouter.pendingArtistRoute) { _, targetGroup in
+            guard let targetGroup else { return }
+            let tab = container.selectedTab
+            visitedTabs.insert(tab)
+            var currentPath = tabPaths[tab] ?? NavigationPath()
+            currentPath.append(AppNavRoute.artistDetail(targetGroup))
+            tabPaths[tab] = currentPath
+            navRouter.consumeArtistRoute()
+        }
+        .onChange(of: theme.visibleTabs) { _, newTabs in
+            if !newTabs.contains(container.selectedTab), let first = newTabs.first {
+                container.selectedTab = first
+            }
+        }
+        .sheet(isPresented: $container.isShowingNowPlaying) {
+            NowPlayingView()
+                .environmentObject(navRouter)
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $container.isShowingImportSheet) {
+            ImportPlaylistSheet()
+        }
+        .sheet(isPresented: $container.isShowingCustomization) {
+            CustomizationView()
+        }
+        .sheet(item: $container.inspectingTrack) { track in
+            TrackInspectorSheet(track: track)
+        }
+        .sheet(item: $container.addToPlaylistTrack) { track in
+            AddToPlaylistSheet(track: track)
+        }
+    }
+
+    @available(iOS 26.0, *)
+    @ViewBuilder
+    private func nativeLiquidGlassRoot(tabs: [AppTabID]) -> some View {
+        ZStack(alignment: .bottom) {
+            TabView(selection: $container.selectedTab) {
+                ForEach(tabs) { tab in
+                    Tab(tab.rawValue, systemImage: tab.systemImage, value: tab) {
+                        tabDestination(for: tab)
+                    }
+                    .badge(tab == .downloads ? pendingDownloadsCount : 0)
+                }
+            }
+            .tabViewBottomAccessory {
+                if hasCurrentTrack {
+                    MiniPlayerBar(isSystemAccessory: true)
+                }
+            }
+            .environment(\.bottomScrollClearance, 0)
+
+            if let toast = container.toastMessage {
+                toastPill(toast)
+                    .padding(.bottom, hasCurrentTrack ? 124 : 74)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .zIndex(100)
+            }
+        }
+    }
+
+    private func legacyRoot(tabs: [AppTabID]) -> some View {
         let isFloatingBar = (theme.config.tabBarStyle == .floatingPill)
 
-        ZStack(alignment: .bottom) {
+        return ZStack(alignment: .bottom) {
             theme.backgroundColor.ignoresSafeArea()
 
             ZStack {
@@ -246,47 +326,6 @@ struct RootTabView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .zIndex(100)
             }
-        }
-        .animation(theme.springAnimation, value: player.currentTrack?.id)
-        .animation(theme.springAnimation, value: container.toastMessage)
-        .environmentObject(navRouter)
-        .onAppear {
-            visitedTabs.insert(container.selectedTab)
-        }
-        .onChange(of: container.selectedTab) { _, newTab in
-            visitedTabs.insert(newTab)
-            theme.triggerHaptic(.light)
-        }
-        .onChange(of: navRouter.pendingArtistRoute) { _, targetGroup in
-            guard let targetGroup else { return }
-            let tab = container.selectedTab
-            visitedTabs.insert(tab)
-            var currentPath = tabPaths[tab] ?? NavigationPath()
-            currentPath.append(AppNavRoute.artistDetail(targetGroup))
-            tabPaths[tab] = currentPath
-            navRouter.consumeArtistRoute()
-        }
-        .onChange(of: theme.visibleTabs) { _, newTabs in
-            if !newTabs.contains(container.selectedTab), let first = newTabs.first {
-                container.selectedTab = first
-            }
-        }
-        .sheet(isPresented: $container.isShowingNowPlaying) {
-            NowPlayingView()
-                .environmentObject(navRouter)
-                .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $container.isShowingImportSheet) {
-            ImportPlaylistSheet()
-        }
-        .sheet(isPresented: $container.isShowingCustomization) {
-            CustomizationView()
-        }
-        .sheet(item: $container.inspectingTrack) { track in
-            TrackInspectorSheet(track: track)
-        }
-        .sheet(item: $container.addToPlaylistTrack) { track in
-            AddToPlaylistSheet(track: track)
         }
     }
 

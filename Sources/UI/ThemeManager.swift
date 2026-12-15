@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import Combine
+import os
 
 // MARK: - Customization Enums
 
@@ -299,7 +300,7 @@ struct ThemeConfig: Codable, Equatable {
             cfg.trackArtworkRadius = 10
             cfg.nowPlayingArtworkRadius = 20
             cfg.nowPlayingBackground = .dynamicCoverMesh
-            cfg.nowPlayingGlowMode = .themeAccent
+            cfg.nowPlayingGlowMode = .artworkColors
             cfg.miniPlayerStyle = .appleFloating
             cfg.tabBarStyle = .floatingPill
             cfg.fontDesign = .sfPro
@@ -340,6 +341,7 @@ final class ThemeManager: ObservableObject {
 
     private let storageKey = "lp_theme_config_v2"
     private let v5MigrationKey = "lp_theme_v5_liquid_glass_migrated"
+    private let v5CoverGlowMigrationKey = "lp_theme_v5_cover_glow_default_v1"
 
     private init() {
         if let data = UserDefaults.standard.data(forKey: storageKey),
@@ -355,9 +357,14 @@ final class ThemeManager: ObservableObject {
                     decoded = ThemeConfig.preset(.liquidGlass)
                 }
             }
+            if !UserDefaults.standard.bool(forKey: v5CoverGlowMigrationKey) {
+                UserDefaults.standard.set(true, forKey: v5CoverGlowMigrationKey)
+                decoded.nowPlayingGlowMode = .artworkColors
+            }
             self.config = decoded
         } else {
             UserDefaults.standard.set(true, forKey: v5MigrationKey)
+            UserDefaults.standard.set(true, forKey: v5CoverGlowMigrationKey)
             self.config = ThemeConfig.preset(.liquidGlass)
         }
     }
@@ -540,15 +547,32 @@ extension Color {
     }
 }
 
-// MARK: - Dominant Artwork Color Extractor (non-isolated, actor-safe)
+// MARK: - Dominant Artwork Color Extractor (non-isolated, actor-safe, cached by trackID)
 
 enum ArtworkColorExtractor {
-    static func extractColors(from image: UIImage?, fallbackAccent: Color) -> [Color] {
-        guard let cgImage = image?.cgImage else {
-            return [fallbackAccent.opacity(0.55), Color(red: 0.14, green: 0.06, blue: 0.12)]
+    private static let cacheLock = OSAllocatedUnfairLock<[String: [Color]]>(initialState: [:])
+
+    static func cachedColors(for trackID: String) -> [Color]? {
+        cacheLock.withLock { $0[trackID] }
+    }
+
+    static func extractColors(from image: UIImage?, trackID: String? = nil, fallbackAccent: Color) -> [Color] {
+        if let trackID, let cached = cacheLock.withLock({ $0[trackID] }) {
+            return cached
         }
-        let width = 8
-        let height = 8
+
+        let neutralSlate = [
+            Color(red: 0.25, green: 0.24, blue: 0.30),
+            Color(red: 0.15, green: 0.15, blue: 0.19),
+            Color(red: 0.09, green: 0.09, blue: 0.12)
+        ]
+
+        guard let cgImage = image?.cgImage else {
+            return [fallbackAccent.opacity(0.45), Color(red: 0.12, green: 0.10, blue: 0.16)]
+        }
+
+        let width = 12
+        let height = 12
         let bytesPerPixel = 4
         let bytesPerRow = bytesPerPixel * width
         var rawData = [UInt8](repeating: 0, count: height * bytesPerRow)
@@ -562,12 +586,15 @@ enum ArtworkColorExtractor {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
-            return [fallbackAccent.opacity(0.5), Color(white: 0.12)]
+            return neutralSlate
         }
 
         context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
 
-        var samples: [(r: Double, g: Double, b: Double, sat: Double)] = []
+        var colorfulSamples: [(r: Double, g: Double, b: Double, sat: Double, lum: Double)] = []
+        var totalLum: Double = 0
+        var pixelCount = 0
+
         for idx in stride(from: 0, to: rawData.count, by: 4) {
             let r = Double(rawData[idx]) / 255.0
             let g = Double(rawData[idx + 1]) / 255.0
@@ -575,21 +602,75 @@ enum ArtworkColorExtractor {
             let maxC = max(r, max(g, b))
             let minC = min(r, min(g, b))
             let sat = maxC > 0 ? (maxC - minC) / maxC : 0
-            if maxC > 0.14 && minC < 0.88 {
-                samples.append((r, g, b, sat))
+            let lum = 0.299 * r + 0.587 * g + 0.114 * b
+            totalLum += lum
+            pixelCount += 1
+
+            if maxC > 0.10 && minC < 0.90 && sat >= 0.14 {
+                colorfulSamples.append((r, g, b, sat, lum))
             }
         }
 
-        guard !samples.isEmpty else {
-            return [fallbackAccent.opacity(0.45), Color(white: 0.12)]
+        let result: [Color]
+        if colorfulSamples.count >= 3 {
+            let sorted = colorfulSamples.sorted { ($0.sat * (0.4 + 0.6 * $0.lum)) > ($1.sat * (0.4 + 0.6 * $1.lum)) }
+            let primary = normalizeGlowRGB(sorted[0], targetMin: 0.28, targetMax: 0.72)
+            let secondaryRaw = sorted[min(sorted.count / 3, sorted.count - 1)]
+            let secondary = normalizeGlowRGB(secondaryRaw, targetMin: 0.20, targetMax: 0.58)
+            let tertiaryRaw = sorted[min((sorted.count * 2) / 3, sorted.count - 1)]
+            let tertiary = normalizeGlowRGB(tertiaryRaw, targetMin: 0.14, targetMax: 0.44)
+            result = [primary, secondary, tertiary]
+        } else {
+            // Bright/white/grayscale cover art -> calm, refined neutral slate glow without glare
+            let avgLum = pixelCount > 0 ? totalLum / Double(pixelCount) : 0.5
+            if avgLum > 0.68 {
+                result = neutralSlate
+            } else {
+                result = [
+                    Color(red: 0.20, green: 0.20, blue: 0.26),
+                    Color(red: 0.12, green: 0.12, blue: 0.16),
+                    Color(red: 0.07, green: 0.07, blue: 0.10)
+                ]
+            }
         }
 
-        let sorted = samples.sorted { $0.sat > $1.sat }
-        let c1 = sorted[0]
-        let c2 = sorted[min(sorted.count / 2, sorted.count - 1)]
-        return [
-            Color(red: c1.r * 0.85, green: c1.g * 0.85, blue: c1.b * 0.85),
-            Color(red: c2.r * 0.65, green: c2.g * 0.65, blue: c2.b * 0.65)
-        ]
+        if let trackID {
+            cacheLock.withLock { cache in
+                if cache.count >= 80 {
+                    cache.removeAll(keepingCapacity: true)
+                }
+                cache[trackID] = result
+            }
+        }
+        return result
+    }
+
+    private static func normalizeGlowRGB(
+        _ sample: (r: Double, g: Double, b: Double, sat: Double, lum: Double),
+        targetMin: Double,
+        targetMax: Double
+    ) -> Color {
+        let avg = (sample.r + sample.g + sample.b) / 3.0
+        // Slight saturation boost while clamping luminance to prevent over-exposure on OLED
+        let satBoost = 1.15
+        let rBoost = avg + (sample.r - avg) * satBoost
+        let gBoost = avg + (sample.g - avg) * satBoost
+        let bBoost = avg + (sample.b - avg) * satBoost
+
+        let maxChannel = max(rBoost, max(gBoost, bBoost), 0.001)
+        let scale: Double
+        if maxChannel > targetMax {
+            scale = targetMax / maxChannel
+        } else if maxChannel < targetMin {
+            scale = targetMin / maxChannel
+        } else {
+            scale = 1.0
+        }
+
+        return Color(
+            red: min(max(rBoost * scale, 0), 1),
+            green: min(max(gBoost * scale, 0), 1),
+            blue: min(max(bBoost * scale, 0), 1)
+        )
     }
 }

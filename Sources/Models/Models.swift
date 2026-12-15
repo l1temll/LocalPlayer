@@ -292,14 +292,14 @@ struct Track: Identifiable, Hashable, Codable, Sendable {
         if let c = canonicalArtist?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
             return c
         }
-        return artist
+        return ArtistResolver.resolve(title: title, uploader: artist, publisherArtist: nil).canonicalArtist
     }
 
     var displayTitle: String {
         if let c = cleanTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
             return c
         }
-        return title
+        return ArtistResolver.resolve(title: title, uploader: artist, publisherArtist: nil).cleanTitle
     }
 
     var effectiveArtistKey: String {

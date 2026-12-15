@@ -588,7 +588,8 @@ struct NowPlayingView: View {
     @ViewBuilder
     private func backdropLayer(size: CGSize) -> some View {
         let glowColors = activeGlowColors
-        let topTint = (glowColors.first ?? theme.accentColor).opacity(0.18)
+        let topTint = (glowColors.first ?? theme.accentColor).opacity(0.24)
+        let secondaryTint = (glowColors.count > 1 ? glowColors[1] : topTint).opacity(0.14)
 
         switch cfg.nowPlayingBackground {
         case .pureOLED:
@@ -603,11 +604,14 @@ struct NowPlayingView: View {
                         .scaledToFill()
                         .frame(width: size.width, height: size.height)
                         .clipped()
-                        .blur(radius: 64)
-                        .opacity(0.32)
+                        .opacity(0.14)
                 }
-                RadialGradient(colors: [topTint, .clear], center: .top, startRadius: 10, endRadius: 360)
-                Color.black.opacity(0.55)
+                RadialGradient(colors: [topTint, secondaryTint, .clear], center: .top, startRadius: 10, endRadius: 420)
+                LinearGradient(
+                    colors: [Color.black.opacity(0.35), Color.black.opacity(0.86)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
             }
             .frame(width: size.width, height: size.height)
             .clipped()
@@ -616,11 +620,11 @@ struct NowPlayingView: View {
         case .dynamicCoverMesh, .pulsingEqualizer, .accentGlow:
             ZStack {
                 Color(red: 0.02, green: 0.02, blue: 0.03)
-                RadialGradient(
-                    colors: [topTint, topTint.opacity(0.35), .clear],
-                    center: .top,
-                    startRadius: 10,
-                    endRadius: 380
+                EllipticalGradient(
+                    colors: [topTint, secondaryTint, .clear],
+                    center: UnitPoint(x: 0.5, y: 0.14),
+                    startRadiusFraction: 0.04,
+                    endRadiusFraction: 0.72
                 )
             }
             .animation(.easeInOut(duration: 0.5), value: player.currentTrack?.id)
@@ -636,7 +640,7 @@ struct NowPlayingView: View {
         let glowColors = activeGlowColors
 
         ZStack {
-            BeatReactiveCoverGlowView(
+            CoverBeatGlowView(
                 colors: glowColors,
                 size: size,
                 isPlaying: player.isPlaying,
@@ -687,9 +691,9 @@ struct NowPlayingView: View {
     }
 }
 
-// MARK: - Isolated Beat-Reactive Glow Behind Artwork (Observes AudioBeatStore Only)
+// MARK: - Isolated Beat-Reactive Glow Behind Artwork (Pure RadialGradient, Zero Blur, Observes AudioBeatStore Only)
 
-private struct BeatReactiveCoverGlowView: View {
+private struct CoverBeatGlowView: View {
     @ObservedObject private var beatStore = AudioBeatStore.shared
 
     let colors: [Color]
@@ -698,30 +702,34 @@ private struct BeatReactiveCoverGlowView: View {
     let trackID: String
 
     var body: some View {
-        let c1 = colors.first ?? Color.purple
-        let c2 = colors.count > 1 ? colors[1] : c1.opacity(0.7)
+        let c1 = colors.first ?? Color(red: 0.25, green: 0.24, blue: 0.30)
+        let c2 = colors.count > 1 ? colors[1] : c1.opacity(0.62)
+        let c3 = colors.count > 2 ? colors[2] : c2.opacity(0.30)
         let intensity = isPlaying ? beatStore.beatIntensity : 0
         let pulseScale: CGFloat = 1.0 + intensity * 0.12
-        let pulseOpacity: Double = isPlaying ? (0.42 + Double(intensity) * 0.40) : 0.20
+        let pulseOpacity: Double = isPlaying ? (0.44 + Double(intensity) * 0.36) : 0.24
 
-        ZStack {
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [c1.opacity(0.85), c2.opacity(0.42), .clear],
-                        center: .center,
-                        startRadius: size * 0.18,
-                        endRadius: size * 0.78
-                    )
+        Circle()
+            .fill(
+                RadialGradient(
+                    stops: [
+                        .init(color: c1.opacity(0.86), location: 0.0),
+                        .init(color: c2.opacity(0.56), location: 0.38),
+                        .init(color: c3.opacity(0.24), location: 0.68),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    center: .center,
+                    startRadius: size * 0.14,
+                    endRadius: size * 0.84
                 )
-                .frame(width: size * 1.42, height: size * 1.42)
-                .blur(radius: 36)
-        }
-        .scaleEffect(pulseScale)
-        .opacity(pulseOpacity)
-        .animation(.easeOut(duration: 0.42), value: isPlaying)
-        .animation(.easeInOut(duration: 0.50), value: trackID)
-        .allowsHitTesting(false)
+            )
+            .frame(width: size * 1.66, height: size * 1.66)
+            .scaleEffect(pulseScale)
+            .opacity(pulseOpacity)
+            .animation(.easeOut(duration: 0.14), value: beatStore.beatIntensity)
+            .animation(.easeOut(duration: 0.42), value: isPlaying)
+            .animation(.easeInOut(duration: 0.50), value: trackID)
+            .allowsHitTesting(false)
     }
 }
 
@@ -1059,7 +1067,7 @@ private struct NowPlayingLyricsStageView: View {
     }
 }
 
-// MARK: - Smooth TimelineView Vinyl Disc (freezes cleanly on pause, never stacks animations)
+// MARK: - Pure GPU Vinyl Disc (CoreAnimation repeatForever, zero CPU frame wakeups)
 
 private struct VinylDiscStageView: View {
     @Environment(\.scenePhase) private var scenePhase
@@ -1067,32 +1075,29 @@ private struct VinylDiscStageView: View {
     let size: CGFloat
     let isPlaying: Bool
 
-    @State private var accumulatedAngle: Double = 0
-    @State private var lastTick: Date?
+    @State private var isSpinning = false
 
     private var shouldSpin: Bool {
         isPlaying && scenePhase == .active
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldSpin)) { timeline in
-            discBody
-                .rotationEffect(.degrees(accumulatedAngle))
-                .onChange(of: timeline.date) { _, newDate in
-                    if let prev = lastTick, shouldSpin {
-                        let dt = newDate.timeIntervalSince(prev)
-                        if dt > 0 && dt < 0.5 {
-                            accumulatedAngle = (accumulatedAngle + dt * 26.0).truncatingRemainder(dividingBy: 360.0)
-                        }
-                    }
-                    lastTick = newDate
-                }
-        }
-        .onAppear {
-            lastTick = shouldSpin ? Date() : nil
-        }
-        .onChange(of: shouldSpin) { _, active in
-            lastTick = active ? Date() : nil
+        discBody
+            .rotationEffect(.degrees(isSpinning ? 360 : 0))
+            .onAppear { syncSpin(shouldSpin) }
+            .onChange(of: shouldSpin) { _, active in syncSpin(active) }
+    }
+
+    private func syncSpin(_ active: Bool) {
+        if active {
+            isSpinning = false
+            withAnimation(.linear(duration: 14).repeatForever(autoreverses: false)) {
+                isSpinning = true
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.22)) {
+                isSpinning = false
+            }
         }
     }
 

@@ -86,25 +86,25 @@ extension View {
     }
 }
 
-// MARK: - Calm Static OLED Top Ambient Background (60 FPS Safe)
+// MARK: - Calm Static OLED Top Ambient Background (60 FPS Safe, Zero Blur)
 
 struct AmbientTopGlowBackground: View {
     @EnvironmentObject private var theme: ThemeManager
-    var topGlowOpacity: Double = 0.22
+    var topGlowOpacity: Double = 0.28
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
             theme.backgroundColor
 
             RadialGradient(
-                colors: [
-                    theme.accentColor.opacity(topGlowOpacity),
-                    theme.accentColor.opacity(topGlowOpacity * 0.35),
-                    .clear
+                stops: [
+                    .init(color: theme.accentColor.opacity(topGlowOpacity), location: 0.0),
+                    .init(color: Color(red: 0.22, green: 0.11, blue: 0.42).opacity(topGlowOpacity * 0.72), location: 0.42),
+                    .init(color: .clear, location: 1.0)
                 ],
-                center: UnitPoint(x: 0.82, y: 0.06),
+                center: UnitPoint(x: 0.84, y: 0.08),
                 startRadius: 8,
-                endRadius: 340
+                endRadius: 360
             )
             .allowsHitTesting(false)
         }
