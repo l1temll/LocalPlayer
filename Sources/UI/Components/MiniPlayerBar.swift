@@ -15,19 +15,20 @@ struct MiniPlayerBar: View {
     var body: some View {
         if let track = player.currentTrack {
             let isFullWidth = !isSystemAccessory && (cfg.miniPlayerStyle == .dockedFullWidth)
-            let isCompact = isSystemAccessory || (cfg.miniPlayerStyle == .compactPill)
+            let isCompact = !isSystemAccessory && (cfg.miniPlayerStyle == .compactPill)
             let corner: CGFloat = isFullWidth ? 0 : (isCompact ? 26 : 18)
-            let artSize: CGFloat = isSystemAccessory ? 34 : (isCompact ? 36 : 42)
+            let artSize: CGFloat = isSystemAccessory ? 38 : (isCompact ? 36 : 42)
+            let artRadius: CGFloat = isSystemAccessory ? 9 : (isCompact ? 18 : 9)
 
             let coreContent = VStack(spacing: 0) {
-                HStack(spacing: isSystemAccessory ? 10 : 12) {
-                    ArtworkView(track: track, cornerRadius: isSystemAccessory ? 8 : (isCompact ? 18 : 9), size: artSize)
+                HStack(spacing: isSystemAccessory ? 11 : 12) {
+                    ArtworkView(track: track, cornerRadius: artRadius, size: artSize)
                         .id(track.id)
 
-                    VStack(alignment: .leading, spacing: 1.5) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(track.displayTitle)
-                            .font(.system(size: isSystemAccessory ? 13 : (isCompact ? 13 : 14), weight: .semibold))
-                            .foregroundStyle(theme.primaryTextColor)
+                            .font(.system(size: isSystemAccessory ? 14 : (isCompact ? 13 : 14), weight: .semibold))
+                            .foregroundStyle(isSystemAccessory ? Color.white : theme.primaryTextColor)
                             .lineLimit(1)
 
                         HStack(spacing: 5) {
@@ -37,8 +38,8 @@ struct MiniPlayerBar: View {
                                     .frame(width: 5.5, height: 5.5)
                             }
                             Text(player.isLoadingStream ? "Загрузка потока..." : track.displayArtist)
-                                .font(.system(size: isSystemAccessory ? 11.5 : 12))
-                                .foregroundStyle(theme.secondaryTextColor)
+                                .font(.system(size: 12))
+                                .foregroundStyle(isSystemAccessory ? Color.white.opacity(0.62) : theme.secondaryTextColor)
                                 .lineLimit(1)
 
                             MiniEqualizerBarsView(
@@ -55,9 +56,9 @@ struct MiniPlayerBar: View {
                         player.togglePlayPause()
                     } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: isSystemAccessory ? 16 : (isCompact ? 16 : 19), weight: .semibold))
-                            .foregroundStyle(theme.primaryTextColor)
-                            .frame(width: 32, height: 32)
+                            .font(.system(size: isSystemAccessory ? 17 : (isCompact ? 16 : 19), weight: .semibold))
+                            .foregroundStyle(isSystemAccessory ? Color.white : theme.primaryTextColor)
+                            .frame(width: 34, height: 34)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.pressScale)
@@ -67,9 +68,9 @@ struct MiniPlayerBar: View {
                             player.nextTrack(userInitiated: true)
                         } label: {
                             Image(systemName: "forward.fill")
-                                .font(.system(size: isSystemAccessory ? 15 : (isCompact ? 15 : 17), weight: .semibold))
-                                .foregroundStyle(theme.primaryTextColor.opacity(0.9))
-                                .frame(width: 30, height: 32)
+                                .font(.system(size: isSystemAccessory ? 16 : (isCompact ? 15 : 17), weight: .semibold))
+                                .foregroundStyle((isSystemAccessory ? Color.white : theme.primaryTextColor).opacity(0.9))
+                                .frame(width: 32, height: 34)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.pressScale)
@@ -77,16 +78,10 @@ struct MiniPlayerBar: View {
                 }
                 .offset(x: dragOffsetX)
                 .padding(.horizontal, isSystemAccessory ? 14 : (isFullWidth ? 16 : 12))
-                .padding(.vertical, isSystemAccessory ? 6 : (isCompact ? 6 : 8))
+                .padding(.vertical, isSystemAccessory ? 7 : (isCompact ? 6 : 8))
 
                 if cfg.miniPlayerShowProgress && !isSystemAccessory {
                     MiniPlayerProgressBar()
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if cfg.miniPlayerShowProgress && isSystemAccessory {
-                    MiniPlayerProgressBar()
-                        .padding(.horizontal, 18)
                 }
             }
             .contentShape(Rectangle())
@@ -130,7 +125,7 @@ struct MiniPlayerBar: View {
                 coreContent
             } else {
                 coreContent
-                    .liquidGlass(cornerRadius: corner)
+                    .lplayGlassSurface(cornerRadius: corner, useNativeIOS26Glass: false)
                     .shadow(color: Color.black.opacity(0.42), radius: 14, y: 5)
                     .padding(.horizontal, isFullWidth ? 0 : 12)
             }
@@ -163,7 +158,7 @@ private struct MiniGPUBar: View {
 
     var body: some View {
         Capsule()
-            .fill(color.opacity(isAnimating ? 0.92 : 0.45))
+            .fill(color.opacity(isAnimating ? 0.92 : 0.42))
             .frame(width: 2.2, height: 10)
             .scaleEffect(y: isAnimating ? high : low, anchor: .bottom)
             .animation(

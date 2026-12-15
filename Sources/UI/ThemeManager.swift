@@ -291,7 +291,7 @@ struct ThemeConfig: Codable, Equatable {
 
         case .liquidGlass:
             cfg.accentHex = "#9B5CFF"
-            cfg.backgroundHex = "#050508"
+            cfg.backgroundHex = "#06060A"
             cfg.elevatedHex = "#161420"
             cfg.cardStyle = .ultraThinGlass
             cfg.surfaceOpacity = 0.08
@@ -470,11 +470,12 @@ struct AdaptiveCardModifier: ViewModifier {
         case .ultraThinGlass:
             content
                 .modifier(
-                    LiquidGlassModifier(
+                    LplayGlassSurface(
                         shape: shape,
-                        tintColor: Color(white: 0.09).opacity(0.55),
-                        borderTopOpacity: max(0.20, theme.config.borderOpacity),
-                        borderBottomOpacity: 0.04
+                        tintColor: LplayPalette.glassFill,
+                        useNativeIOS26Glass: false,
+                        rimTopOpacity: max(0.24, theme.config.borderOpacity),
+                        rimBottomOpacity: 0.05
                     )
                 )
         case .bordered:
@@ -561,10 +562,11 @@ enum ArtworkColorExtractor {
             return cached
         }
 
+        // Delicate cool silvery-violet halo for bright/white/grayscale covers
         let neutralSlate = [
-            Color(red: 0.25, green: 0.24, blue: 0.30),
-            Color(red: 0.15, green: 0.15, blue: 0.19),
-            Color(red: 0.09, green: 0.09, blue: 0.12)
+            Color(red: 0.25, green: 0.22, blue: 0.36),
+            Color(red: 0.14, green: 0.13, blue: 0.23),
+            Color(red: 0.08, green: 0.08, blue: 0.13)
         ]
 
         guard let cgImage = image?.cgImage else {
