@@ -140,7 +140,7 @@ final class AudioPlayerManager: ObservableObject {
     private var warmingTask: Task<Void, Never>?
     private var consecutiveSkips: Int = 0
     private let maxPrefetchLookahead = 8
-    private let maxPrefetchNetworkWindow = 3
+    private let maxConfirmedPrefetch = 3
     private let maxPreloadedItems = 2
     private let prefetchTTL: TimeInterval = 20 * 60
     private let prefetchResolveTimeout: TimeInterval = 7.0
