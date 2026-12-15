@@ -1138,23 +1138,10 @@ final class DownloadManager: ObservableObject {
 
                 let saved = try StorageManager.shared.saveAudioFile(from: tempURL, preferredExtension: validatedExt)
                 let label = bitrateKbps.map { "\(validatedExt.uppercased()) \($0)k" } ?? validatedExt.uppercased()
-                let fallbackContext = HLSFallbackContext(
-                    track: track,
-                    url: url,
-                    headers: headers,
-                    dlQuality: dlQuality,
-                    kbpsTag: kbpsTag
-                )
                 await MainActor.run {
                     guard let self = self else { return }
                     self.inProcessTasks.removeValue(forKey: trackID)
-                    self.completeDirectDownload(
-                        trackID: trackID,
-                        relativePath: saved.relativePath,
-                        fileSize: saved.fileSize,
-                        format: label,
-                        hlsFallback: fallbackContext
-                    )
+                    self.completeDirectDownload(trackID: trackID, relativePath: saved.relativePath, fileSize: saved.fileSize, format: label)
                 }
             } catch is CancellationError {
                 await MainActor.run {

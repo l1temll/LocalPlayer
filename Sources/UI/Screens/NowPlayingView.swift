@@ -976,96 +976,91 @@ private struct PulsingEqualizerBackdropView: View {
             TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isPlaying)) { timeline in
                 let t = timeline.date.timeIntervalSinceReferenceDate
                 ZStack {
-                    Canvas { context, size in
-                        let w = size.width
-                        let h = size.height
+                    auraCanvas(time: t)
+                        .opacity(isPlaying ? 1.0 : 0.58)
+                        .animation(.easeOut(duration: 0.65), value: isPlaying)
 
-                        let pulse1 = 0.5 + 0.5 * sin(t * 0.85)
-                        let pulse2 = 0.5 + 0.5 * cos(t * 0.62)
-                        let pulse3 = 0.5 + 0.5 * sin(t * 0.47 + 1.2)
-
-                        let c1Center = CGPoint(
-                            x: w * (0.30 + 0.10 * sin(t * 0.42)),
-                            y: h * (0.28 + 0.08 * cos(t * 0.36))
-                        )
-                        let r1 = max(w, h) * (0.52 + 0.10 * pulse1)
-                        context.fill(
-                            Path(ellipseIn: CGRect(x: c1Center.x - r1, y: c1Center.y - r1, width: r1 * 2, height: r1 * 2)),
-                            with: .radialGradient(
-                                Gradient(colors: [primaryColor.opacity(0.55 + 0.15 * pulse1), .clear]),
-                                center: c1Center,
-                                startRadius: 12,
-                                endRadius: r1
-                            )
-                        )
-
-                        let c2Center = CGPoint(
-                            x: w * (0.72 + 0.10 * cos(t * 0.38)),
-                            y: h * (0.68 + 0.08 * sin(t * 0.33))
-                        )
-                        let r2 = max(w, h) * (0.50 + 0.12 * pulse2)
-                        context.fill(
-                            Path(ellipseIn: CGRect(x: c2Center.x - r2, y: c2Center.y - r2, width: r2 * 2, height: r2 * 2)),
-                            with: .radialGradient(
-                                Gradient(colors: [secondaryColor.opacity(0.46 + 0.14 * pulse2), .clear]),
-                                center: c2Center,
-                                startRadius: 12,
-                                endRadius: r2
-                            )
-                        )
-
-                        let c3Center = CGPoint(
-                            x: w * (0.50 + 0.08 * sin(t * 0.29)),
-                            y: h * (0.48 + 0.06 * cos(t * 0.25))
-                        )
-                        let r3 = max(w, h) * (0.42 + 0.08 * pulse3)
-                        context.fill(
-                            Path(ellipseIn: CGRect(x: c3Center.x - r3, y: c3Center.y - r3, width: r3 * 2, height: r3 * 2)),
-                            with: .radialGradient(
-                                Gradient(colors: [tertiaryColor.opacity(0.28 + 0.10 * pulse3), .clear]),
-                                center: c3Center,
-                                startRadius: 10,
-                                endRadius: r3
-                            )
-                        )
-                    }
-                    .opacity(isPlaying ? 1.0 : 0.58)
-                    .animation(.easeOut(duration: 0.65), value: isPlaying)
-
-                    Canvas { context, size in
-                        let barCount = 14
-                        let horizontalInset = size.width * 0.06
-                        let usableWidth = max(size.width - horizontalInset * 2, 1)
-                        let step = usableWidth / CGFloat(barCount)
-                        let barWidth = max(step * 0.56, 8)
-                        let maxBarHeight = size.height * 0.52
-
-                        for i in 0..<barCount {
-                            let fi = Double(i)
-                            let w1 = sin(t * (2.15 + fi * 0.17) + fi * 0.85)
-                            let w2 = sin(t * (3.65 + fi * 0.23) + fi * 1.45) * 0.55
-                            let w3 = cos(t * (1.30 + fi * 0.11) + fi * 2.05) * 0.45
-                            let centerBias = 1.0 - abs((fi / Double(barCount - 1)) - 0.5) * 0.35
-                            let level = max(0.10, min(1.0, (0.44 + (w1 + w2 + w3) * 0.24) * centerBias))
-
-                            let barH = maxBarHeight * CGFloat(level)
-                            let x = horizontalInset + CGFloat(i) * step + (step - barWidth) * 0.5
-                            let y = size.height - barH - size.height * 0.06
-                            let rect = CGRect(x: x, y: y, width: barWidth, height: barH)
-                            let barColor = (i % 3 == 0) ? secondaryColor : primaryColor
-                            let path = RoundedRectangle(cornerRadius: barWidth * 0.5, style: .continuous).path(in: rect)
-                            context.fill(path, with: .color(barColor.opacity(0.32)))
-                        }
-                    }
-                    .blur(radius: 16)
-                    .scaleEffect(y: isPlaying ? 1.0 : 0.22, anchor: .bottom)
-                    .opacity(isPlaying ? 1.0 : 0.24)
-                    .animation(.easeOut(duration: 0.65), value: isPlaying)
+                    barsCanvas(time: t)
+                        .blur(radius: 16)
+                        .scaleEffect(y: isPlaying ? 1.0 : 0.22, anchor: .bottom)
+                        .opacity(isPlaying ? 1.0 : 0.24)
+                        .animation(.easeOut(duration: 0.65), value: isPlaying)
                 }
             }
 
             Color.black.opacity(0.34)
         }
         .clipped()
+    }
+
+    private func auraCanvas(time t: Double) -> some View {
+        Canvas { context, size in
+            let w: CGFloat = size.width
+            let h: CGFloat = size.height
+
+            let pulse1 = 0.5 + 0.5 * sin(t * 0.85)
+            let pulse2 = 0.5 + 0.5 * cos(t * 0.62)
+            let pulse3 = 0.5 + 0.5 * sin(t * 0.47 + 1.2)
+
+            drawGlow(
+                in: &context,
+                color: primaryColor.opacity(0.55 + 0.15 * pulse1),
+                center: CGPoint(x: w * CGFloat(0.30 + 0.10 * sin(t * 0.42)), y: h * CGFloat(0.28 + 0.08 * cos(t * 0.36))),
+                radius: max(w, h) * CGFloat(0.52 + 0.10 * pulse1)
+            )
+            drawGlow(
+                in: &context,
+                color: secondaryColor.opacity(0.46 + 0.14 * pulse2),
+                center: CGPoint(x: w * CGFloat(0.72 + 0.10 * cos(t * 0.38)), y: h * CGFloat(0.68 + 0.08 * sin(t * 0.33))),
+                radius: max(w, h) * CGFloat(0.50 + 0.12 * pulse2)
+            )
+            drawGlow(
+                in: &context,
+                color: tertiaryColor.opacity(0.28 + 0.10 * pulse3),
+                center: CGPoint(x: w * CGFloat(0.50 + 0.08 * sin(t * 0.29)), y: h * CGFloat(0.48 + 0.06 * cos(t * 0.25))),
+                radius: max(w, h) * CGFloat(0.42 + 0.08 * pulse3)
+            )
+        }
+    }
+
+    private func drawGlow(in context: inout GraphicsContext, color: Color, center: CGPoint, radius: CGFloat) {
+        let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+        context.fill(
+            Path(ellipseIn: rect),
+            with: .radialGradient(
+                Gradient(colors: [color, .clear]),
+                center: center,
+                startRadius: 12,
+                endRadius: radius
+            )
+        )
+    }
+
+    private func barsCanvas(time t: Double) -> some View {
+        Canvas { context, size in
+            let barCount = 14
+            let horizontalInset = size.width * 0.06
+            let usableWidth = max(size.width - horizontalInset * 2, 1)
+            let step = usableWidth / CGFloat(barCount)
+            let barWidth = max(step * 0.56, 8)
+            let maxBarHeight = size.height * 0.52
+
+            for i in 0..<barCount {
+                let fi = Double(i)
+                let w1 = sin(t * (2.15 + fi * 0.17) + fi * 0.85)
+                let w2 = sin(t * (3.65 + fi * 0.23) + fi * 1.45) * 0.55
+                let w3 = cos(t * (1.30 + fi * 0.11) + fi * 2.05) * 0.45
+                let centerBias = 1.0 - abs((fi / Double(barCount - 1)) - 0.5) * 0.35
+                let level = max(0.10, min(1.0, (0.44 + (w1 + w2 + w3) * 0.24) * centerBias))
+
+                let barH = maxBarHeight * CGFloat(level)
+                let x = horizontalInset + CGFloat(i) * step + (step - barWidth) * 0.5
+                let y = size.height - barH - size.height * 0.06
+                let rect = CGRect(x: x, y: y, width: barWidth, height: barH)
+                let barColor = (i % 3 == 0) ? secondaryColor : primaryColor
+                let path = RoundedRectangle(cornerRadius: barWidth * 0.5, style: .continuous).path(in: rect)
+                context.fill(path, with: .color(barColor.opacity(0.32)))
+            }
+        }
     }
 }
