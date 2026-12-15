@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import Combine
+import QuartzCore
 
 enum EqualizerPreset: String, CaseIterable, Identifiable, Codable, Sendable {
     case flat = "Выкл (Flat)"
@@ -81,6 +82,7 @@ final class AudioEffectsEngine: ObservableObject {
 
     private var usingNodeA = true
     private var isEngineConfigured = false
+    private var hasBeatTap = false
 
     private var activeFile: AVAudioFile?
     private var activeFileURL: URL?
@@ -161,7 +163,37 @@ final class AudioEffectsEngine: ObservableObject {
         engine.connect(eq, to: reverb, format: nil)
         engine.connect(reverb, to: engine.mainMixerNode, format: nil)
 
+        installBeatTapIfNeeded()
         applyEffectsParameters()
+    }
+
+    private func installBeatTapIfNeeded() {
+        guard !hasBeatTap else { return }
+        hasBeatTap = true
+        reverb.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
+            guard AudioBeatStore.shared.shouldProcessAudioTap,
+                  AudioBeatStore.shared.canDispatchAudioTapSample(now: CACurrentMediaTime()),
+                  let channelData = buffer.floatChannelData else { return }
+            let frameCount = Int(buffer.frameLength)
+            guard frameCount > 0 else { return }
+            let samples = channelData[0]
+            var lp: Float = 0
+            var sumSq: Float = 0
+            let strideStep = max(1, frameCount / 256)
+            var count = 0
+            var idx = 0
+            while idx < frameCount {
+                let s = samples[idx]
+                lp += 0.18 * (s - lp)
+                sumSq += lp * lp
+                count += 1
+                idx += strideStep
+            }
+            guard count > 0 else { return }
+            let rms = sqrtf(sumSq / Float(count))
+            let normalized = Double(min(max(rms * 5.2, 0), 1))
+            AudioBeatStore.shared.pushAudioEngineLevel(normalized)
+        }
     }
 
     private func observeConfigurationChanges() {

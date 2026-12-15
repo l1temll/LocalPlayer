@@ -15,14 +15,16 @@ struct SpotifyTrackStub: Sendable, Identifiable {
     let artist: String
     let durationSec: Double
     let isLocal: Bool
+    let position: Int
 
-    init(spotifyID: String? = nil, title: String, artist: String, durationSec: Double, isLocal: Bool = false) {
+    init(spotifyID: String? = nil, title: String, artist: String, durationSec: Double, isLocal: Bool = false, position: Int = 0) {
         self.id = UUID()
         self.spotifyID = spotifyID
         self.title = title
         self.artist = artist
         self.durationSec = durationSec
         self.isLocal = isLocal
+        self.position = position
     }
 }
 
@@ -147,6 +149,17 @@ final class SpotifyImportService: Sendable {
             throw ProviderError.parseFailed("В плейлисте Spotify не найдено треков. Убедись, что он открытый (Public).")
         }
 
+        let positionedTracks = stub.tracks.enumerated().map { idx, item in
+            SpotifyTrackStub(
+                spotifyID: item.spotifyID,
+                title: item.title,
+                artist: item.artist,
+                durationSec: item.durationSec,
+                isLocal: item.isLocal,
+                position: idx
+            )
+        }
+
         let embedPrefix = stub.usedEmbedFallback && stub.isPotentiallyTruncated
             ? "Embed-лимит (~100). "
             : ""
@@ -158,7 +171,7 @@ final class SpotifyImportService: Sendable {
         case .soundcloud:
             onProgress(0, total, "\(embedPrefix)Получено: \(total) • Подбор SoundCloud: 0 / \(total)...")
             let batchResult = try await SoundCloudTrackMatcher.shared.matchPlaylist(
-                stubs: stub.tracks,
+                stubs: positionedTracks,
                 statusPrefix: embedPrefix,
                 onProgress: onProgress
             )
@@ -168,7 +181,7 @@ final class SpotifyImportService: Sendable {
         case .auto:
             onProgress(0, total, "\(embedPrefix)Получено: \(total) • Подбор SoundCloud: 0 / \(total)...")
             let scBatch = try await SoundCloudTrackMatcher.shared.matchPlaylist(
-                stubs: stub.tracks,
+                stubs: positionedTracks,
                 statusPrefix: embedPrefix,
                 onProgress: onProgress
             )
@@ -186,7 +199,7 @@ final class SpotifyImportService: Sendable {
         case .youtube:
             onProgress(0, total, "\(embedPrefix)Получено: \(total) • Подбор YouTube: 0 / \(total)...")
             let ytRes = try await matchStrictYouTube(
-                stubs: stub.tracks,
+                stubs: positionedTracks,
                 statusPrefix: embedPrefix,
                 onProgress: onProgress
             )

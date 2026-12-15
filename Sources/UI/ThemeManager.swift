@@ -130,9 +130,16 @@ enum TabBarStyle: String, CaseIterable, Identifiable, Codable {
 enum NowPlayingBackdropStyle: String, CaseIterable, Identifiable, Codable {
     case dynamicCoverMesh = "Цвета обложки (Apple Music)"
     case blurredArtwork = "Размытая обложка"
-    case pulsingEqualizer = "Пульсация цвета (Эквалайзер)"
+    case pulsingEqualizer = "Пульсирующий ореол"
     case accentGlow = "Свечение акцента"
     case pureOLED = "Чистый чёрный OLED"
+
+    var id: String { rawValue }
+}
+
+enum NowPlayingGlowMode: String, CaseIterable, Identifiable, Codable {
+    case artworkColors = "Цвета обложки"
+    case themeAccent = "Акцентный цвет темы"
 
     var id: String { rawValue }
 }
@@ -202,6 +209,7 @@ struct ThemeConfig: Codable, Equatable {
     var miniPlayerShowNextButton: Bool = true
 
     var nowPlayingBackground: NowPlayingBackdropStyle = .dynamicCoverMesh
+    var nowPlayingGlowMode: NowPlayingGlowMode = .artworkColors
     var artworkPresentation: ArtworkPresentation = .appleSquare
     var nowPlayingArtworkRadius: Double = 14
     var showVolumeSlider: Bool = true
@@ -245,6 +253,7 @@ struct ThemeConfig: Codable, Equatable {
         miniPlayerShowProgress = try c.decodeIfPresent(Bool.self, forKey: .miniPlayerShowProgress) ?? d.miniPlayerShowProgress
         miniPlayerShowNextButton = try c.decodeIfPresent(Bool.self, forKey: .miniPlayerShowNextButton) ?? d.miniPlayerShowNextButton
         nowPlayingBackground = try c.decodeIfPresent(NowPlayingBackdropStyle.self, forKey: .nowPlayingBackground) ?? d.nowPlayingBackground
+        nowPlayingGlowMode = try c.decodeIfPresent(NowPlayingGlowMode.self, forKey: .nowPlayingGlowMode) ?? d.nowPlayingGlowMode
         artworkPresentation = try c.decodeIfPresent(ArtworkPresentation.self, forKey: .artworkPresentation) ?? d.artworkPresentation
         nowPlayingArtworkRadius = try c.decodeIfPresent(Double.self, forKey: .nowPlayingArtworkRadius) ?? d.nowPlayingArtworkRadius
         showVolumeSlider = try c.decodeIfPresent(Bool.self, forKey: .showVolumeSlider) ?? d.showVolumeSlider
@@ -281,17 +290,19 @@ struct ThemeConfig: Codable, Equatable {
 
         case .liquidGlass:
             cfg.accentHex = "#9B5CFF"
-            cfg.backgroundHex = "#000000"
-            cfg.elevatedHex = "#181426"
+            cfg.backgroundHex = "#050508"
+            cfg.elevatedHex = "#161420"
             cfg.cardStyle = .ultraThinGlass
             cfg.surfaceOpacity = 0.08
-            cfg.borderOpacity = 0.14
+            cfg.borderOpacity = 0.24
             cfg.cardCornerRadius = 20
             cfg.trackArtworkRadius = 10
-            cfg.nowPlayingArtworkRadius = 22
-            cfg.nowPlayingBackground = .accentGlow
+            cfg.nowPlayingArtworkRadius = 20
+            cfg.nowPlayingBackground = .dynamicCoverMesh
+            cfg.nowPlayingGlowMode = .themeAccent
+            cfg.miniPlayerStyle = .appleFloating
             cfg.tabBarStyle = .floatingPill
-            cfg.fontDesign = .rounded
+            cfg.fontDesign = .sfPro
 
         case .emeraldDark:
             cfg.accentHex = "#1DB954"
@@ -328,6 +339,7 @@ final class ThemeManager: ObservableObject {
     }
 
     private let storageKey = "lp_theme_config_v2"
+    private let v5MigrationKey = "lp_theme_v5_liquid_glass_migrated"
 
     private init() {
         if let data = UserDefaults.standard.data(forKey: storageKey),
@@ -336,9 +348,17 @@ final class ThemeManager: ObservableObject {
                 decoded.homeSectionsOrder.append(sec)
                 decoded.enabledHomeSections.append(sec)
             }
+            if !UserDefaults.standard.bool(forKey: v5MigrationKey) {
+                UserDefaults.standard.set(true, forKey: v5MigrationKey)
+                // Migrate untouched Part 4 default config to the approved Part 5 OLED Liquid Glass look
+                if decoded == ThemeConfig.preset(.appleMusic) {
+                    decoded = ThemeConfig.preset(.liquidGlass)
+                }
+            }
             self.config = decoded
         } else {
-            self.config = ThemeConfig.preset(.appleMusic)
+            UserDefaults.standard.set(true, forKey: v5MigrationKey)
+            self.config = ThemeConfig.preset(.liquidGlass)
         }
     }
 
@@ -442,8 +462,14 @@ struct AdaptiveCardModifier: ViewModifier {
                 .overlay(shape.stroke(Color.white.opacity(theme.config.borderOpacity * 0.5), lineWidth: 0.5))
         case .ultraThinGlass:
             content
-                .background(.ultraThinMaterial, in: shape)
-                .overlay(shape.stroke(Color.white.opacity(theme.config.borderOpacity), lineWidth: 0.8))
+                .modifier(
+                    LiquidGlassModifier(
+                        shape: shape,
+                        tintColor: Color(white: 0.09).opacity(0.55),
+                        borderTopOpacity: max(0.20, theme.config.borderOpacity),
+                        borderBottomOpacity: 0.04
+                    )
+                )
         case .bordered:
             content
                 .background(Color.white.opacity(theme.config.surfaceOpacity * 0.5), in: shape)
@@ -456,7 +482,7 @@ struct AdaptiveCardModifier: ViewModifier {
 }
 
 struct PressScaleButtonStyle: ButtonStyle {
-    var scale: CGFloat = 0.97
+    var scale: CGFloat = 0.94
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label

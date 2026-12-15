@@ -69,6 +69,7 @@ final class AudioPlayerManager: ObservableObject {
     @Published private(set) var discoveredTrackIDs: Set<String> = []
     @Published private(set) var currentArtworkImage: UIImage?
     @Published private(set) var artworkColors: [Color] = [Color(hex: "#FA243C").opacity(0.45), Color(white: 0.08)]
+    @Published private(set) var currentPlaylistID: String?
 
     var queue: [Track] {
         queueItems.map(\.track)
@@ -90,7 +91,7 @@ final class AudioPlayerManager: ObservableObject {
     private var inactivePlayer: AVPlayer { usingPrimaryPlayer ? secondaryPlayer : primaryPlayer }
 
     private let effectsEngine = AudioEffectsEngine.shared
-    private var isUsingEffectsEngine = false
+    private(set) var isUsingEffectsEngine = false
 
     private var originalQueue: [QueueItem] = []
     private var queueGeneration = UUID()
@@ -364,7 +365,8 @@ final class AudioPlayerManager: ObservableObject {
         startIndex: Int = 0,
         waveMode: WaveMode? = nil,
         shuffled: Bool = false,
-        moreDiscovery: Bool? = nil
+        moreDiscovery: Bool? = nil,
+        playlistID: String? = nil
     ) {
         guard !tracks.isEmpty else { return }
         flushListeningEvent(wasSkipped: true)
@@ -382,6 +384,7 @@ final class AudioPlayerManager: ObservableObject {
         invalidateAllPrefetch()
         resetWatchdogState()
 
+        self.currentPlaylistID = playlistID
         if let moreDiscovery {
             self.waveMoreDiscovery = moreDiscovery
         }
@@ -546,6 +549,40 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
+    func replaceTrackInLiveQueue(oldTrackID: String, with newTrack: Track) {
+        var didReplaceAny = false
+        for idx in queueItems.indices where queueItems[idx].track.id == oldTrackID {
+            queueItems[idx].track = newTrack
+            queueItems[idx].isSmartRecommendation = false
+            didReplaceAny = true
+        }
+        for idx in originalQueue.indices where originalQueue[idx].track.id == oldTrackID {
+            originalQueue[idx].track = newTrack
+            originalQueue[idx].isSmartRecommendation = false
+            didReplaceAny = true
+        }
+        guard didReplaceAny else { return }
+
+        prefetchedAssets.removeValue(forKey: oldTrackID)
+        preloadedItems.removeValue(forKey: oldTrackID)
+        preloadedBadges.removeValue(forKey: oldTrackID)
+        unplayableTrackIDs.remove(oldTrackID)
+        if warmedNextItem?.trackID == oldTrackID {
+            warmedNextItem = nil
+        }
+
+        let isReplacingCurrent = currentTrack?.id == newTrack.id
+        persistQueueState()
+        if isReplacingCurrent {
+            pendingRestoreTime = nil
+            consecutiveErrors = 0
+            cancelCrossfade()
+            loadAndPlayCurrent(autoPlay: true)
+        } else {
+            schedulePrefetchAfterStart(delaySeconds: 0.3)
+        }
+    }
+
     func retryCurrentTrack() {
         guard currentTrack != nil else { return }
         consecutiveErrors = 0
@@ -635,6 +672,7 @@ final class AudioPlayerManager: ObservableObject {
         queueItems = []
         originalQueue = []
         currentIndex = 0
+        currentPlaylistID = nil
         currentArtworkImage = nil
         cachedNowPlayingArtwork = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil

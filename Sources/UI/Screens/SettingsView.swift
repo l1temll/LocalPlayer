@@ -51,7 +51,10 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationStack(path: path ?? $sheetPath) {
-            Form {
+            ZStack {
+                AmbientTopGlowBackground(topGlowOpacity: 0.18)
+
+                Form {
                 // Prominent Customization Entry
                 Section("Внешний вид и интерфейс") {
                     Button {
@@ -335,14 +338,9 @@ struct SettingsView: View {
             }
             .scrollContentBackground(.hidden)
             .contentMargins(.bottom, isPresentedAsSheet ? 20 : bottomScrollClearance, for: .scrollContent)
-            .background(theme.backgroundColor)
-            .navigationTitle("Настройки")
-            .toolbar(theme.config.tabBarStyle == .floatingPill && !isPresentedAsSheet ? .hidden : .visible, for: .tabBar)
-            .navigationDestination(for: AppNavRoute.self) { route in
-                if case .manageOffline = route {
-                    ManageOfflineView()
-                }
             }
+            .navigationTitle("Настройки")
+            .withAppNavDestinations()
             .toolbar {
                 if isPresentedAsSheet {
                     ToolbarItem(placement: .confirmationAction) {

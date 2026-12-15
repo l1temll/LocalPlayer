@@ -28,131 +28,119 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack(path: $path) {
             ZStack {
-                theme.backgroundColor.ignoresSafeArea()
+                AmbientTopGlowBackground(topGlowOpacity: 0.18)
 
                 ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 24) {
+                    VStack(alignment: .leading, spacing: 22) {
+                        HStack {
+                            Text("Медиатека")
+                                .font(.system(size: 32, weight: .bold))
+                                .foregroundStyle(theme.primaryTextColor)
+
+                            Spacer()
+
+                            Menu {
+                                Button {
+                                    container.isShowingImportSheet = true
+                                } label: {
+                                    Label("Импорт плейлиста по ссылке", systemImage: "link.badge.plus")
+                                }
+
+                                Button {
+                                    showAudioImporter = true
+                                } label: {
+                                    Label("Выбрать аудиофайлы", systemImage: "music.note")
+                                }
+
+                                Button {
+                                    showFolderImporter = true
+                                } label: {
+                                    Label("Выбрать папку целиком", systemImage: "folder.badge.plus")
+                                }
+
+                                Button {
+                                    newPlaylistName = ""
+                                    showNewPlaylistAlert = true
+                                } label: {
+                                    Label("Новый плейлист", systemImage: "plus.square.on.square")
+                                }
+
+                                if container.tracks.contains(where: { !$0.isAvailableOffline && $0.canStream }) {
+                                    Divider()
+                                    Button {
+                                        downloads.enqueue(container.tracks)
+                                    } label: {
+                                        Label("Загрузить всю медиатеку", systemImage: "arrow.down.circle")
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(theme.primaryTextColor)
+                                    .frame(width: 36, height: 36)
+                                    .liquidGlassCircle()
+                            }
+                        }
+
+                        // Grouped Liquid Glass Categories Block
                         VStack(spacing: 0) {
                             ForEach(Array(theme.config.enabledLibraryCategories.enumerated()), id: \.element.id) { idx, category in
                                 NavigationLink(value: route(for: category)) {
                                     HStack(spacing: 14) {
                                         Image(systemName: category.systemImage)
-                                            .font(.system(size: 19, weight: .regular))
-                                            .foregroundStyle(theme.accentColor)
-                                            .frame(width: 26)
+                                            .font(.system(size: 17, weight: .medium))
+                                            .foregroundStyle(theme.secondaryTextColor)
+                                            .frame(width: 24)
 
-                                        Text(category.rawValue)
-                                            .font(.system(size: 19, weight: .regular))
+                                        Text(category == .songs ? "Все треки" : (category == .downloaded ? "Загрузки" : category.rawValue))
+                                            .font(.system(size: 16, weight: .medium))
                                             .foregroundStyle(theme.primaryTextColor)
 
                                         Spacer()
 
                                         Text(countText(for: category))
                                             .font(.subheadline)
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(theme.secondaryTextColor)
 
                                         Image(systemName: "chevron.right")
-                                            .font(.system(size: 13, weight: .semibold))
-                                            .foregroundStyle(.secondary.opacity(0.6))
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(theme.secondaryTextColor.opacity(0.65))
                                     }
                                     .padding(.vertical, 13)
-                                    .padding(.horizontal, 4)
+                                    .padding(.horizontal, 16)
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
 
                                 if idx < theme.config.enabledLibraryCategories.count - 1 {
                                     Divider()
-                                        .background(Color.white.opacity(0.10))
-                                        .padding(.leading, 44)
+                                        .background(Color.white.opacity(0.08))
+                                        .padding(.leading, 54)
                                 }
                             }
+                        }
+                        .liquidGlass(cornerRadius: 18)
+
+                        if !container.playlists.isEmpty {
+                            playlistsSection
                         }
 
                         if !container.tracks.isEmpty {
                             smartPlaylistsSection
                         }
 
-                        if theme.config.showRecentlyAddedGrid && (!container.playlists.isEmpty || !container.tracks.isEmpty) {
-                            recentlyAddedGrid
+                        if theme.config.showRecentlyAddedGrid && !container.tracks.isEmpty {
+                            recentlyAddedSection
                         }
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.top, 4)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
                     .padding(.bottom, 12)
                 }
                 .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
             }
-            .navigationTitle("Медиатека")
-            .navigationBarTitleDisplayMode(.large)
-            .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
-            .navigationDestination(for: AppNavRoute.self) { route in
-                switch route {
-                case .recentTracks:
-                    RecentTracksListView()
-                case .playlistsList:
-                    PlaylistsListView()
-                case .artistsList:
-                    ArtistsListView()
-                case .albumsList:
-                    AlbumsListView()
-                case .songsCollection(let title, let mode):
-                    SongsCollectionView(title: title, sourceMode: mode)
-                case .playlistDetail(let playlist):
-                    PlaylistDetailView(playlist: playlist)
-                case .smartPlaylist(let kind):
-                    SmartPlaylistDetailView(kind: kind)
-                case .artistDetail(let group):
-                    ArtistDetailView(group: group)
-                case .albumDetail(let album):
-                    AlbumDetailView(album: album)
-                case .manageOffline:
-                    ManageOfflineView()
-                }
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            container.isShowingImportSheet = true
-                        } label: {
-                            Label("Импорт плейлиста по ссылке", systemImage: "link.badge.plus")
-                        }
-
-                        Button {
-                            showAudioImporter = true
-                        } label: {
-                            Label("Выбрать аудиофайлы", systemImage: "music.note")
-                        }
-
-                        Button {
-                            showFolderImporter = true
-                        } label: {
-                            Label("Выбрать папку целиком", systemImage: "folder.badge.plus")
-                        }
-
-                        Button {
-                            newPlaylistName = ""
-                            showNewPlaylistAlert = true
-                        } label: {
-                            Label("Новый плейлист", systemImage: "plus.square.on.square")
-                        }
-
-                        if container.tracks.contains(where: { !$0.isAvailableOffline && $0.canStream }) {
-                            Divider()
-                            Button {
-                                downloads.enqueue(container.tracks)
-                            } label: {
-                                Label("Загрузить всю медиатеку", systemImage: "arrow.down.circle")
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(theme.accentColor)
-                    }
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
+            .withAppNavDestinations()
             .background {
                 Color.clear
                     .fileImporter(
@@ -192,8 +180,72 @@ struct LibraryView: View {
         case .artists: return container.groupedArtists.isEmpty ? "" : "\(container.groupedArtists.count)"
         case .albums: return container.groupedAlbums.isEmpty ? "" : "\(container.groupedAlbums.count)"
         case .songs: return container.tracks.isEmpty ? "" : "\(container.tracks.count)"
-        case .downloaded: return container.downloadedTracks.isEmpty ? "" : "\(container.downloadedTracks.count)"
+        case .downloaded:
+            if container.tracks.isEmpty { return "" }
+            return "\(container.downloadedTracks.count) из \(container.tracks.count) треков"
         case .liked: return container.likedTracks.isEmpty ? "" : "\(container.likedTracks.count)"
+        }
+    }
+
+    private var playlistsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            NavigationLink(value: AppNavRoute.playlistsList) {
+                HStack(spacing: 6) {
+                    Text("Плейлисты")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(theme.primaryTextColor)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(theme.secondaryTextColor)
+                    Spacer()
+                }
+            }
+            .buttonStyle(.pressScale)
+
+            VStack(spacing: 10) {
+                ForEach(container.playlists.prefix(4)) { playlist in
+                    HStack(spacing: 12) {
+                        NavigationLink(value: AppNavRoute.playlistDetail(playlist)) {
+                            HStack(spacing: 12) {
+                                PlaylistCollageArtworkView(playlistID: playlist.id, size: 50, cornerRadius: 10)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(playlist.title)
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(theme.primaryTextColor)
+                                        .lineLimit(1)
+                                    Text("\(playlist.trackCount) треков\(playlist.offlineCount > 0 ? " • Офлайн" : "")")
+                                        .font(.caption)
+                                        .foregroundStyle(theme.secondaryTextColor)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                            }
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            let pid = playlist.id
+                            Task.detached(priority: .utility) {
+                                let fetched = DatabaseManager.shared.fetchTracks(inPlaylist: pid)
+                                await MainActor.run {
+                                    guard !fetched.isEmpty else { return }
+                                    player.playQueue(fetched, startIndex: 0, playlistID: pid)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(theme.primaryTextColor)
+                                .frame(width: 34, height: 34)
+                                .liquidGlassCircle()
+                        }
+                        .buttonStyle(.pressScale)
+                    }
+                    .padding(10)
+                    .liquidGlass(cornerRadius: 16)
+                }
+            }
         }
     }
 
@@ -258,82 +310,26 @@ struct LibraryView: View {
         }
     }
 
-    private var recentlyAddedGrid: some View {
-        let columns = [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
+    private var recentlyAddedSection: some View {
         let recentTracks = Array(container.tracks.prefix(12))
 
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 12) {
             Text("Недавно добавленные")
-                .font(.system(size: 21, weight: .bold))
+                .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(theme.primaryTextColor)
 
-            LazyVGrid(columns: columns, spacing: 16) {
-                ForEach(container.playlists.prefix(4)) { playlist in
-                    NavigationLink(value: AppNavRoute.playlistDetail(playlist)) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(
-                                    LinearGradient(
-                                        colors: [theme.accentColor.opacity(0.45), theme.elevatedColor],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    )
-                                )
-                                .aspectRatio(1, contentMode: .fit)
-                                .overlay(
-                                    VStack(spacing: 6) {
-                                        Image(systemName: "music.note.list")
-                                            .font(.system(size: 32, weight: .semibold))
-                                            .foregroundStyle(.white)
-                                        Text("\(playlist.trackCount) треков")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(.white.opacity(0.8))
-                                    }
-                                )
-
-                            Text(playlist.title)
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(theme.primaryTextColor)
-                                .lineLimit(1)
-
-                            Text("Плейлист • Офлайн: \(playlist.offlineCount)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-
+            VStack(spacing: 0) {
                 ForEach(Array(recentTracks.enumerated()), id: \.element.id) { idx, track in
-                    Button {
+                    TrackRowView(track: track, useCleanMetadata: true) {
                         player.playQueue(recentTracks, startIndex: idx)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Color.clear
-                                .aspectRatio(1, contentMode: .fit)
-                                .overlay(
-                                    GeometryReader { geo in
-                                        ArtworkView(
-                                            track: track,
-                                            cornerRadius: 10,
-                                            size: geo.size.width
-                                        )
-                                    }
-                                )
-
-                            Text(track.title)
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(theme.primaryTextColor)
-                                .lineLimit(1)
-
-                            Text(track.artist)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
                     }
-                    .buttonStyle(.plain)
+                    .padding(.vertical, 4)
+
+                    if idx < recentTracks.count - 1 {
+                        Divider()
+                            .background(Color.white.opacity(0.06))
+                            .padding(.leading, 62)
+                    }
                 }
             }
         }
@@ -473,10 +469,7 @@ struct PlaylistsListView: View {
                 ForEach(container.playlists) { playlist in
                     NavigationLink(value: AppNavRoute.playlistDetail(playlist)) {
                         HStack(spacing: 14) {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(theme.accentColor.opacity(0.2))
-                                .frame(width: 56, height: 56)
-                                .overlay(Image(systemName: "music.note.list").font(.title3).foregroundStyle(theme.accentColor))
+                            PlaylistCollageArtworkView(playlistID: playlist.id, size: 56, cornerRadius: 10)
 
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(playlist.title)
@@ -583,6 +576,7 @@ struct ArtistDetailView: View {
     @State private var headerColors: [Color] = []
     @State private var moreTracks: [RemoteArtistTrackItem] = []
     @State private var isLoadingMore = false
+    @State private var avatarRefreshTick: Int = 0
 
     private var deduplicatedQueue: [Track] {
         ArtistResolver.deduplicateTracksForQueue(group.tracks)
@@ -590,7 +584,7 @@ struct ArtistDetailView: View {
 
     var body: some View {
         ZStack {
-            theme.backgroundColor.ignoresSafeArea()
+            AmbientTopGlowBackground(topGlowOpacity: 0.16)
 
             List {
                 headerCard
@@ -598,34 +592,36 @@ struct ArtistDetailView: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
 
-                Section {
-                    ForEach(group.tracks) { track in
-                        TrackRowView(track: track, useCleanMetadata: true) {
-                            playLibraryTrack(track)
-                        }
-                        .listRowBackground(Color.clear)
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button(role: .destructive) {
-                                container.deleteTrack(track)
-                            } label: {
-                                Label("Удалить", systemImage: "trash")
+                if !group.tracks.isEmpty {
+                    Section {
+                        ForEach(group.tracks) { track in
+                            TrackRowView(track: track, useCleanMetadata: true) {
+                                playLibraryTrack(track)
                             }
-
-                            if track.isAvailableOffline && track.canStream {
-                                Button {
-                                    downloads.removeOfflineCopy(for: track)
+                            .listRowBackground(Color.clear)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) {
+                                    container.deleteTrack(track)
                                 } label: {
-                                    Label("Удалить загрузку", systemImage: "arrow.down.circle.dotted")
+                                    Label("Удалить", systemImage: "trash")
                                 }
-                                .tint(.orange)
+
+                                if track.isAvailableOffline && track.canStream {
+                                    Button {
+                                        downloads.removeOfflineCopy(for: track)
+                                    } label: {
+                                        Label("Удалить загрузку", systemImage: "arrow.down.circle.dotted")
+                                    }
+                                    .tint(.orange)
+                                }
                             }
                         }
+                    } header: {
+                        Text("В вашей медиатеке")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(theme.primaryTextColor)
+                            .textCase(nil)
                     }
-                } header: {
-                    Text("В вашей медиатеке")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(theme.primaryTextColor)
-                        .textCase(nil)
                 }
 
                 if isLoadingMore || !moreTracks.isEmpty {
@@ -757,6 +753,7 @@ struct ArtistDetailView: View {
 
         return VStack(spacing: 14) {
             ArtistAvatarView(group: group, size: 124, showVerifiedBadge: true)
+                .id("\(group.artistKey)-\(avatarRefreshTick)")
                 .shadow(color: .black.opacity(0.55), radius: 18, y: 8)
 
             VStack(spacing: 4) {
@@ -773,7 +770,7 @@ struct ArtistDetailView: View {
                     }
                 }
 
-                Text("Треков в медиатеке: \(group.tracks.count)")
+                Text(group.tracks.isEmpty ? "Профиль артиста • SoundCloud" : "Треков в медиатеке: \(group.tracks.count)")
                     .font(.subheadline)
                     .foregroundStyle(theme.secondaryTextColor)
             }
@@ -781,8 +778,12 @@ struct ArtistDetailView: View {
             HStack(spacing: 12) {
                 Button {
                     let queue = deduplicatedQueue
-                    guard !queue.isEmpty else { return }
-                    player.playQueue(queue, startIndex: 0)
+                    if !queue.isEmpty {
+                        player.playQueue(queue, startIndex: 0)
+                    } else if !moreTracks.isEmpty {
+                        let first = container.saveRemoteTrack(moreTracks[0].remoteTrack, playImmediately: true)
+                        container.showToast("Воспроизведение: \(first.displayTitle)")
+                    }
                 } label: {
                     Label("Слушать", systemImage: "play.fill")
                         .font(.system(size: 15, weight: .semibold))
@@ -792,24 +793,26 @@ struct ArtistDetailView: View {
                         .foregroundStyle(theme.onAccentColor)
                 }
                 .buttonStyle(.pressScale)
+                .disabled(deduplicatedQueue.isEmpty && moreTracks.isEmpty)
 
                 Button {
                     let queue = deduplicatedQueue
-                    guard !queue.isEmpty else { return }
-                    player.playQueue(queue, startIndex: 0, shuffled: true)
+                    if !queue.isEmpty {
+                        player.playQueue(queue, startIndex: 0, shuffled: true)
+                    } else if let randomItem = moreTracks.randomElement() {
+                        let saved = container.saveRemoteTrack(randomItem.remoteTrack, playImmediately: true)
+                        container.showToast("Воспроизведение: \(saved.displayTitle)")
+                    }
                 } label: {
                     Label("Перемешать", systemImage: "shuffle")
                         .font(.system(size: 15, weight: .semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
-                        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(Color.white.opacity(0.14), lineWidth: 0.7)
-                        )
+                        .liquidGlass(cornerRadius: 12)
                         .foregroundStyle(theme.primaryTextColor)
                 }
                 .buttonStyle(.pressScale)
+                .disabled(deduplicatedQueue.isEmpty && moreTracks.isEmpty)
             }
             .padding(.horizontal, 16)
         }
@@ -916,6 +919,25 @@ struct ArtistDetailView: View {
         }.value
 
         guard !Task.isCancelled else { return }
+        if avatarImage == nil && !fetchedItems.isEmpty {
+            let refreshedAvatar = await ArtistAvatarResolver.shared.resolveAvatar(for: targetGroup)
+            let refreshedColors: [Color]
+            if let img = refreshedAvatar {
+                refreshedColors = await Task.detached(priority: .utility) {
+                    ArtworkColorExtractor.extractColors(from: img, fallbackAccent: fallbackAccent)
+                }.value
+            } else {
+                refreshedColors = []
+            }
+            await MainActor.run {
+                avatarRefreshTick += 1
+                if !refreshedColors.isEmpty {
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        headerColors = refreshedColors
+                    }
+                }
+            }
+        }
         await MainActor.run {
             moreTracks = fetchedItems
             isLoadingMore = false

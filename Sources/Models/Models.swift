@@ -367,6 +367,30 @@ struct Playlist: Identifiable, Hashable, Codable, Sendable {
     var createdAt: TimeInterval
     var trackCount: Int = 0
     var offlineCount: Int = 0
+    var missingCount: Int = 0
+}
+
+struct PlaylistMissingTrack: Identifiable, Hashable, Codable, Sendable {
+    let id: String
+    let playlistID: String
+    var originalTitle: String
+    var originalArtist: String
+    var durationMs: Int
+    var sourcePlatform: String
+    var reason: String
+    var position: Int
+    var createdAt: TimeInterval
+
+    var durationSec: Double {
+        Double(durationMs) / 1000.0
+    }
+
+    var formattedDuration: String {
+        let sec = durationSec
+        guard sec.isFinite && sec > 0 else { return "--:--" }
+        let total = Int(sec.rounded())
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
 }
 
 struct ListeningEvent: Identifiable, Codable, Sendable {

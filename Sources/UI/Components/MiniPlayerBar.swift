@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct MiniPlayerBar: View {
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
@@ -23,7 +24,7 @@ struct MiniPlayerBar: View {
                         .transition(.opacity)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(track.title)
+                        Text(track.displayTitle)
                             .font(.system(size: isCompact ? 13 : 14, weight: .semibold))
                             .foregroundStyle(theme.primaryTextColor)
                             .lineLimit(1)
@@ -31,14 +32,19 @@ struct MiniPlayerBar: View {
                         if !isCompact {
                             HStack(spacing: 5) {
                                 if track.isAvailableOffline {
-                                    Image(systemName: "arrow.down.circle.fill")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(theme.offlineGreen)
+                                    Circle()
+                                        .fill(theme.offlineGreen)
+                                        .frame(width: 6, height: 6)
                                 }
-                                Text(player.isLoadingStream ? "Загрузка потока..." : track.artist)
+                                Text(player.isLoadingStream ? "Загрузка потока..." : track.displayArtist)
                                     .font(.system(size: 12))
                                     .foregroundStyle(theme.secondaryTextColor)
                                     .lineLimit(1)
+
+                                MiniEqualizerBarsView(
+                                    isAnimating: player.isPlaying && !container.isShowingNowPlaying && scenePhase == .active,
+                                    color: theme.accentColor
+                                )
                             }
                         }
                     }
@@ -77,24 +83,8 @@ struct MiniPlayerBar: View {
                     MiniPlayerProgressBar()
                 }
             }
-            .background(.ultraThinMaterial)
-            .background(theme.elevatedColor.opacity(0.45))
-            .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: corner, style: .continuous)
-                    .stroke(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(isFullWidth ? 0.14 : 0.28),
-                                Color.white.opacity(0.06)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.6
-                    )
-            )
-            .shadow(color: Color.black.opacity(0.42), radius: 16, y: 6)
+            .liquidGlass(cornerRadius: corner)
+            .shadow(color: Color.black.opacity(0.42), radius: 14, y: 5)
             .padding(.horizontal, isFullWidth ? 0 : 12)
             .contentShape(Rectangle())
             .onTapGesture {
@@ -102,17 +92,27 @@ struct MiniPlayerBar: View {
                 container.isShowingNowPlaying = true
             }
             .gesture(
-                DragGesture(minimumDistance: 16)
+                DragGesture(minimumDistance: 14)
                     .onChanged { value in
-                        guard abs(value.translation.width) > abs(value.translation.height) * 1.2 else { return }
-                        container.suppressTabSwipeBriefly()
-                        let clamped = min(max(value.translation.width * 0.65, -80), 80)
-                        dragOffsetX = clamped
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        if abs(dx) > abs(dy) * 1.2 {
+                            container.suppressTabSwipeBriefly()
+                            let clamped = min(max(dx * 0.65, -80), 80)
+                            dragOffsetX = clamped
+                        }
                     }
                     .onEnded { value in
                         let dx = value.translation.width
-                        let isHorizontal = abs(dx) > abs(value.translation.height) * 1.2
-                        if isHorizontal && dx < -55 {
+                        let dy = value.translation.height
+                        let isHorizontal = abs(dx) > abs(dy) * 1.2
+                        let isSwipeUp = dy < -28 && abs(dy) > abs(dx) * 1.2
+
+                        if isSwipeUp {
+                            withAnimation(theme.springAnimation) { dragOffsetX = 0 }
+                            theme.triggerHaptic(.light)
+                            container.isShowingNowPlaying = true
+                        } else if isHorizontal && dx < -55 {
                             withAnimation(theme.springAnimation) { dragOffsetX = 0 }
                             player.nextTrack(userInitiated: true)
                         } else if isHorizontal && dx > 55 {
@@ -123,6 +123,27 @@ struct MiniPlayerBar: View {
                         }
                     }
             )
+        }
+    }
+}
+
+private struct MiniEqualizerBarsView: View {
+    let isAnimating: Bool
+    let color: Color
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !isAnimating)) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate
+            HStack(alignment: .bottom, spacing: 2) {
+                ForEach(0..<3, id: \.self) { idx in
+                    let wave = isAnimating ? (0.32 + 0.68 * abs(sin(t * (3.6 + Double(idx) * 1.15) + Double(idx) * 1.1))) : 0.22
+                    Capsule()
+                        .fill(color.opacity(isAnimating ? 0.92 : 0.45))
+                        .frame(width: 2.2, height: max(3, 10 * wave))
+                }
+            }
+            .frame(height: 11, alignment: .bottom)
+            .animation(.easeOut(duration: 0.25), value: isAnimating)
         }
     }
 }

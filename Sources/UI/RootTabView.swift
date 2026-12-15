@@ -29,6 +29,77 @@ enum AppNavRoute: Hashable {
     case manageOffline
 }
 
+// MARK: - Centralized Artist Navigation Router
+
+@MainActor
+final class AppNavigationRouter: ObservableObject {
+    @Published var pendingArtistRoute: ArtistGroup?
+
+    func openArtist(key: String, name: String, container: AppContainer) {
+        let group = container.resolveArtistGroup(key: key, displayName: name)
+        openArtist(group, container: container)
+    }
+
+    func openArtist(for track: Track, container: AppContainer) {
+        let choices = container.artistChoices(for: track)
+        if let first = choices.first {
+            openArtist(key: first.key, name: first.name, container: container)
+        }
+    }
+
+    func openArtist(for remote: RemoteTrack, container: AppContainer) {
+        let choices = container.artistChoices(for: remote)
+        if let first = choices.first {
+            openArtist(key: first.key, name: first.name, container: container)
+        }
+    }
+
+    func openArtist(_ group: ArtistGroup, container: AppContainer) {
+        if container.isShowingNowPlaying {
+            container.isShowingNowPlaying = false
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 240_000_000)
+                self?.pendingArtistRoute = group
+            }
+        } else {
+            pendingArtistRoute = group
+        }
+    }
+
+    func consumeArtistRoute() {
+        pendingArtistRoute = nil
+    }
+}
+
+extension View {
+    func withAppNavDestinations() -> some View {
+        navigationDestination(for: AppNavRoute.self) { route in
+            switch route {
+            case .recentTracks:
+                RecentTracksListView()
+            case .playlistsList:
+                PlaylistsListView()
+            case .artistsList:
+                ArtistsListView()
+            case .albumsList:
+                AlbumsListView()
+            case .songsCollection(let title, let mode):
+                SongsCollectionView(title: title, sourceMode: mode)
+            case .playlistDetail(let playlist):
+                PlaylistDetailView(playlist: playlist)
+            case .smartPlaylist(let kind):
+                SmartPlaylistDetailView(kind: kind)
+            case .artistDetail(let group):
+                ArtistDetailView(group: group)
+            case .albumDetail(let album):
+                AlbumDetailView(album: album)
+            case .manageOffline:
+                ManageOfflineView()
+            }
+        }
+    }
+}
+
 // MARK: - Persistent Search Session State (kept across tab switches without keeping 5 tabs mounted)
 
 @MainActor
@@ -53,6 +124,7 @@ struct RootTabView: View {
 
     @Namespace private var tabPillNamespace
     @StateObject private var searchSession = SearchSessionState()
+    @StateObject private var navRouter = AppNavigationRouter()
     @State private var tabPaths: [AppTabID: NavigationPath] = [:]
     @State private var visitedTabs: Set<AppTabID> = [.listen]
     @State private var tabSwipeOffsetX: CGFloat = 0
@@ -177,12 +249,22 @@ struct RootTabView: View {
         }
         .animation(theme.springAnimation, value: player.currentTrack?.id)
         .animation(theme.springAnimation, value: container.toastMessage)
+        .environmentObject(navRouter)
         .onAppear {
             visitedTabs.insert(container.selectedTab)
         }
         .onChange(of: container.selectedTab) { _, newTab in
             visitedTabs.insert(newTab)
             theme.triggerHaptic(.light)
+        }
+        .onChange(of: navRouter.pendingArtistRoute) { _, targetGroup in
+            guard let targetGroup else { return }
+            let tab = container.selectedTab
+            visitedTabs.insert(tab)
+            var currentPath = tabPaths[tab] ?? NavigationPath()
+            currentPath.append(AppNavRoute.artistDetail(targetGroup))
+            tabPaths[tab] = currentPath
+            navRouter.consumeArtistRoute()
         }
         .onChange(of: theme.visibleTabs) { _, newTabs in
             if !newTabs.contains(container.selectedTab), let first = newTabs.first {
@@ -191,6 +273,7 @@ struct RootTabView: View {
         }
         .sheet(isPresented: $container.isShowingNowPlaying) {
             NowPlayingView()
+                .environmentObject(navRouter)
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $container.isShowingImportSheet) {
@@ -232,10 +315,8 @@ struct RootTabView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: Capsule())
-        .background(theme.elevatedColor.opacity(0.65), in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
-        .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+        .liquidGlassCapsule()
+        .shadow(color: .black.opacity(0.45), radius: 12, y: 5)
         .padding(.horizontal, 20)
         .allowsHitTesting(false)
     }
@@ -305,63 +386,57 @@ struct RootTabView: View {
     }
 
     private func floatingTabBar(tabs: [AppTabID]) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 2) {
             ForEach(tabs) { tab in
                 let active = (container.selectedTab == tab)
                 Button {
                     selectTab(tab, in: tabs)
                 } label: {
-                    VStack(spacing: 3) {
+                    VStack(spacing: 2.5) {
                         ZStack(alignment: .topTrailing) {
                             Image(systemName: tab.systemImage)
-                                .font(.system(size: 18, weight: .semibold))
-                                .scaleEffect(active ? 1.06 : 1.0)
+                                .font(.system(size: 17, weight: active ? .semibold : .medium))
+                                .symbolEffect(.bounce, value: active)
+                                .scaleEffect(active ? 1.05 : 1.0)
+                                .frame(height: 20)
                             if tab == .downloads && pendingDownloadsCount > 0 {
                                 Circle()
                                     .fill(theme.accentColor)
-                                    .frame(width: 7, height: 7)
-                                    .offset(x: 4, y: -2)
+                                    .frame(width: 6.5, height: 6.5)
+                                    .offset(x: 5, y: -2)
                             }
                         }
                         Text(tab.rawValue)
-                            .font(.system(size: 10, weight: active ? .bold : .medium))
+                            .font(.system(size: 9.5, weight: active ? .semibold : .medium))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.82)
                     }
                     .foregroundStyle(active ? theme.accentColor : theme.secondaryTextColor)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 2)
                     .background {
                         if active {
                             Capsule()
-                                .fill(theme.accentColor.opacity(0.18))
+                                .fill(Color.white.opacity(0.10))
                                 .overlay(
                                     Capsule()
-                                        .stroke(theme.accentColor.opacity(0.25), lineWidth: 0.5)
+                                        .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
                                 )
                                 .matchedGeometryEffect(id: "floatingTabIndicator", in: tabPillNamespace)
                         }
                     }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .animation(theme.springAnimation, value: container.selectedTab)
-        .background(.ultraThinMaterial, in: Capsule())
-        .background(theme.elevatedColor.opacity(0.35), in: Capsule())
-        .overlay(
-            Capsule().stroke(
-                LinearGradient(
-                    colors: [Color.white.opacity(0.28), Color.white.opacity(0.06)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                ),
-                lineWidth: 0.6
-            )
-        )
-        .shadow(color: .black.opacity(0.42), radius: 16, y: 6)
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .animation(.spring(response: 0.34, dampingFraction: 0.76), value: container.selectedTab)
+        .liquidGlassCapsule()
+        .shadow(color: .black.opacity(0.42), radius: 14, y: 5)
+        .padding(.horizontal, 12)
     }
 }
 

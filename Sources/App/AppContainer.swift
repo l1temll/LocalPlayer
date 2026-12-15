@@ -600,6 +600,7 @@ final class AppContainer: ObservableObject {
             throw ProviderError.parseFailed("В плейлисте не найдено треков")
         }
 
+        let missingToPersist = unmatchedTracks
         let (playlist, storedTracks) = await Task.detached(priority: .utility) { () -> (Playlist, [Track]) in
             ArtistAvatarResolver.shared.registerOfficialProfiles(from: remotePlaylist.tracks)
             let newTracks = remotePlaylist.tracks.map { $0.toTrack() }
@@ -619,6 +620,22 @@ final class AppContainer: ObservableObject {
                 )
             }
             DatabaseManager.shared.setPlaylistTracks(playlistID: pl.id, trackIDs: stored.map(\.id))
+
+            let nowTs = Date().timeIntervalSince1970
+            let missingRecords = missingToPersist.map { stub in
+                PlaylistMissingTrack(
+                    id: UUID().uuidString,
+                    playlistID: pl.id,
+                    originalTitle: stub.title,
+                    originalArtist: stub.artist,
+                    durationMs: max(0, Int((stub.durationSec * 1000.0).rounded())),
+                    sourcePlatform: "Spotify",
+                    reason: "Не найдено точное совпадение",
+                    position: stub.position,
+                    createdAt: nowTs
+                )
+            }
+            DatabaseManager.shared.setPlaylistMissingTracks(playlistID: pl.id, items: missingRecords)
             return (pl, stored)
         }.value
 
@@ -647,6 +664,7 @@ final class AppContainer: ObservableObject {
         let hadOffline = existingTracks.contains { $0.isAvailableOffline }
 
         let remotePlaylist: RemotePlaylist
+        var unmatchedRefresh: [SpotifyTrackStub] = []
         if SpotifyImportService.shared.canHandle(urlString: sourceStr) {
             let res = try await SpotifyImportService.shared.resolveAndMatchPlaylist(
                 from: sourceStr,
@@ -654,6 +672,7 @@ final class AppContainer: ObservableObject {
                 onProgress: { _, _, _ in }
             )
             remotePlaylist = res.playlist
+            unmatchedRefresh = res.unmatchedTracks
         } else {
             guard let url = URL(string: sourceStr),
                   let provider = ProviderRegistry.shared.provider(for: url) else {
@@ -666,6 +685,7 @@ final class AppContainer: ObservableObject {
             throw ProviderError.parseFailed("Не удалось получить треки при обновлении")
         }
 
+        let refreshMissing = unmatchedRefresh
         let storedTracks = await Task.detached(priority: .utility) { () -> [Track] in
             ArtistAvatarResolver.shared.registerOfficialProfiles(from: remotePlaylist.tracks)
             let stored = DatabaseManager.shared.batchUpsertTracks(remotePlaylist.tracks.map { $0.toTrack() })
@@ -673,6 +693,23 @@ final class AppContainer: ObservableObject {
                 DatabaseManager.shared.updatePlaylistTitle(id: playlist.id, title: remotePlaylist.title)
             }
             DatabaseManager.shared.setPlaylistTracks(playlistID: playlist.id, trackIDs: stored.map(\.id))
+            if SpotifyImportService.shared.canHandle(urlString: sourceStr) {
+                let nowTs = Date().timeIntervalSince1970
+                let missingRecords = refreshMissing.map { stub in
+                    PlaylistMissingTrack(
+                        id: UUID().uuidString,
+                        playlistID: playlist.id,
+                        originalTitle: stub.title,
+                        originalArtist: stub.artist,
+                        durationMs: max(0, Int((stub.durationSec * 1000.0).rounded())),
+                        sourcePlatform: "Spotify",
+                        reason: "Не найдено точное совпадение",
+                        position: stub.position,
+                        createdAt: nowTs
+                    )
+                }
+                DatabaseManager.shared.setPlaylistMissingTracks(playlistID: playlist.id, items: missingRecords)
+            }
             return stored
         }.value
 
@@ -695,6 +732,160 @@ final class AppContainer: ObservableObject {
         DatabaseManager.shared.removeTrackFromPlaylist(playlistID: playlist.id, trackID: track.id)
         reloadLibrary()
         showToast("Убрано из «\(playlist.title)»")
+    }
+
+    func removeMissingTrack(_ missing: PlaylistMissingTrack) {
+        let mid = missing.id
+        Task.detached(priority: .utility) { [weak self] in
+            DatabaseManager.shared.deleteMissingTrack(id: mid)
+            await MainActor.run { [weak self] in
+                self?.reloadLibrary()
+            }
+        }
+    }
+
+    func addMissingTrack(
+        _ missing: PlaylistMissingTrack,
+        toPlaylist playlist: Playlist,
+        remote: RemoteTrack? = nil,
+        localTrack: Track? = nil
+    ) async -> Track? {
+        let shouldAutoDownload = playlist.offlineCount > 0 || playlist.trackCount > 0 && playlist.offlineCount == playlist.trackCount
+        let savedTrack: Track? = await Task.detached(priority: .utility) { () -> Track? in
+            let stored: Track?
+            if let remote {
+                ArtistAvatarResolver.shared.registerOfficialProfiles(from: [remote])
+                stored = DatabaseManager.shared.upsertTrack(remote.toTrack(isDiscovery: false))
+            } else if let localTrack {
+                var copy = localTrack
+                copy.isDiscovery = false
+                stored = DatabaseManager.shared.upsertTrack(copy)
+            } else {
+                stored = nil
+            }
+            guard let finalTrack = stored else { return nil }
+            DatabaseManager.shared.insertTrackIntoPlaylist(
+                playlistID: playlist.id,
+                trackID: finalTrack.id,
+                atPosition: missing.position
+            )
+            DatabaseManager.shared.deleteMissingTrack(id: missing.id)
+            return finalTrack
+        }.value
+
+        guard let track = savedTrack else { return nil }
+        reloadLibrary()
+        if shouldAutoDownload && track.canStream && !track.isAvailableOffline {
+            downloads.enqueue([track])
+        }
+        showToast("Добавлено в «\(playlist.title)»")
+        return track
+    }
+
+    func replaceTrack(
+        _ oldTrack: Track,
+        inPlaylists playlists: [Playlist],
+        remote: RemoteTrack? = nil,
+        localTrack: Track? = nil
+    ) async -> Track? {
+        guard !playlists.isEmpty else { return nil }
+        let shouldAutoDownload = oldTrack.isAvailableOffline || playlists.contains(where: { $0.offlineCount > 0 })
+        let savedTrack: Track? = await Task.detached(priority: .utility) { () -> Track? in
+            let stored: Track?
+            if let remote {
+                ArtistAvatarResolver.shared.registerOfficialProfiles(from: [remote])
+                stored = DatabaseManager.shared.upsertTrack(remote.toTrack(isDiscovery: false))
+            } else if let localTrack {
+                var copy = localTrack
+                copy.isDiscovery = false
+                stored = DatabaseManager.shared.upsertTrack(copy)
+            } else {
+                stored = nil
+            }
+            guard let finalTrack = stored else { return nil }
+            for pl in playlists {
+                DatabaseManager.shared.replaceTrackInPlaylist(
+                    playlistID: pl.id,
+                    oldTrackID: oldTrack.id,
+                    newTrackID: finalTrack.id
+                )
+            }
+            return finalTrack
+        }.value
+
+        guard let newTrack = savedTrack else { return nil }
+        player.replaceTrackInLiveQueue(oldTrackID: oldTrack.id, with: newTrack)
+        reloadLibrary()
+        if shouldAutoDownload && newTrack.canStream && !newTrack.isAvailableOffline {
+            downloads.enqueue([newTrack])
+        }
+        showToast(playlists.count == 1 ? "Трек заменён в «\(playlists[0].title)»" : "Трек заменён в \(playlists.count) плейлистах")
+        return newTrack
+    }
+
+    // MARK: - Artist Resolution for Cross-App Navigation
+
+    struct ArtistChoice: Identifiable, Hashable, Sendable {
+        var id: String { key }
+        let key: String
+        let name: String
+    }
+
+    func artistChoices(for track: Track) -> [ArtistChoice] {
+        let resolved = ArtistResolver.resolve(track: track)
+        var choices: [ArtistChoice] = []
+        var seen = Set<String>()
+
+        let primaryKey = track.effectiveArtistKey.isEmpty ? resolved.artistKey : track.effectiveArtistKey
+        let primaryName = track.displayArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !primaryKey.isEmpty && seen.insert(primaryKey).inserted {
+            let groupName = groupedArtists.first(where: { $0.artistKey == primaryKey })?.name ?? (primaryName.isEmpty ? resolved.canonicalArtist : primaryName)
+            choices.append(ArtistChoice(key: primaryKey, name: groupName))
+        }
+
+        for (idx, fKey) in resolved.featuredArtistKeys.enumerated() where !fKey.isEmpty && seen.insert(fKey).inserted {
+            let fallbackName = resolved.featuredArtists.indices.contains(idx) ? resolved.featuredArtists[idx] : fKey
+            let groupName = groupedArtists.first(where: { $0.artistKey == fKey })?.name ?? fallbackName
+            choices.append(ArtistChoice(key: fKey, name: groupName))
+        }
+
+        for fKey in track.featuredArtistKeys where !fKey.isEmpty && seen.insert(fKey).inserted {
+            let groupName = groupedArtists.first(where: { $0.artistKey == fKey })?.name ?? fKey
+            choices.append(ArtistChoice(key: fKey, name: groupName))
+        }
+
+        return choices
+    }
+
+    func artistChoices(for remote: RemoteTrack) -> [ArtistChoice] {
+        let resolved = ArtistResolver.resolve(remoteTrack: remote)
+        var choices: [ArtistChoice] = []
+        var seen = Set<String>()
+
+        if !resolved.artistKey.isEmpty && seen.insert(resolved.artistKey).inserted {
+            let name = groupedArtists.first(where: { $0.artistKey == resolved.artistKey })?.name ?? resolved.canonicalArtist
+            choices.append(ArtistChoice(key: resolved.artistKey, name: name))
+        }
+        for (idx, fKey) in resolved.featuredArtistKeys.enumerated() where !fKey.isEmpty && seen.insert(fKey).inserted {
+            let fallbackName = resolved.featuredArtists.indices.contains(idx) ? resolved.featuredArtists[idx] : fKey
+            let name = groupedArtists.first(where: { $0.artistKey == fKey })?.name ?? fallbackName
+            choices.append(ArtistChoice(key: fKey, name: name))
+        }
+        return choices
+    }
+
+    func resolveArtistGroup(key: String, displayName: String) -> ArtistGroup {
+        let normalizedKey = key.isEmpty ? ArtistResolver.artistKey(for: displayName) : key
+        if let existing = groupedArtists.first(where: { $0.artistKey == normalizedKey }) {
+            return existing
+        }
+        return ArtistGroup(
+            artistKey: normalizedKey,
+            name: displayName.isEmpty ? normalizedKey : displayName,
+            tracks: [],
+            playScore: 0,
+            isVerified: false
+        )
     }
 
     func tracks(for smartKind: SmartPlaylistKind) -> [Track] {

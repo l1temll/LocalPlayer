@@ -5,6 +5,7 @@ struct SearchView: View {
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
+    @EnvironmentObject private var navRouter: AppNavigationRouter
 
     enum SearchScope: String, CaseIterable {
         case local = "Медиатека"
@@ -15,9 +16,16 @@ struct SearchView: View {
     @Binding var path: NavigationPath
     @ObservedObject var session: SearchSessionState
 
+    @Namespace private var scopePillNamespace
     @State private var activeSearchToken = UUID()
     @State private var debounceTask: Task<Void, Never>?
     @State private var recentQueries: [String] = UserDefaults.standard.stringArray(forKey: "lp_recent_search_queries_v1") ?? []
+
+    private var matchingArtists: [ArtistGroup] {
+        let q = session.query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard q.count >= 2 else { return [] }
+        return Array(container.groupedArtists.filter { $0.name.lowercased().contains(q) }.prefix(8))
+    }
 
     private var localMatches: [Track] {
         let q = session.query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -32,10 +40,10 @@ struct SearchView: View {
     var body: some View {
         NavigationStack(path: $path) {
             ZStack {
-                theme.backgroundColor.ignoresSafeArea()
+                AmbientTopGlowBackground(topGlowOpacity: 0.18)
 
                 VStack(spacing: 0) {
-                    VStack(spacing: 10) {
+                    VStack(spacing: 12) {
                         HStack(spacing: 8) {
                             Image(systemName: "magnifyingglass")
                                 .foregroundStyle(.secondary)
@@ -65,31 +73,49 @@ struct SearchView: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .background(theme.elevatedColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
-                        )
+                        .liquidGlass(cornerRadius: 15)
 
-                        Picker("Источник", selection: $session.scope) {
-                            ForEach(SearchScope.allCases, id: \.self) { s in
-                                Text(s.rawValue).tag(s)
+                        // Sliding Liquid Glass Segmented Control
+                        HStack(spacing: 4) {
+                            ForEach(SearchScope.allCases, id: \.self) { scopeItem in
+                                let active = (session.scope == scopeItem)
+                                Button {
+                                    theme.triggerHaptic(.light)
+                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.76)) {
+                                        session.scope = scopeItem
+                                    }
+                                    if !session.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && scopeItem != .local {
+                                        performSearch()
+                                    }
+                                } label: {
+                                    Text(scopeItem.rawValue)
+                                        .font(.system(size: 12.5, weight: active ? .bold : .medium))
+                                        .foregroundStyle(active ? theme.primaryTextColor : theme.secondaryTextColor)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 8)
+                                        .background {
+                                            if active {
+                                                Capsule()
+                                                    .fill(Color.white.opacity(0.13))
+                                                    .overlay(
+                                                        Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.5)
+                                                    )
+                                                    .matchedGeometryEffect(id: "searchScopePill", in: scopePillNamespace)
+                                            }
+                                        }
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
-                        .pickerStyle(.segmented)
-                        .onChange(of: session.scope) { _, _ in
-                            if !session.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && session.scope != .local {
-                                performSearch()
-                            }
-                        }
+                        .padding(4)
+                        .liquidGlassCapsule()
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 6)
                     .padding(.bottom, 10)
-                    .background(theme.backgroundColor)
-
-                    Divider()
-                        .background(Color.white.opacity(0.08))
 
                     if session.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         appleMusicBrowseGrid
@@ -122,7 +148,7 @@ struct SearchView: View {
             }
             .navigationTitle("Поиск")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+            .withAppNavDestinations()
         }
     }
 
@@ -161,7 +187,7 @@ struct SearchView: View {
                                         .foregroundStyle(theme.primaryTextColor)
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 7)
-                                        .background(theme.elevatedColor, in: Capsule())
+                                        .liquidGlassCapsule()
                                     }
                                     .buttonStyle(.pressScale)
                                 }
@@ -268,24 +294,48 @@ struct SearchView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity, minHeight: 96, alignment: .leading)
-            .background(
-                LinearGradient(
-                    colors: [tint.opacity(0.14), theme.elevatedColor],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
-            .clipShape(RoundedRectangle(cornerRadius: CGFloat(theme.config.cardCornerRadius), style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: CGFloat(theme.config.cardCornerRadius), style: .continuous)
-                    .stroke(Color.white.opacity(0.10), lineWidth: 0.7)
-            )
+            .liquidGlass(cornerRadius: 18, tint: tint.opacity(0.14))
         }
         .buttonStyle(.pressScale)
     }
 
+    @ViewBuilder
+    private var matchingArtistsRow: some View {
+        if !matchingArtists.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Исполнители")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 12) {
+                        ForEach(matchingArtists) { artist in
+                            Button {
+                                theme.triggerHaptic(.light)
+                                navRouter.openArtist(artist, container: container)
+                            } label: {
+                                VStack(spacing: 6) {
+                                    ArtistAvatarView(group: artist, size: 58, showVerifiedBadge: true)
+                                    Text(artist.name)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(theme.primaryTextColor)
+                                        .lineLimit(1)
+                                }
+                                .frame(width: 72)
+                            }
+                            .buttonStyle(.pressScale)
+                        }
+                    }
+                }
+            }
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+        }
+    }
+
     private var localResultsList: some View {
         List {
+            matchingArtistsRow
             ForEach(Array(localMatches.enumerated()), id: \.element.id) { idx, track in
                 TrackRowView(track: track) {
                     player.playQueue(localMatches, startIndex: idx)
@@ -300,6 +350,8 @@ struct SearchView: View {
 
     private var remoteResultsList: some View {
         List {
+            matchingArtistsRow
+
             if !session.remoteResults.isEmpty {
                 Text("Найдено треков: \(session.remoteResults.count)\(session.nextCursor != nil ? "+" : "")")
                     .font(.caption.weight(.medium))
@@ -363,6 +415,16 @@ struct SearchView: View {
                             .foregroundStyle(alreadyOffline ? theme.offlineGreen : theme.accentColor)
                     }
                     .buttonStyle(.plain)
+
+                    Menu {
+                        remoteContextMenuItems(for: remote)
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 32)
+                            .contentShape(Rectangle())
+                    }
                 }
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -370,25 +432,7 @@ struct SearchView: View {
                     _ = container.saveRemoteTrack(remote, playImmediately: true, download: false)
                 }
                 .contextMenu {
-                    Button {
-                        let saved = container.saveRemoteTrack(remote, playImmediately: false, download: false)
-                        container.addToPlaylistTrack = saved
-                    } label: {
-                        Label("Добавить в плейлист", systemImage: "text.badge.plus")
-                    }
-                    Button {
-                        let saved = container.saveRemoteTrack(remote, playImmediately: false, download: false)
-                        player.enqueueNext(saved)
-                        container.showToast("Играет следующим")
-                    } label: {
-                        Label("Играть следующим", systemImage: "text.line.first.and.arrowtriangle.forward")
-                    }
-                    Button {
-                        _ = container.saveRemoteTrack(remote, playImmediately: false, download: true)
-                        container.showToast("Добавлено в загрузки")
-                    } label: {
-                        Label("Скачать офлайн", systemImage: "arrow.down.circle")
-                    }
+                    remoteContextMenuItems(for: remote)
                 }
                 .onAppear {
                     if remote.id == session.remoteResults.last?.id, session.nextCursor != nil {
@@ -422,6 +466,50 @@ struct SearchView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
+    }
+
+    @ViewBuilder
+    private func remoteContextMenuItems(for remote: RemoteTrack) -> some View {
+        let artistChoices = container.artistChoices(for: remote)
+        if artistChoices.count > 1 {
+            Menu {
+                ForEach(artistChoices) { choice in
+                    Button {
+                        navRouter.openArtist(key: choice.key, name: choice.name, container: container)
+                    } label: {
+                        Label(choice.name, systemImage: "person.circle")
+                    }
+                }
+            } label: {
+                Label("Перейти к артисту", systemImage: "person.circle")
+            }
+        } else if let primary = artistChoices.first {
+            Button {
+                navRouter.openArtist(key: primary.key, name: primary.name, container: container)
+            } label: {
+                Label("Перейти к артисту", systemImage: "person.circle")
+            }
+        }
+
+        Button {
+            let saved = container.saveRemoteTrack(remote, playImmediately: false, download: false)
+            container.addToPlaylistTrack = saved
+        } label: {
+            Label("Добавить в плейлист", systemImage: "text.badge.plus")
+        }
+        Button {
+            let saved = container.saveRemoteTrack(remote, playImmediately: false, download: false)
+            player.enqueueNext(saved)
+            container.showToast("Играет следующим")
+        } label: {
+            Label("Играть следующим", systemImage: "text.line.first.and.arrowtriangle.forward")
+        }
+        Button {
+            _ = container.saveRemoteTrack(remote, playImmediately: false, download: true)
+            container.showToast("Добавлено в загрузки")
+        } label: {
+            Label("Скачать офлайн", systemImage: "arrow.down.circle")
+        }
     }
 
     private func formatDuration(_ seconds: Double) -> String {

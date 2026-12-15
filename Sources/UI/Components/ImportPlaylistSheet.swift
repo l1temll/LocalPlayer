@@ -185,7 +185,7 @@ struct ImportPlaylistSheet: View {
                     Text("Импортировано: \(reportMatchedCount) • Не найдено: \(reportUnmatchedTracks.count)")
                         .font(.headline)
                         .foregroundStyle(theme.primaryTextColor)
-                    Text("Треки ниже не прошли строгую проверку совпадения названия, артиста и длительности, поэтому не были заменены случайными версиями.")
+                    Text("Треки ниже не прошли строгую проверку совпадения. Они сохранены в плейлисте в разделе «Не загрузилось» — там их можно найти вручную.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

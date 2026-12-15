@@ -13,9 +13,20 @@ struct PlaylistDetailView: View {
     @State private var searchQuery: String = ""
     @State private var filteredTracks: [Track] = []
     @State private var isRefreshing: Bool = false
+    @State private var missingCount: Int = 0
+    @State private var showMissingSheet: Bool = false
+    @State private var replacingTrack: Track?
 
     private var offlineCount: Int {
         tracks.filter(\.isAvailableOffline).count
+    }
+
+    private var failedCount: Int {
+        tracks.filter { $0.downloadState == .failed }.count
+    }
+
+    private var totalIssueCount: Int {
+        missingCount + failedCount
     }
 
     private var totalDurationText: String {
@@ -29,7 +40,7 @@ struct PlaylistDetailView: View {
 
     var body: some View {
         ZStack {
-            theme.backgroundColor.ignoresSafeArea()
+            AmbientTopGlowBackground(topGlowOpacity: 0.18)
 
             List {
                 VStack(spacing: 14) {
@@ -67,28 +78,50 @@ struct PlaylistDetailView: View {
 
                     HStack(spacing: 12) {
                         Button {
-                            player.playQueue(tracks, startIndex: 0)
+                            player.playQueue(tracks, startIndex: 0, playlistID: playlist.id)
                         } label: {
                             Label("Слушать", systemImage: "play.fill")
                                 .font(.system(size: 15, weight: .semibold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
-                                .background(theme.elevatedColor)
+                                .liquidGlass(cornerRadius: 12)
                                 .foregroundStyle(theme.accentColor)
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
                         .buttonStyle(.pressScale)
 
                         Button {
-                            player.playQueue(tracks, startIndex: 0, shuffled: true)
+                            player.playQueue(tracks, startIndex: 0, shuffled: true, playlistID: playlist.id)
                         } label: {
                             Label("Перемешать", systemImage: "shuffle")
                                 .font(.system(size: 15, weight: .semibold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
-                                .background(theme.elevatedColor)
+                                .liquidGlass(cornerRadius: 12)
                                 .foregroundStyle(theme.accentColor)
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.pressScale)
+                    }
+
+                    if totalIssueCount > 0 {
+                        Button {
+                            theme.triggerHaptic(.light)
+                            showMissingSheet = true
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.orange)
+                                Text("Не загрузилось: \(totalIssueCount) треков")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(theme.primaryTextColor)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(theme.secondaryTextColor)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .liquidGlass(cornerRadius: 13)
                         }
                         .buttonStyle(.pressScale)
                     }
@@ -130,8 +163,14 @@ struct PlaylistDetailView: View {
                 } else {
                     ForEach(Array(displayTracks.enumerated()), id: \.element.id) { idx, track in
                         let realIdx = indexByID[track.id] ?? idx
-                        TrackRowView(track: track, trackNumber: realIdx + 1) {
-                            player.playQueue(tracks, startIndex: realIdx)
+                        TrackRowView(
+                            track: track,
+                            trackNumber: realIdx + 1,
+                            onReplaceTrack: { target in
+                                replacingTrack = target
+                            }
+                        ) {
+                            player.playQueue(tracks, startIndex: realIdx, playlistID: playlist.id)
                         }
                         .listRowBackground(Color.clear)
                         .listRowSeparatorTint(Color.white.opacity(0.08))
@@ -162,23 +201,60 @@ struct PlaylistDetailView: View {
         .searchable(text: $searchQuery, prompt: "Поиск в плейлисте")
         .trackPushedDetail(container)
         .toolbar {
-            if let src = playlist.sourceURL, !src.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
                     Button {
-                        refreshFromSource()
+                        showMissingSheet = true
                     } label: {
-                        if isRefreshing {
-                            ProgressView()
-                                .tint(theme.accentColor)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(theme.accentColor)
+                        Label(
+                            totalIssueCount > 0 ? "Незагрузившиеся треки (\(totalIssueCount))" : "Незагрузившиеся треки",
+                            systemImage: "exclamationmark.triangle"
+                        )
+                    }
+
+                    if tracks.contains(where: { !$0.isAvailableOffline && $0.canStream }) {
+                        Button {
+                            downloads.enqueue(tracks)
+                            container.showToast("Поставлено в очередь загрузки")
+                        } label: {
+                            Label("Скачать весь плейлист офлайн", systemImage: "arrow.down.circle")
                         }
                     }
-                    .disabled(isRefreshing)
+
+                    if let src = playlist.sourceURL, !src.isEmpty {
+                        Button {
+                            refreshFromSource()
+                        } label: {
+                            Label("Обновить из источника", systemImage: "arrow.clockwise")
+                        }
+                        .disabled(isRefreshing)
+                    }
+                } label: {
+                    if isRefreshing {
+                        ProgressView()
+                            .tint(theme.accentColor)
+                    } else {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(theme.accentColor)
+                    }
                 }
             }
+        }
+        .sheet(isPresented: $showMissingSheet) {
+            MissingPlaylistTracksView(playlist: playlist) {
+                loadTracks()
+            }
+            .environmentObject(container)
+            .environmentObject(downloads)
+            .environmentObject(theme)
+        }
+        .sheet(item: $replacingTrack) { track in
+            ManualPlaylistTrackSearchSheet(mode: .replaceTrack(playlists: [playlist], oldTrack: track)) {
+                loadTracks()
+            }
+            .environmentObject(container)
+            .environmentObject(theme)
         }
         .onAppear { loadTracks() }
         .onChange(of: searchQuery) { _, newValue in
@@ -205,8 +281,10 @@ struct PlaylistDetailView: View {
         let pid = playlist.id
         Task.detached(priority: .utility) {
             let fetched = DatabaseManager.shared.fetchTracks(inPlaylist: pid)
+            let missing = DatabaseManager.shared.fetchMissingTracks(inPlaylist: pid).count
             await MainActor.run {
                 tracks = fetched
+                missingCount = missing
                 rebuildIndexMap()
                 applySearchFilter(query: searchQuery)
             }

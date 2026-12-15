@@ -3,18 +3,21 @@ import UniformTypeIdentifiers
 
 struct HomeView: View {
     @Environment(\.bottomScrollClearance) private var bottomScrollClearance
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var network: NetworkMonitor
     @EnvironmentObject private var theme: ThemeManager
+    @EnvironmentObject private var navRouter: AppNavigationRouter
 
     @Binding var path: NavigationPath
 
     @State private var showAudioImporter = false
     @State private var showFolderImporter = false
     @State private var showSettingsSheet = false
-    @State private var heroSelectedMode: WaveMode = .myWave
     @State private var moreDiscovery: Bool = AudioPlayerManager.shared.waveMoreDiscovery
+    @State private var isHomeVisible = true
+    @State private var vinylBurstTrigger = 0
 
     private var audioOnlyTypes: [UTType] {
         var types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff, .mpeg4Movie]
@@ -29,11 +32,12 @@ struct HomeView: View {
     var body: some View {
         NavigationStack(path: $path) {
             ZStack {
-                theme.backgroundColor.ignoresSafeArea()
+                AmbientTopGlowBackground(topGlowOpacity: 0.24)
 
                 ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 22) {
+                    VStack(alignment: .leading, spacing: 24) {
                         topHeaderBar
+                            .padding(.horizontal, 16)
 
                         ForEach(theme.visibleHomeSections) { section in
                             sectionView(for: section)
@@ -41,39 +45,18 @@ struct HomeView: View {
 
                         if container.tracks.isEmpty {
                             emptyOnboardingCard
+                                .padding(.horizontal, 16)
                         }
                     }
-                    .padding(.horizontal, 16)
                     .padding(.top, 8)
                     .padding(.bottom, 12)
                 }
                 .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
             }
             .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(for: AppNavRoute.self) { route in
-                switch route {
-                case .recentTracks:
-                    RecentTracksListView()
-                case .playlistsList:
-                    PlaylistsListView()
-                case .artistsList:
-                    ArtistsListView()
-                case .albumsList:
-                    AlbumsListView()
-                case .songsCollection(let title, let mode):
-                    SongsCollectionView(title: title, sourceMode: mode)
-                case .playlistDetail(let playlist):
-                    PlaylistDetailView(playlist: playlist)
-                case .smartPlaylist(let kind):
-                    SmartPlaylistDetailView(kind: kind)
-                case .artistDetail(let group):
-                    ArtistDetailView(group: group)
-                case .albumDetail(let album):
-                    AlbumDetailView(album: album)
-                case .manageOffline:
-                    ManageOfflineView()
-                }
-            }
+            .withAppNavDestinations()
+            .onAppear { isHomeVisible = true }
+            .onDisappear { isHomeVisible = false }
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsView(isPresentedAsSheet: true)
                     .environmentObject(container)
@@ -112,7 +95,8 @@ struct HomeView: View {
         HStack(spacing: 12) {
             HStack(spacing: 8) {
                 Text("lplay")
-                    .font(.system(size: 28, weight: .heavy))
+                    .font(.system(size: 32, weight: .heavy))
+                    .tracking(-0.5)
                     .foregroundStyle(theme.primaryTextColor)
 
                 if !network.isConnected {
@@ -135,9 +119,8 @@ struct HomeView: View {
                     Image(systemName: "paintbrush.pointed.fill")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(theme.accentColor)
-                        .frame(width: 36, height: 36)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
+                        .frame(width: 38, height: 38)
+                        .liquidGlassCircle()
                 }
                 .buttonStyle(.pressScale)
 
@@ -151,12 +134,11 @@ struct HomeView: View {
                         showSettingsSheet = true
                     }
                 } label: {
-                    Image(systemName: "person.crop.circle.fill")
-                        .font(.system(size: 20, weight: .semibold))
+                    Image(systemName: "person.fill")
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(theme.primaryTextColor.opacity(0.9))
-                        .frame(width: 36, height: 36)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
+                        .frame(width: 38, height: 38)
+                        .liquidGlassCircle()
                 }
                 .buttonStyle(.pressScale)
             }
@@ -169,26 +151,32 @@ struct HomeView: View {
         case .statusPill:
             if !network.isConnected || container.pendingDownloadsCount > 0 {
                 statusPill
+                    .padding(.horizontal, 16)
             }
         case .topPicks:
-            yandexWaveHero
+            openWaveHero
         case .recentlyPlayed:
             if !container.recentlyPlayed.isEmpty {
                 recentlyPlayedSection
+                    .padding(.horizontal, 16)
             }
         case .favoriteArtists:
             if !container.favoriteArtists.isEmpty {
                 favoriteArtistsSection
+                    .padding(.horizontal, 16)
             }
         case .smartPlaylists:
             if !container.tracks.isEmpty {
                 smartPlaylistsSection
+                    .padding(.horizontal, 16)
             }
         case .quickImport:
             quickActionsRow
+                .padding(.horizontal, 16)
         case .playlists:
             if !container.playlists.isEmpty {
                 playlistsPreviewSection
+                    .padding(.horizontal, 16)
             }
         case .waveModes:
             EmptyView()
@@ -226,173 +214,103 @@ struct HomeView: View {
         .adaptiveCard(radius: 12)
     }
 
-    // MARK: - Yandex Music Hero "Моя волна"
+    // MARK: - Open Hero "Моя волна" (No Box, Vinyl Disc + Equalizer Bars on Right)
 
-    private var isWaveActivelyPlaying: Bool {
-        player.activeWaveMode != nil && player.isPlaying
+    private var isMyWavePlaying: Bool {
+        player.activeWaveMode == .myWave && player.isPlaying
     }
 
-    private var yandexWaveHero: some View {
-        let r = CGFloat(max(theme.config.cardCornerRadius, 22))
-        let displayMode = player.activeWaveMode ?? heroSelectedMode
+    private var shouldAnimateHeroVinyl: Bool {
+        player.isPlaying
+            && isHomeVisible
+            && container.selectedTab == .listen
+            && !container.isShowingNowPlaying
+            && scenePhase == .active
+    }
 
-        return ZStack(alignment: .bottom) {
-            OrganicWaveGradientView(
+    private var openWaveHero: some View {
+        ZStack(alignment: .trailing) {
+            MyWaveVinylHeroView(
                 accent: theme.accentColor,
-                isPlaying: isWaveActivelyPlaying
+                shouldAnimate: shouldAnimateHeroVinyl,
+                burstTrigger: vinylBurstTrigger
             )
+            .offset(x: 68)
+            .allowsHitTesting(false)
 
-            VStack(spacing: 14) {
-                HStack {
-                    Label("LPLAY • ВОЛНА", systemImage: "sparkles")
-                        .font(.system(size: 11, weight: .heavy))
-                        .tracking(1.1)
-                        .foregroundStyle(.white.opacity(0.82))
-                    Spacer()
-                    if isWaveActivelyPlaying, let cur = player.currentTrack {
-                        Text(cur.title)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.8))
-                            .lineLimit(1)
-                            .frame(maxWidth: 160, alignment: .trailing)
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.top, 16)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("ПЕРСОНАЛЬНЫЙ ПОТОК")
+                    .font(.system(size: 11, weight: .bold))
+                    .tracking(1.1)
+                    .foregroundStyle(theme.secondaryTextColor)
 
-                Spacer(minLength: 4)
+                Text("Моя волна")
+                    .font(.system(size: 34, weight: .heavy))
+                    .foregroundStyle(theme.primaryTextColor)
 
-                // Center Play / Pause Wave Button
-                Button {
-                    if player.activeWaveMode == displayMode && player.currentTrack != nil {
-                        player.togglePlayPause()
-                    } else {
-                        heroSelectedMode = displayMode
-                        container.startWave(mode: displayMode, moreDiscovery: moreDiscovery)
-                    }
-                } label: {
-                    VStack(spacing: 10) {
-                        HStack(spacing: 10) {
-                            Image(systemName: isWaveActivelyPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 20, weight: .bold))
-                            Text(isWaveActivelyPlaying ? "Пауза" : displayMode.rawValue)
-                                .font(.system(size: 22, weight: .heavy))
+                Text("Новая музыка на основе вашего вкуса")
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(theme.secondaryTextColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.trailing, 130)
+
+                HStack(spacing: 10) {
+                    Button {
+                        theme.triggerHaptic(.medium)
+                        vinylBurstTrigger += 1
+                        if player.activeWaveMode == .myWave && player.currentTrack != nil {
+                            player.togglePlayPause()
+                        } else {
+                            container.startWave(mode: .myWave, moreDiscovery: moreDiscovery)
                         }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 26)
-                        .padding(.vertical, 14)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .background(theme.accentColor.opacity(0.42), in: Capsule())
-                        .overlay(
-                            Capsule().stroke(Color.white.opacity(0.32), lineWidth: 0.8)
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: isMyWavePlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: 13, weight: .bold))
+                            Text(isMyWavePlaying ? "Пауза" : "Слушать")
+                                .font(.system(size: 14, weight: .bold))
+                        }
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 11)
+                        .background(Color.white, in: Capsule())
+                    }
+                    .buttonStyle(.pressScale)
+
+                    Button {
+                        theme.triggerHaptic(.medium)
+                        vinylBurstTrigger += 1
+                        moreDiscovery.toggle()
+                        player.waveMoreDiscovery = moreDiscovery
+                        container.startWave(mode: .myWave, moreDiscovery: moreDiscovery)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(moreDiscovery ? theme.accentColor : theme.primaryTextColor)
+                            Text("Больше нового")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(theme.primaryTextColor)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .liquidGlassCapsule(
+                            tint: moreDiscovery
+                                ? theme.accentColor.opacity(0.28)
+                                : Color(white: 0.09).opacity(0.58)
                         )
-                        .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
-
-                        Text(displayMode.subtitle)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.84))
-                            .lineLimit(1)
                     }
+                    .buttonStyle(.pressScale)
                 }
-                .buttonStyle(.pressScale)
-
-                Spacer(minLength: 4)
-
-                // Horizontal Glass Mode Chips
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(WaveMode.allCases) { mode in
-                            let selected = (displayMode == mode)
-                            Button {
-                                heroSelectedMode = mode
-                                container.startWave(mode: mode, moreDiscovery: moreDiscovery)
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: mode.systemImage)
-                                        .font(.system(size: 11, weight: .semibold))
-                                    Text(mode == .discovery ? "Новое" : mode.rawValue)
-                                        .font(.system(size: 12, weight: .semibold))
-                                }
-                                .foregroundStyle(selected ? .black : .white.opacity(0.92))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(selected ? Color.white : Color.white.opacity(0.14), in: Capsule())
-                                .overlay(
-                                    Capsule().stroke(Color.white.opacity(selected ? 0 : 0.2), lineWidth: 0.6)
-                                )
-                            }
-                            .buttonStyle(.pressScale)
-                        }
-
-                        Button {
-                            theme.triggerHaptic(.light)
-                            moreDiscovery.toggle()
-                            player.waveMoreDiscovery = moreDiscovery
-                            if player.activeWaveMode == .myWave {
-                                container.startWave(mode: .myWave, moreDiscovery: moreDiscovery)
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: moreDiscovery ? "sparkles" : "sparkle")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text("Больше нового")
-                                    .font(.system(size: 12, weight: .semibold))
-                            }
-                            .foregroundStyle(moreDiscovery ? .black : .white.opacity(0.92))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(moreDiscovery ? Color.white : Color.white.opacity(0.14), in: Capsule())
-                            .overlay(
-                                Capsule().stroke(Color.white.opacity(moreDiscovery ? 0 : 0.2), lineWidth: 0.6)
-                            )
-                        }
-                        .buttonStyle(.pressScale)
-
-                        Button {
-                            container.playRandomAll()
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "shuffle")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text("Всё вперемешку")
-                                    .font(.system(size: 12, weight: .semibold))
-                            }
-                            .foregroundStyle(.white.opacity(0.92))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(Color.white.opacity(0.14), in: Capsule())
-                            .overlay(
-                                Capsule().stroke(Color.white.opacity(0.2), lineWidth: 0.6)
-                            )
-                        }
-                        .buttonStyle(.pressScale)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
-                }
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 5).onChanged { v in
-                        if abs(v.translation.width) > abs(v.translation.height) {
-                            container.suppressTabSwipeBriefly()
-                        }
-                    }
-                )
+                .padding(.top, 4)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
         }
-        .frame(height: 270)
-        .clipShape(RoundedRectangle(cornerRadius: r, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: r, style: .continuous)
-                .stroke(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.26), Color.white.opacity(0.06)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.7
-                )
-        )
-        .shadow(color: theme.accentColor.opacity(isWaveActivelyPlaying ? 0.28 : 0.14), radius: 18, y: 8)
+        .frame(minHeight: 196)
+        .clipped()
     }
 
     // MARK: - Recently Played
@@ -425,11 +343,11 @@ struct HomeView: View {
                                     cornerRadius: CGFloat(theme.config.trackArtworkRadius + 2),
                                     size: cardSize
                                 )
-                                Text(track.title)
+                                Text(track.displayTitle)
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(theme.primaryTextColor)
                                     .lineLimit(1)
-                                Text(track.artist)
+                                Text(track.displayArtist)
                                     .font(.system(size: 11))
                                     .foregroundStyle(theme.secondaryTextColor)
                                     .lineLimit(1)
@@ -437,6 +355,24 @@ struct HomeView: View {
                             .frame(width: cardSize, alignment: .leading)
                         }
                         .buttonStyle(.pressScale)
+                        .contextMenu {
+                            Button {
+                                navRouter.openArtist(for: track, container: container)
+                            } label: {
+                                Label("Перейти к артисту", systemImage: "person.circle")
+                            }
+                            Button {
+                                player.enqueueNext(track)
+                                container.showToast("Играет следующим")
+                            } label: {
+                                Label("Играть следующим", systemImage: "text.insert")
+                            }
+                            Button {
+                                container.addToPlaylistTrack = track
+                            } label: {
+                                Label("Добавить в плейлист...", systemImage: "text.badge.plus")
+                            }
+                        }
                     }
                 }
             }
@@ -575,11 +511,7 @@ struct HomeView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 13)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(Color.white.opacity(0.14), lineWidth: 0.6)
-                )
+                .liquidGlass(cornerRadius: 14)
             }
             .buttonStyle(.pressScale)
 
@@ -609,11 +541,7 @@ struct HomeView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 13)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(Color.white.opacity(0.14), lineWidth: 0.6)
-                )
+                .liquidGlass(cornerRadius: 14)
             }
         }
     }
@@ -679,45 +607,156 @@ struct HomeView: View {
     }
 }
 
-// MARK: - Animated Organic Gradient for Yandex Wave Hero
+// MARK: - Open Hero Vinyl Disc + Equalizer Bars (60 FPS, Preserves Angle on Pause)
 
-private struct OrganicWaveGradientView: View {
-    @EnvironmentObject private var container: AppContainer
+private struct MyWaveVinylHeroView: View {
     let accent: Color
-    let isPlaying: Bool
+    let shouldAnimate: Bool
+    let burstTrigger: Int
+
+    @State private var accumulatedAngle: Double = 0
+    @State private var lastTick: Date?
+    @State private var burstActive = false
+
+    private let discSize: CGFloat = 212
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !isPlaying || container.isShowingNowPlaying || container.selectedTab != .listen)) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate * (isPlaying ? 0.85 : 0.35)
-            let dx1 = CGFloat(sin(t) * 0.18)
-            let dy1 = CGFloat(cos(t * 0.7) * 0.18)
-            let dx2 = CGFloat(cos(t * 0.9) * 0.20)
-            let dy2 = CGFloat(sin(t * 0.6) * 0.20)
-
-            ZStack {
-                Color(red: 0.08, green: 0.07, blue: 0.11)
-
-                RadialGradient(
-                    colors: [accent.opacity(isPlaying ? 0.92 : 0.72), .clear],
-                    center: UnitPoint(x: 0.28 + dx1, y: 0.26 + dy1),
-                    startRadius: 10,
-                    endRadius: 230
+        ZStack(alignment: .bottom) {
+            Circle()
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            accent.opacity(burstActive ? 0.56 : 0.28),
+                            accent.opacity(0.08),
+                            .clear
+                        ],
+                        center: .center,
+                        startRadius: 20,
+                        endRadius: 140
+                    )
                 )
+                .frame(width: 250, height: 250)
+                .scaleEffect(burstActive ? 1.12 : 1.0)
+                .animation(.easeOut(duration: 0.45), value: burstActive)
 
-                RadialGradient(
-                    colors: [Color(red: 0.48, green: 0.16, blue: 0.86).opacity(isPlaying ? 0.72 : 0.52), .clear],
-                    center: UnitPoint(x: 0.76 + dx2, y: 0.72 + dy2),
-                    startRadius: 10,
-                    endRadius: 240
-                )
-
-                RadialGradient(
-                    colors: [Color(red: 0.98, green: 0.42, blue: 0.18).opacity(isPlaying ? 0.42 : 0.26), .clear],
-                    center: UnitPoint(x: 0.52 - dx1 * 0.7, y: 0.85 - dy2 * 0.5),
-                    startRadius: 8,
-                    endRadius: 200
-                )
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldAnimate)) { timeline in
+                vinylDiscBody
+                    .rotationEffect(.degrees(accumulatedAngle))
+                    .onChange(of: timeline.date) { _, newDate in
+                        if let prev = lastTick, shouldAnimate {
+                            let dt = newDate.timeIntervalSince(prev)
+                            if dt > 0 && dt < 0.5 {
+                                // ~14 seconds per full clockwise rotation (360 / 14 ≈ 25.71 deg/s)
+                                accumulatedAngle = (accumulatedAngle + dt * (360.0 / 14.0)).truncatingRemainder(dividingBy: 360.0)
+                            }
+                        }
+                        lastTick = newDate
+                    }
             }
+
+            WaveVinylEqualizerBarsView(accent: accent, isAnimating: shouldAnimate)
+                .frame(width: 150, height: 54)
+                .offset(x: -18, y: -12)
+        }
+        .onAppear {
+            lastTick = shouldAnimate ? Date() : nil
+        }
+        .onChange(of: shouldAnimate) { _, active in
+            lastTick = active ? Date() : nil
+        }
+        .onChange(of: burstTrigger) { _, _ in
+            burstActive = true
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 380_000_000)
+                burstActive = false
+            }
+        }
+    }
+
+    private var vinylDiscBody: some View {
+        ZStack {
+            Circle()
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            Color(white: 0.16),
+                            Color(white: 0.05),
+                            Color(white: 0.12),
+                            Color(white: 0.04)
+                        ],
+                        center: .center,
+                        startRadius: 28,
+                        endRadius: discSize * 0.5
+                    )
+                )
+                .frame(width: discSize, height: discSize)
+                .overlay(
+                    Circle()
+                        .stroke(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.24), Color.white.opacity(0.04)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1
+                        )
+                )
+
+            // Subtle vinyl specular arc
+            Circle()
+                .trim(from: 0.08, to: 0.34)
+                .stroke(Color.white.opacity(0.10), lineWidth: 14)
+                .frame(width: discSize * 0.72, height: discSize * 0.72)
+                .blur(radius: 6)
+
+            // Center label
+            Circle()
+                .fill(
+                    RadialGradient(
+                        colors: [accent.opacity(0.55), Color(white: 0.08)],
+                        center: .center,
+                        startRadius: 4,
+                        endRadius: 34
+                    )
+                )
+                .frame(width: 64, height: 64)
+                .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.7))
+
+            Circle()
+                .fill(Color.black)
+                .frame(width: 14, height: 14)
+                .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 0.8))
+        }
+        .shadow(color: .black.opacity(0.65), radius: 20, y: 8)
+    }
+}
+
+private struct WaveVinylEqualizerBarsView: View {
+    let accent: Color
+    let isAnimating: Bool
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isAnimating)) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate
+            HStack(alignment: .bottom, spacing: 5) {
+                ForEach(0..<12, id: \.self) { idx in
+                    let fi = Double(idx)
+                    let centerWeight = 1.0 - abs((fi / 11.0) - 0.5) * 0.55
+                    let wave = isAnimating
+                        ? (0.28 + 0.72 * abs(sin(t * (2.6 + fi * 0.24) + fi * 0.75))) * centerWeight
+                        : 0.14 * centerWeight
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [accent, accent.opacity(0.32)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .frame(width: 4.5, height: max(6, 48 * wave))
+                }
+            }
+            .animation(.easeOut(duration: 0.28), value: isAnimating)
         }
     }
 }
@@ -780,7 +819,7 @@ struct RecentTracksListView: View {
 
     var body: some View {
         ZStack {
-            theme.backgroundColor.ignoresSafeArea()
+            AmbientTopGlowBackground(topGlowOpacity: 0.16)
 
             List {
                 ForEach(Array(container.recentlyPlayed.enumerated()), id: \.element.id) { idx, track in

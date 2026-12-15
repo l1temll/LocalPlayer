@@ -337,6 +337,19 @@ struct CustomizationView: View {
 
                     // 9. Now Playing Studio
                     Section("Экран «Сейчас играет»") {
+                        Picker("Свечение за обложкой", selection: $theme.config.nowPlayingGlowMode) {
+                            ForEach(NowPlayingGlowMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+
+                        if theme.config.nowPlayingGlowMode == .themeAccent {
+                            ColorPicker("Цвет свечения и акцента", selection: Binding(
+                                get: { theme.accentColor },
+                                set: { theme.config.accentHex = $0.toHexString() }
+                            ), supportsOpacity: false)
+                        }
+
                         Picker("Фон плеера", selection: $theme.config.nowPlayingBackground) {
                             ForEach(NowPlayingBackdropStyle.allCases) { bg in
                                 Text(bg.rawValue).tag(bg)
@@ -380,10 +393,10 @@ struct CustomizationView: View {
                         }
 
                         Button(role: .destructive) {
-                            theme.applyPreset(.appleMusic)
-                            container.showToast("Сброшено к стандарту Apple Music")
+                            theme.applyPreset(.liquidGlass)
+                            container.showToast("Сброшено к стандарту Liquid Glass")
                         } label: {
-                            Label("Сбросить к стандарту Apple Music", systemImage: "arrow.counterclockwise")
+                            Label("Сбросить к стандарту Liquid Glass", systemImage: "arrow.counterclockwise")
                         }
                     }
                 }

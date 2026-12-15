@@ -57,7 +57,7 @@ struct DownloadsView: View {
     var body: some View {
         NavigationStack(path: $path) {
             ZStack {
-                theme.backgroundColor.ignoresSafeArea()
+                AmbientTopGlowBackground(topGlowOpacity: 0.18)
 
                 List {
                     summaryCard
@@ -175,12 +175,7 @@ struct DownloadsView: View {
                 .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
             }
             .navigationTitle("Загрузки")
-            .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
-            .navigationDestination(for: AppNavRoute.self) { route in
-                if case .manageOffline = route {
-                    ManageOfflineView()
-                }
-            }
+            .withAppNavDestinations()
             .confirmationDialog(
                 "Удалить всю загруженную музыку?",
                 isPresented: $showDeleteAllConfirm,
@@ -267,14 +262,13 @@ struct DownloadsView: View {
                     }
                 } label: {
                     Label(downloads.isPaused ? "Продолжить" : "Пауза", systemImage: downloads.isPaused ? "play.fill" : "pause.fill")
-                        .font(.caption.weight(.semibold))
+                        .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(theme.accentColor)
-                        .foregroundStyle(theme.onAccentColor)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .padding(.vertical, 11)
+                        .liquidGlass(cornerRadius: 14, tint: theme.accentColor.opacity(0.22))
+                        .foregroundStyle(theme.primaryTextColor)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.pressScale)
 
                 if !failedTracks.isEmpty {
                     Button {
@@ -338,7 +332,7 @@ struct DownloadsView: View {
             }
         }
         .padding(16)
-        .adaptiveCard()
+        .liquidGlass(cornerRadius: 18)
     }
 }
 

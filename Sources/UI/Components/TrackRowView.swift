@@ -5,10 +5,12 @@ struct TrackRowView: View {
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var theme: ThemeManager
+    @EnvironmentObject private var navRouter: AppNavigationRouter
 
     let track: Track
     var trackNumber: Int? = nil
     var useCleanMetadata: Bool = false
+    var onReplaceTrack: ((Track) -> Void)? = nil
     var onTap: () -> Void
 
     private var isCurrent: Bool {
@@ -138,6 +140,35 @@ struct TrackRowView: View {
             container.addToPlaylistTrack = track
         } label: {
             Label("Добавить в плейлист...", systemImage: "text.badge.plus")
+        }
+
+        if let onReplaceTrack {
+            Button {
+                onReplaceTrack(track)
+            } label: {
+                Label("Заменить трек", systemImage: "arrow.triangle.2.circlepath")
+            }
+        }
+
+        let artistChoices = container.artistChoices(for: track)
+        if artistChoices.count > 1 {
+            Menu {
+                ForEach(artistChoices) { choice in
+                    Button {
+                        navRouter.openArtist(key: choice.key, name: choice.name, container: container)
+                    } label: {
+                        Label(choice.name, systemImage: "person.circle")
+                    }
+                }
+            } label: {
+                Label("Перейти к артисту", systemImage: "person.circle")
+            }
+        } else if let primary = artistChoices.first {
+            Button {
+                navRouter.openArtist(key: primary.key, name: primary.name, container: container)
+            } label: {
+                Label("Перейти к артисту", systemImage: "person.circle")
+            }
         }
 
         if track.isAvailableOffline && track.canStream {
