@@ -13,8 +13,19 @@ final class AudioPlayerManager: ObservableObject {
     @Published private(set) var currentIndex: Int = 0
     @Published private(set) var isPlaying: Bool = false
     @Published private(set) var isLoadingStream: Bool = false
-    @Published private(set) var isShuffle: Bool = false
+    @Published private(set) var shuffleMode: ShuffleMode = .off
     @Published private(set) var repeatMode: RepeatMode = .off
+
+    var isShuffle: Bool {
+        shuffleMode != .off
+    }
+
+    var currentQueueItem: QueueItem? {
+        guard queueItems.indices.contains(currentIndex) else { return nil }
+        return queueItems[currentIndex]
+    }
+
+    @Published var waveMoreDiscovery: Bool = false
 
     let progressStore = PlaybackProgressStore()
 
@@ -103,7 +114,7 @@ final class AudioPlayerManager: ObservableObject {
     private var crossfadedFromTrackID: String?
     private var fadeGeneration = UUID()
 
-    // Lightweight 3-Track Asset Cache + 1-Track Near-End Warming
+    // Lightweight 3-Track Asset Cache + 2-Track Spotify-like Preload + 1-Track Near-End Warming
     private struct CachedResolvedAsset: Sendable {
         let trackID: String
         let asset: PlaybackAsset
@@ -117,14 +128,22 @@ final class AudioPlayerManager: ObservableObject {
         let createdAt: Date
     }
     private var prefetchedAssets: [String: CachedResolvedAsset] = [:]
+    private var preloadedItems: [String: AVPlayerItem] = [:]
+    private var preloadedBadges: [String: String] = [:]
+    private var unplayableTrackIDs: Set<String> = []
     private var prefetchAttemptedIDs: Set<String> = []
     private var prefetchDelayTask: Task<Void, Never>?
     private var activePrefetchTask: Task<Void, Never>?
+    private var smartShuffleTask: Task<Void, Never>?
+    private var sessionAdaptTask: Task<Void, Never>?
     private var warmedNextItem: WarmedNextEntry?
     private var warmingTask: Task<Void, Never>?
+    private var consecutiveSkips: Int = 0
+    private let maxPrefetchLookahead = 8
     private let maxPrefetchNetworkWindow = 3
+    private let maxPreloadedItems = 2
     private let prefetchTTL: TimeInterval = 20 * 60
-    private let prefetchResolveTimeout: TimeInterval = 8.0
+    private let prefetchResolveTimeout: TimeInterval = 7.0
 
     private var consecutiveErrors: Int = 0
     private var pendingRestoreTime: Double?
@@ -340,27 +359,41 @@ final class AudioPlayerManager: ObservableObject {
 
     // MARK: - Queue & Playback Control
 
-    func playQueue(_ tracks: [Track], startIndex: Int = 0, waveMode: WaveMode? = nil, shuffled: Bool = false) {
+    func playQueue(
+        _ tracks: [Track],
+        startIndex: Int = 0,
+        waveMode: WaveMode? = nil,
+        shuffled: Bool = false,
+        moreDiscovery: Bool? = nil
+    ) {
         guard !tracks.isEmpty else { return }
         flushListeningEvent(wasSkipped: true)
         ThemeManager.shared.triggerHaptic(.light)
         queueGeneration = UUID()
         consecutiveErrors = 0
+        consecutiveSkips = 0
         pendingRestoreTime = nil
         autoSkipTask?.cancel()
+        waveEnrichTask?.cancel()
+        smartShuffleTask?.cancel()
+        sessionAdaptTask?.cancel()
         cancelCrossfade()
+        unplayableTrackIDs.removeAll()
         invalidateAllPrefetch()
         resetWatchdogState()
 
+        if let moreDiscovery {
+            self.waveMoreDiscovery = moreDiscovery
+        }
         self.activeWaveMode = waveMode
         let items = tracks.map { QueueItem(track: $0) }
         self.originalQueue = items
 
         if shuffled {
-            self.isShuffle = true
+            self.shuffleMode = .standard
             self.queueItems = items.shuffled()
             self.currentIndex = 0
-        } else if isShuffle && waveMode == nil {
+        } else if shuffleMode != .off && waveMode == nil {
             let safeIdx = min(max(0, startIndex), items.count - 1)
             let chosen = items[safeIdx]
             var rest = items
@@ -368,9 +401,12 @@ final class AudioPlayerManager: ObservableObject {
             rest.shuffle()
             self.queueItems = [chosen] + rest
             self.currentIndex = 0
+            if shuffleMode == .smart && NetworkMonitor.shared.isConnected {
+                injectSmartShuffleRecommendations(seeds: tracks, generation: queueGeneration)
+            }
         } else {
             if waveMode != nil {
-                self.isShuffle = false
+                self.shuffleMode = .off
             }
             self.queueItems = items
             self.currentIndex = min(max(0, startIndex), items.count - 1)
@@ -380,7 +416,7 @@ final class AudioPlayerManager: ObservableObject {
         loadAndPlayCurrent(autoPlay: true)
 
         if waveMode == .myWave && NetworkMonitor.shared.isConnected && mixOnlineRecommendations {
-            enrichMyWaveOnline(generation: queueGeneration, seed: currentTrack)
+            enrichMyWaveOnline(generation: queueGeneration, seed: currentTrack, moreDiscovery: self.waveMoreDiscovery)
         }
     }
 
@@ -424,6 +460,8 @@ final class AudioPlayerManager: ObservableObject {
         originalQueue.removeAll { item in !queueItems.contains(where: { $0.id == item.id }) }
         for tid in removedTrackIDs {
             prefetchedAssets.removeValue(forKey: tid)
+            preloadedItems.removeValue(forKey: tid)
+            preloadedBadges.removeValue(forKey: tid)
             if warmedNextItem?.trackID == tid { warmedNextItem = nil }
         }
 
@@ -454,6 +492,8 @@ final class AudioPlayerManager: ObservableObject {
         queueItems.removeAll { $0.track.id == trackID }
         originalQueue.removeAll { $0.track.id == trackID }
         prefetchedAssets.removeValue(forKey: trackID)
+        preloadedItems.removeValue(forKey: trackID)
+        preloadedBadges.removeValue(forKey: trackID)
         if warmedNextItem?.trackID == trackID { warmedNextItem = nil }
 
         if queueItems.isEmpty {
@@ -572,8 +612,11 @@ final class AudioPlayerManager: ObservableObject {
         loadTask?.cancel()
         autoSkipTask?.cancel()
         waveEnrichTask?.cancel()
+        smartShuffleTask?.cancel()
+        sessionAdaptTask?.cancel()
         cancelCrossfade()
         avFadeTask?.cancel()
+        unplayableTrackIDs.removeAll()
         invalidateAllPrefetch()
         endResolveBackgroundTask()
         endTransitionBackgroundTask()
@@ -704,14 +747,28 @@ final class AudioPlayerManager: ObservableObject {
         beginCrossfade(toIndex: nextIdx, duration: min(crossfadeSeconds, max(remaining, 1.0)))
     }
 
-    private func resolveNextTrackIndex() -> Int? {
-        if currentIndex + 1 < queueItems.count {
-            return currentIndex + 1
+    private func nextPlayableIndex(after idx: Int) -> Int? {
+        guard !queueItems.isEmpty else { return nil }
+        if idx + 1 < queueItems.count {
+            for i in (idx + 1)..<queueItems.count {
+                if !unplayableTrackIDs.contains(queueItems[i].track.id) {
+                    return i
+                }
+            }
         }
-        if repeatMode == .all && !queueItems.isEmpty {
-            return 0
+        if repeatMode == .all {
+            let upper = min(max(0, idx), queueItems.count)
+            for i in 0..<upper {
+                if !unplayableTrackIDs.contains(queueItems[i].track.id) {
+                    return i
+                }
+            }
         }
         return nil
+    }
+
+    private func resolveNextTrackIndex() -> Int? {
+        nextPlayableIndex(after: currentIndex)
     }
 
     private func beginCrossfade(toIndex nextIdx: Int, duration fadeDuration: Double) {
@@ -759,6 +816,11 @@ final class AudioPlayerManager: ObservableObject {
             let fmt = nextTrack.format.isEmpty ? fileURL.pathExtension.uppercased() : nextTrack.format
             nextBadge = "Офлайн • \(fmt)"
             nextIsOffline = true
+        } else if let preloaded = preloadedItems.removeValue(forKey: nextTrack.id), preloaded.status != .failed {
+            nextItem = preloaded
+            nextBadge = preloadedBadges.removeValue(forKey: nextTrack.id)
+                ?? prefetchedAssets.removeValue(forKey: nextTrack.id)?.badge
+                ?? "Поток • \(nextTrack.sourceBadge)"
         } else if let warmed = takeWarmedNextItem(for: nextTrack.id) {
             nextItem = warmed.item
             nextBadge = warmed.badge
@@ -893,6 +955,25 @@ final class AudioPlayerManager: ObservableObject {
             ThemeManager.shared.triggerHaptic(.light)
             consecutiveErrors = 0
             pendingRestoreTime = nil
+            let isEarlySkip = accumulatedListenTime < 25.0 || (duration > 0 && (currentTime / duration) < 0.72)
+            if isEarlySkip {
+                consecutiveSkips += 1
+                if consecutiveSkips >= 2 {
+                    consecutiveSkips = 0
+                    trimUpcomingDiscoveries(count: 3)
+                }
+            } else {
+                consecutiveSkips = 0
+            }
+        } else {
+            consecutiveSkips = 0
+            if let finished = currentTrack,
+               repeatMode != .one,
+               (discoveredTrackIDs.contains(finished.id) || finished.isDiscovery),
+               (activeWaveMode == .myWave || isAutoplayEnabled),
+               NetworkMonitor.shared.isConnected {
+                adaptSessionOnPositiveSignal(for: finished)
+            }
         }
         flushListeningEvent(wasSkipped: userInitiated)
 
@@ -902,17 +983,13 @@ final class AudioPlayerManager: ObservableObject {
             return
         }
 
-        if currentIndex + 1 < queueItems.count {
-            currentIndex += 1
+        if let nextIdx = nextPlayableIndex(after: currentIndex) {
+            currentIndex = nextIdx
             persistQueueState()
             loadAndPlayCurrent(autoPlay: true)
             if (activeWaveMode != nil || isAutoplayEnabled) && (queueItems.count - currentIndex) <= 4 {
                 refillEndlessWave(advanceOnFinish: false)
             }
-        } else if repeatMode == .all {
-            currentIndex = 0
-            persistQueueState()
-            loadAndPlayCurrent(autoPlay: true)
         } else if activeWaveMode != nil || isAutoplayEnabled {
             refillEndlessWave(advanceOnFinish: true)
         } else {
@@ -921,28 +998,116 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
-    private func enrichMyWaveOnline(generation: UUID, seed: Track?) {
-        waveEnrichTask?.cancel()
-        waveEnrichTask = Task.detached(priority: .utility) { [weak self] in
-            guard let self = self else { return }
-            let allTracks = DatabaseManager.shared.fetchAllTracks()
-            let profile = RecommendationEngine.shared.buildTasteProfile(allTracks: allTracks, seedTrack: seed)
-            let remoteDiscoveries = await RecommendationEngine.shared.fetchOnlineDiscoveries(profile: profile, limit: 16)
-            guard !Task.isCancelled, !remoteDiscoveries.isEmpty else { return }
+    func notifyTrackLiked(_ track: Track) {
+        discoveredTrackIDs.remove(track.id)
+        for idx in queueItems.indices where queueItems[idx].track.id == track.id {
+            queueItems[idx].track.isDiscovery = false
+        }
+        if (track.isDiscovery || activeWaveMode == .myWave), NetworkMonitor.shared.isConnected {
+            adaptSessionOnPositiveSignal(for: track)
+        }
+    }
 
-            let stored = DatabaseManager.shared.batchUpsertTracks(remoteDiscoveries.map { $0.toTrack() })
+    func notifyTrackDisliked(_ track: Track) {
+        trimUpcomingDiscoveries(count: 3)
+    }
+
+    func markTrackAddedToPlaylist(trackID: String) {
+        discoveredTrackIDs.remove(trackID)
+        for idx in queueItems.indices where queueItems[idx].track.id == trackID {
+            queueItems[idx].track.isDiscovery = false
+            queueItems[idx].isSmartRecommendation = false
+        }
+    }
+
+    private func trimUpcomingDiscoveries(count: Int) {
+        guard count > 0, currentIndex + 1 < queueItems.count else { return }
+        var removed = 0
+        var idx = currentIndex + 1
+        var removedIDs: [String] = []
+        while idx < queueItems.count && removed < count {
+            let item = queueItems[idx]
+            if discoveredTrackIDs.contains(item.track.id) || item.track.isDiscovery {
+                removedIDs.append(item.track.id)
+                queueItems.remove(at: idx)
+                removed += 1
+            } else {
+                idx += 1
+            }
+        }
+        guard !removedIDs.isEmpty else { return }
+        let removedSet = Set(removedIDs)
+        originalQueue.removeAll { removedSet.contains($0.track.id) }
+        for tid in removedIDs {
+            preloadedItems.removeValue(forKey: tid)
+            preloadedBadges.removeValue(forKey: tid)
+            prefetchedAssets.removeValue(forKey: tid)
+            if warmedNextItem?.trackID == tid { warmedNextItem = nil }
+        }
+        persistQueueState()
+    }
+
+    private func adaptSessionOnPositiveSignal(for seed: Track) {
+        guard NetworkMonitor.shared.isConnected, seed.sourceID == "soundcloud" else { return }
+        let generation = queueGeneration
+        let existingPairKeys = Set(queueItems.map { "\($0.track.sourceID):\($0.track.remoteID)" })
+        let streamTier = ProviderRegistry.shared.audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi)
+
+        sessionAdaptTask?.cancel()
+        sessionAdaptTask = Task.detached(priority: .utility) { [weak self] in
+            guard let self = self else { return }
+            guard let related = try? await ProviderRegistry.shared.soundCloud.relatedPlayableTracks(trackID: seed.remoteID, limit: 15),
+                  !related.isEmpty else { return }
+
+            let feedback = DatabaseManager.shared.fetchAllFeedback()
+            let dislikedPairs = Set(
+                DatabaseManager.shared.fetchAllTracks()
+                    .filter { feedback[$0.id] == .disliked }
+                    .map { "\($0.sourceID):\($0.remoteID)" }
+            )
+            let seedScript = RecommendationEngine.shared.detectScript(for: seed)
+
+            let filtered = related.filter { rt in
+                let pair = "\(rt.sourceID):\(rt.remoteID)"
+                guard !existingPairKeys.contains(pair), !dislikedPairs.contains(pair) else { return false }
+                if rt.duration > 0 && (rt.duration < 42 || rt.duration > 660) { return false }
+                if seedScript == .cyrillic {
+                    let s = RecommendationEngine.shared.detectScript(title: rt.title, artist: rt.artist, genre: rt.genre)
+                    if s != .cyrillic { return false }
+                }
+                return true
+            }
+            guard !filtered.isEmpty else { return }
+
+            let validated = await self.filterPlayableDiscoveries(Array(filtered.prefix(6)), maxCount: 3, streamTier: streamTier)
+            guard !Task.isCancelled, !validated.isEmpty else { return }
+
+            let stored = DatabaseManager.shared.batchUpsertTracks(validated.map(\.track))
+            var assetsByTrackID: [String: CachedResolvedAsset] = [:]
+            for (idx, storedTrack) in stored.enumerated() where idx < validated.count {
+                assetsByTrackID[storedTrack.id] = CachedResolvedAsset(
+                    trackID: storedTrack.id,
+                    asset: validated[idx].asset,
+                    badge: validated[idx].badge,
+                    createdAt: Date()
+                )
+            }
+
             await MainActor.run { [weak self] in
                 guard let self = self, self.queueGeneration == generation, !self.queueItems.isEmpty else { return }
-                self.onLibraryDiscoveredTracks?()
+                let liveIDs = Set(self.queueItems.map(\.track.id))
+                let fresh = stored.filter { !liveIDs.contains($0.id) }
+                guard !fresh.isEmpty else { return }
 
-                let existingIDs = Set(self.queueItems.map(\.track.id))
-                let freshOnly = stored.filter { !existingIDs.contains($0.id) }
-                guard !freshOnly.isEmpty else { return }
-
-                for t in freshOnly { self.discoveredTrackIDs.insert(t.id) }
+                for (tid, entry) in assetsByTrackID {
+                    self.prefetchedAssets[tid] = entry
+                }
+                for t in fresh {
+                    self.discoveredTrackIDs.insert(t.id)
+                }
 
                 var insertAt = min(self.currentIndex + 2, self.queueItems.count)
-                for track in freshOnly {
+                for track in fresh {
                     let item = QueueItem(track: track)
                     if insertAt <= self.queueItems.count {
                         self.queueItems.insert(item, at: insertAt)
@@ -954,7 +1119,213 @@ final class AudioPlayerManager: ObservableObject {
                     }
                 }
                 self.persistQueueState()
-                self.schedulePrefetchAfterStart()
+                self.schedulePrefetchAfterStart(delaySeconds: 0.8)
+            }
+        }
+    }
+
+    private struct ValidatedDiscovery: Sendable {
+        let track: Track
+        let asset: PlaybackAsset
+        let badge: String
+    }
+
+    /// Pre-validates online discovery candidates using 2 concurrent workers and a 6s timeout per track.
+    /// Never invokes YouTube fallback in background validation.
+    nonisolated private func filterPlayableDiscoveries(
+        _ candidates: [RemoteTrack],
+        maxCount: Int,
+        streamTier: AudioQualityTier
+    ) async -> [ValidatedDiscovery] {
+        guard !candidates.isEmpty, maxCount > 0 else { return [] }
+        let maxWorkers = 2
+        var orderedResults = Array<ValidatedDiscovery?>(repeating: nil, count: candidates.count)
+        var nextIndex = 0
+        var confirmedCount = 0
+
+        await withTaskGroup(of: (Int, ValidatedDiscovery?).self) { group in
+            let initial = min(maxWorkers, candidates.count)
+            for _ in 0..<initial {
+                let idx = nextIndex
+                nextIndex += 1
+                let rt = candidates[idx]
+                group.addTask {
+                    let res = await self.validateSingleDiscovery(rt, streamTier: streamTier)
+                    return (idx, res)
+                }
+            }
+
+            while let (idx, validated) = await group.next() {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+                if let validated {
+                    orderedResults[idx] = validated
+                    confirmedCount += 1
+                    if confirmedCount >= maxCount {
+                        group.cancelAll()
+                        break
+                    }
+                }
+                if nextIndex < candidates.count && confirmedCount < maxCount {
+                    let idx2 = nextIndex
+                    nextIndex += 1
+                    let rt2 = candidates[idx2]
+                    group.addTask {
+                        let res = await self.validateSingleDiscovery(rt2, streamTier: streamTier)
+                        return (idx2, res)
+                    }
+                }
+            }
+        }
+
+        return Array(orderedResults.compactMap { $0 }.prefix(maxCount))
+    }
+
+    nonisolated private func validateSingleDiscovery(
+        _ rt: RemoteTrack,
+        streamTier: AudioQualityTier
+    ) async -> ValidatedDiscovery? {
+        guard let provider = ProviderRegistry.shared.provider(for: rt.sourceID) else { return nil }
+        do {
+            let asset: PlaybackAsset = try await withThrowingTaskGroup(of: PlaybackAsset.self) { group in
+                group.addTask {
+                    try await provider.resolvePlaybackAsset(
+                        trackID: rt.remoteID,
+                        remoteURL: rt.remoteURL,
+                        preferredQuality: streamTier
+                    )
+                }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: 6_000_000_000)
+                    throw PrefetchTimeoutError.timedOut
+                }
+                guard let first = try await group.next() else {
+                    throw PrefetchTimeoutError.timedOut
+                }
+                group.cancelAll()
+                return first
+            }
+            let track = rt.toTrack(isDiscovery: true)
+            let kbpsSuffix = asset.bitrateKbps.map { " \($0)k" } ?? ""
+            let badge: String
+            switch asset.kind {
+            case .remoteDirect(_, _, let fmt):
+                badge = "Поток • \(track.sourceBadge) \(fmt)\(kbpsSuffix)"
+            case .remoteHLS:
+                badge = "Поток • \(track.sourceBadge) HLS\(kbpsSuffix)"
+            case .localFile:
+                badge = "Офлайн"
+            case .localHLSBookmark:
+                badge = "Офлайн • HLS"
+            }
+            return ValidatedDiscovery(track: track, asset: asset, badge: badge)
+        } catch {
+            return nil
+        }
+    }
+
+    private func blendWaveDiscoveries(
+        online: [Track],
+        familiar: [Track],
+        moreDiscovery: Bool
+    ) -> [Track] {
+        guard !online.isEmpty else { return familiar }
+        guard !familiar.isEmpty else { return online }
+
+        // Normal My Wave: 75% new (3 online : 1 familiar)
+        // "Больше нового": 95% new (19 online : 1 familiar)
+        let onlinePerFamiliar = moreDiscovery ? 19 : 3
+        var blended: [Track] = []
+        var seen = Set<String>()
+        var oIdx = 0
+        var fIdx = 0
+
+        while oIdx < online.count {
+            var streak = 0
+            while streak < onlinePerFamiliar && oIdx < online.count {
+                let t = online[oIdx]
+                oIdx += 1
+                if seen.insert(t.id).inserted {
+                    blended.append(t)
+                    streak += 1
+                }
+            }
+            if fIdx < familiar.count {
+                let f = familiar[fIdx]
+                fIdx += 1
+                if seen.insert(f.id).inserted {
+                    blended.append(f)
+                }
+            }
+        }
+        return blended
+    }
+
+    private func enrichMyWaveOnline(generation: UUID, seed: Track?, moreDiscovery: Bool) {
+        let streamTier = ProviderRegistry.shared.audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi)
+        let targetOnlineCount = moreDiscovery ? 20 : 16
+        waveEnrichTask?.cancel()
+        waveEnrichTask = Task.detached(priority: .utility) { [weak self] in
+            guard let self = self else { return }
+            let allTracks = DatabaseManager.shared.fetchAllTracks()
+            let profile = RecommendationEngine.shared.buildTasteProfile(allTracks: allTracks, seedTrack: seed)
+            let remoteDiscoveries = await RecommendationEngine.shared.fetchOnlineDiscoveries(
+                profile: profile,
+                limit: moreDiscovery ? 28 : 22
+            )
+            guard !Task.isCancelled, !remoteDiscoveries.isEmpty else { return }
+
+            let validated = await self.filterPlayableDiscoveries(
+                remoteDiscoveries,
+                maxCount: targetOnlineCount,
+                streamTier: streamTier
+            )
+            guard !Task.isCancelled, !validated.isEmpty else { return }
+
+            let stored = DatabaseManager.shared.batchUpsertTracks(validated.map(\.track))
+            var assetsByTrackID: [String: CachedResolvedAsset] = [:]
+            for (idx, storedTrack) in stored.enumerated() where idx < validated.count {
+                assetsByTrackID[storedTrack.id] = CachedResolvedAsset(
+                    trackID: storedTrack.id,
+                    asset: validated[idx].asset,
+                    badge: validated[idx].badge,
+                    createdAt: Date()
+                )
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self = self, self.queueGeneration == generation, !self.queueItems.isEmpty else { return }
+                self.onLibraryDiscoveredTracks?()
+
+                for (tid, entry) in assetsByTrackID {
+                    self.prefetchedAssets[tid] = entry
+                }
+
+                let playedOrCurrentIDs = Set(self.queueItems.prefix(self.currentIndex + 1).map(\.track.id))
+                let freshOnline = stored.filter { !playedOrCurrentIDs.contains($0.id) }
+                guard !freshOnline.isEmpty else { return }
+
+                for t in freshOnline { self.discoveredTrackIDs.insert(t.id) }
+
+                let existingTailFamiliar = self.queueItems
+                    .dropFirst(self.currentIndex + 1)
+                    .map(\.track)
+                    .filter { !$0.isDiscovery && !self.discoveredTrackIDs.contains($0.id) }
+
+                let blendedTail = self.blendWaveDiscoveries(
+                    online: freshOnline,
+                    familiar: existingTailFamiliar,
+                    moreDiscovery: moreDiscovery
+                )
+
+                let head = Array(self.queueItems.prefix(self.currentIndex + 1))
+                let tailItems = blendedTail.map { QueueItem(track: $0) }
+                self.queueItems = head + tailItems
+                self.originalQueue = self.queueItems
+                self.persistQueueState()
+                self.schedulePrefetchAfterStart(delaySeconds: 0.8)
             }
         }
     }
@@ -968,6 +1339,8 @@ final class AudioPlayerManager: ObservableObject {
         let seed = currentTrack
         let isOnline = NetworkMonitor.shared.isConnected
         let allowMixOnline = mixOnlineRecommendations
+        let moreDiscovery = waveMoreDiscovery
+        let streamTier = ProviderRegistry.shared.audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi)
 
         Task.detached(priority: .utility) { [weak self] in
             defer {
@@ -977,14 +1350,33 @@ final class AudioPlayerManager: ObservableObject {
             }
 
             var storedOnline: [Track] = []
+            var assetsByTrackID: [String: CachedResolvedAsset] = [:]
             if isOnline && allowMixOnline {
                 let allTracksNow = DatabaseManager.shared.fetchAllTracks()
                 let profile = RecommendationEngine.shared.buildTasteProfile(allTracks: allTracksNow, seedTrack: seed)
-                let discoveries = await RecommendationEngine.shared.fetchOnlineDiscoveries(profile: profile, limit: 14)
+                let discoveries = await RecommendationEngine.shared.fetchOnlineDiscoveries(
+                    profile: profile,
+                    limit: moreDiscovery ? 24 : 18
+                )
                 if !discoveries.isEmpty {
-                    storedOnline = DatabaseManager.shared.batchUpsertTracks(discoveries.map { $0.toTrack() })
-                    await MainActor.run { [weak self] in
-                        self?.onLibraryDiscoveredTracks?()
+                    let validated = await self?.filterPlayableDiscoveries(
+                        discoveries,
+                        maxCount: moreDiscovery ? 19 : 15,
+                        streamTier: streamTier
+                    ) ?? []
+                    if !validated.isEmpty {
+                        storedOnline = DatabaseManager.shared.batchUpsertTracks(validated.map(\.track))
+                        for (idx, storedTrack) in storedOnline.enumerated() where idx < validated.count {
+                            assetsByTrackID[storedTrack.id] = CachedResolvedAsset(
+                                trackID: storedTrack.id,
+                                asset: validated[idx].asset,
+                                badge: validated[idx].badge,
+                                createdAt: Date()
+                            )
+                        }
+                        await MainActor.run { [weak self] in
+                            self?.onLibraryDiscoveredTracks?()
+                        }
                     }
                 }
             }
@@ -995,11 +1387,16 @@ final class AudioPlayerManager: ObservableObject {
                 allTracks: allTracks,
                 seedTrack: seed,
                 offlineOnly: !isOnline,
-                limit: 24
+                limit: 24,
+                moreDiscovery: moreDiscovery
             )
 
             await MainActor.run { [weak self] in
                 guard let self = self, self.queueGeneration == generation, !self.queueItems.isEmpty else { return }
+
+                for (tid, entry) in assetsByTrackID {
+                    self.prefetchedAssets[tid] = entry
+                }
 
                 let existingQueueIDs = Set(self.queueItems.suffix(30).map(\.track.id))
                 let onlineFiltered = storedOnline.filter { !existingQueueIDs.contains($0.id) }
@@ -1007,19 +1404,11 @@ final class AudioPlayerManager: ObservableObject {
 
                 for t in onlineFiltered { self.discoveredTrackIDs.insert(t.id) }
 
-                var blended: [Track] = []
-                var seen = Set<String>()
-                let maxCount = max(onlineFiltered.count, localFiltered.count)
-                for idx in 0..<maxCount {
-                    if idx < onlineFiltered.count {
-                        let t = onlineFiltered[idx]
-                        if seen.insert(t.id).inserted { blended.append(t) }
-                    }
-                    if idx < localFiltered.count {
-                        let t = localFiltered[idx]
-                        if seen.insert(t.id).inserted { blended.append(t) }
-                    }
-                }
+                let blended = self.blendWaveDiscoveries(
+                    online: onlineFiltered,
+                    familiar: localFiltered,
+                    moreDiscovery: moreDiscovery
+                )
 
                 let finalTracks = blended.isEmpty ? localFresh : blended
                 let additions = finalTracks.map { QueueItem(track: $0) }
@@ -1027,15 +1416,14 @@ final class AudioPlayerManager: ObservableObject {
                     self.queueItems.append(contentsOf: additions)
                     self.originalQueue.append(contentsOf: additions)
                     if advanceOnFinish {
-                        let nextIdx = self.currentIndex + 1
-                        if self.queueItems.indices.contains(nextIdx) {
+                        if let nextIdx = self.nextPlayableIndex(after: self.currentIndex) {
                             self.currentIndex = nextIdx
                             self.persistQueueState()
                             self.loadAndPlayCurrent(autoPlay: true)
                         }
                     } else {
                         self.persistQueueState()
-                        self.schedulePrefetchAfterStart()
+                        self.schedulePrefetchAfterStart(delaySeconds: 0.8)
                     }
                 } else if advanceOnFinish {
                     self.pause()
@@ -1071,28 +1459,200 @@ final class AudioPlayerManager: ObservableObject {
 
     func toggleShuffle() {
         ThemeManager.shared.triggerHaptic(.light)
-        isShuffle.toggle()
+        let nextMode: ShuffleMode
+        if activeWaveMode == nil {
+            switch shuffleMode {
+            case .off: nextMode = .standard
+            case .standard: nextMode = .smart
+            case .smart: nextMode = .off
+            }
+        } else {
+            nextMode = (shuffleMode == .off) ? .standard : .off
+        }
+        setShuffleMode(nextMode)
+    }
+
+    func setShuffleMode(_ mode: ShuffleMode) {
+        shuffleMode = mode
+        smartShuffleTask?.cancel()
         guard queueItems.indices.contains(currentIndex) else { return }
         let currentItem = queueItems[currentIndex]
 
-        if isShuffle {
-            let head = Array(queueItems[...currentIndex])
-            let tailStart = currentIndex + 1
-            let tail = tailStart < queueItems.count ? Array(queueItems[tailStart...]).shuffled() : []
-            queueItems = head + tail
-        } else if !originalQueue.isEmpty {
-            let liveByID = Dictionary(uniqueKeysWithValues: queueItems.map { ($0.id, $0) })
-            var restored = originalQueue.compactMap { liveByID[$0.id] }
-            let restoredIDs = Set(restored.map(\.id))
-            for item in queueItems where !restoredIDs.contains(item.id) {
-                restored.append(item)
+        switch mode {
+        case .standard:
+            removeSmartRecommendationsFromQueue()
+            if queueItems.indices.contains(currentIndex) {
+                let head = Array(queueItems[...currentIndex])
+                let tailStart = currentIndex + 1
+                let tail = tailStart < queueItems.count ? Array(queueItems[tailStart...]).shuffled() : []
+                queueItems = head + tail
             }
-            queueItems = restored.isEmpty ? queueItems : restored
-            currentIndex = queueItems.firstIndex(where: { $0.id == currentItem.id }) ?? 0
+        case .smart:
+            let seedTracks = originalQueue.filter { !$0.isSmartRecommendation }.map(\.track)
+            if currentIndex + 1 < queueItems.count && !queueItems.contains(where: \.isSmartRecommendation) {
+                let head = Array(queueItems[...currentIndex])
+                let tail = Array(queueItems[(currentIndex + 1)...]).shuffled()
+                queueItems = head + tail
+            }
+            if NetworkMonitor.shared.isConnected {
+                injectSmartShuffleRecommendations(
+                    seeds: seedTracks.isEmpty ? queueItems.map(\.track) : seedTracks,
+                    generation: queueGeneration
+                )
+            }
+        case .off:
+            removeSmartRecommendationsFromQueue()
+            if !originalQueue.isEmpty {
+                let liveByID = Dictionary(uniqueKeysWithValues: queueItems.map { ($0.id, $0) })
+                var restored = originalQueue.compactMap { liveByID[$0.id] }
+                let restoredIDs = Set(restored.map(\.id))
+                for item in queueItems where !restoredIDs.contains(item.id) {
+                    restored.append(item)
+                }
+                queueItems = restored.isEmpty ? queueItems : restored
+                currentIndex = queueItems.firstIndex(where: { $0.id == currentItem.id }) ?? 0
+            }
         }
         warmedNextItem = nil
+        preloadedItems.removeAll()
+        preloadedBadges.removeAll()
         persistQueueState()
-        schedulePrefetchAfterStart(delaySeconds: 0.3)
+        schedulePrefetchAfterStart(delaySeconds: 0.8)
+    }
+
+    private func removeSmartRecommendationsFromQueue() {
+        let currentItemID = queueItems.indices.contains(currentIndex) ? queueItems[currentIndex].id : nil
+        let removedIDs = queueItems.filter(\.isSmartRecommendation).map(\.track.id)
+        queueItems.removeAll { $0.isSmartRecommendation }
+        originalQueue.removeAll { $0.isSmartRecommendation }
+        for tid in removedIDs {
+            preloadedItems.removeValue(forKey: tid)
+            preloadedBadges.removeValue(forKey: tid)
+        }
+        if let cid = currentItemID, let newIdx = queueItems.firstIndex(where: { $0.id == cid }) {
+            currentIndex = newIdx
+        } else if !queueItems.isEmpty {
+            currentIndex = min(currentIndex, queueItems.count - 1)
+        } else {
+            currentIndex = 0
+        }
+    }
+
+    private func injectSmartShuffleRecommendations(seeds: [Track], generation: UUID) {
+        let streamableSeeds = seeds.filter(\.canStream)
+        guard !streamableSeeds.isEmpty else { return }
+
+        let pickedSeeds = Array(streamableSeeds.shuffled().prefix(4))
+        let existingPairKeys = Set(seeds.map { "\($0.sourceID):\($0.remoteID)" } + queueItems.map { "\($0.track.sourceID):\($0.track.remoteID)" })
+        let seedArtistsNormalized = Set(seeds.flatMap { RecommendationEngine.shared.splitArtists($0.artist).map { $0.lowercased() } })
+        let dominantScript = RecommendationEngine.shared.detectScript(
+            title: pickedSeeds.map(\.title).joined(separator: " "),
+            artist: pickedSeeds.map(\.artist).joined(separator: " "),
+            genre: ""
+        )
+        let desiredRecs = max(2, min(10, (queueItems.count - currentIndex) / 3 + 2))
+        let streamTier = ProviderRegistry.shared.audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi)
+
+        smartShuffleTask?.cancel()
+        smartShuffleTask = Task.detached(priority: .utility) { [weak self] in
+            guard let self = self else { return }
+            var candidates: [RemoteTrack] = []
+
+            await withTaskGroup(of: [RemoteTrack].self) { group in
+                for seed in pickedSeeds {
+                    group.addTask {
+                        if seed.sourceID == "soundcloud" {
+                            return (try? await ProviderRegistry.shared.soundCloud.relatedPlayableTracks(trackID: seed.remoteID, limit: 20)) ?? []
+                        }
+                        guard let provider = ProviderRegistry.shared.provider(for: seed.sourceID) else { return [] }
+                        return (try? await provider.relatedTracks(trackID: seed.remoteID)) ?? []
+                    }
+                }
+                for await batch in group {
+                    candidates.append(contentsOf: batch)
+                }
+            }
+
+            guard !Task.isCancelled, !candidates.isEmpty else { return }
+
+            let feedback = DatabaseManager.shared.fetchAllFeedback()
+            let dislikedPairs = Set(
+                DatabaseManager.shared.fetchAllTracks()
+                    .filter { feedback[$0.id] == .disliked }
+                    .map { "\($0.sourceID):\($0.remoteID)" }
+            )
+
+            var seenPairs = Set<String>()
+            let filtered = candidates.filter { rt in
+                let pair = "\(rt.sourceID):\(rt.remoteID)"
+                guard !existingPairKeys.contains(pair),
+                      !dislikedPairs.contains(pair),
+                      seenPairs.insert(pair).inserted else { return false }
+                if rt.duration > 0 && (rt.duration < 42 || rt.duration > 660) { return false }
+                if dominantScript == .cyrillic {
+                    let s = RecommendationEngine.shared.detectScript(title: rt.title, artist: rt.artist, genre: rt.genre)
+                    let realArtist = RecommendationEngine.shared.extractRealArtistFromTitle(rt.title, fallbackArtist: rt.artist)
+                    let rtArtists = Set((RecommendationEngine.shared.splitArtists(realArtist) + RecommendationEngine.shared.splitArtists(rt.artist)).map { $0.lowercased() })
+                    if s != .cyrillic && rtArtists.isDisjoint(with: seedArtistsNormalized) {
+                        return false
+                    }
+                }
+                return true
+            }
+            guard !filtered.isEmpty else { return }
+
+            let validated = await self.filterPlayableDiscoveries(
+                Array(filtered.prefix(desiredRecs * 2)),
+                maxCount: desiredRecs,
+                streamTier: streamTier
+            )
+            guard !Task.isCancelled, !validated.isEmpty else { return }
+
+            let stored = DatabaseManager.shared.batchUpsertTracks(validated.map(\.track))
+            var assetsByTrackID: [String: CachedResolvedAsset] = [:]
+            for (idx, storedTrack) in stored.enumerated() where idx < validated.count {
+                assetsByTrackID[storedTrack.id] = CachedResolvedAsset(
+                    trackID: storedTrack.id,
+                    asset: validated[idx].asset,
+                    badge: validated[idx].badge,
+                    createdAt: Date()
+                )
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self = self,
+                      self.queueGeneration == generation,
+                      self.shuffleMode == .smart,
+                      self.queueItems.indices.contains(self.currentIndex) else { return }
+
+                for (tid, entry) in assetsByTrackID {
+                    self.prefetchedAssets[tid] = entry
+                }
+
+                let head = Array(self.queueItems[...self.currentIndex])
+                let existingNormalTail = Array(self.queueItems[(self.currentIndex + 1)...]).filter { !$0.isSmartRecommendation }
+                let existingIDs = Set(self.queueItems.map(\.track.id))
+                let recs = stored.filter { !existingIDs.contains($0.id) }
+                guard !recs.isEmpty else { return }
+
+                var newTail: [QueueItem] = []
+                var recIdx = 0
+                for (offset, item) in existingNormalTail.enumerated() {
+                    newTail.append(item)
+                    if (offset + 1) % 3 == 0 && recIdx < recs.count {
+                        newTail.append(QueueItem(track: recs[recIdx], isSmartRecommendation: true))
+                        recIdx += 1
+                    }
+                }
+                if existingNormalTail.count < 3 && recIdx < recs.count {
+                    newTail.append(QueueItem(track: recs[recIdx], isSmartRecommendation: true))
+                }
+
+                self.queueItems = head + newTail
+                self.persistQueueState()
+                self.schedulePrefetchAfterStart(delaySeconds: 0.8)
+            }
+        }
     }
 
     func cycleRepeatMode() {
@@ -1198,6 +1758,8 @@ final class AudioPlayerManager: ObservableObject {
         warmingTask?.cancel()
         warmingTask = nil
         prefetchedAssets.removeAll()
+        preloadedItems.removeAll()
+        preloadedBadges.removeAll()
         prefetchAttemptedIDs.removeAll()
         warmedNextItem = nil
     }
@@ -1219,13 +1781,13 @@ final class AudioPlayerManager: ObservableObject {
         return warmed
     }
 
-    private func upcomingNetworkTracks(limit: Int) -> [Track] {
+    private func upcomingTracksForPrefetch(limit: Int) -> [Track] {
         guard !queueItems.isEmpty else { return [] }
         var result: [Track] = []
         var idx = currentIndex + 1
         while idx < queueItems.count && result.count < limit {
             let t = queueItems[idx].track
-            if !t.isAvailableOffline && t.canStream {
+            if !unplayableTrackIDs.contains(t.id) {
                 result.append(t)
             }
             idx += 1
@@ -1234,7 +1796,7 @@ final class AudioPlayerManager: ObservableObject {
             var wrapIdx = 0
             while wrapIdx < currentIndex && result.count < limit {
                 let t = queueItems[wrapIdx].track
-                if !t.isAvailableOffline && t.canStream && !result.contains(where: { $0.id == t.id }) {
+                if !unplayableTrackIDs.contains(t.id) && !result.contains(where: { $0.id == t.id }) {
                     result.append(t)
                 }
                 wrapIdx += 1
@@ -1243,12 +1805,31 @@ final class AudioPlayerManager: ObservableObject {
         return result
     }
 
-    private func schedulePrefetchAfterStart(delaySeconds: TimeInterval = 2.0) {
+    private func prunePreloadedItemsBehindCurrent() {
+        let upcomingIDs = Set(upcomingTracksForPrefetch(limit: maxPrefetchLookahead).map(\.id))
+        for key in Array(preloadedItems.keys) where !upcomingIDs.contains(key) {
+            preloadedItems.removeValue(forKey: key)
+            preloadedBadges.removeValue(forKey: key)
+        }
+        while preloadedItems.count > maxPreloadedItems {
+            let orderedUpcoming = upcomingTracksForPrefetch(limit: maxPrefetchLookahead).map(\.id)
+            if let lastKey = preloadedItems.keys.max(by: {
+                (orderedUpcoming.firstIndex(of: $0) ?? Int.max) < (orderedUpcoming.firstIndex(of: $1) ?? Int.max)
+            }) {
+                preloadedItems.removeValue(forKey: lastKey)
+                preloadedBadges.removeValue(forKey: lastKey)
+            } else {
+                break
+            }
+        }
+    }
+
+    private func schedulePrefetchAfterStart(delaySeconds: TimeInterval = 0.8) {
         prefetchDelayTask?.cancel()
         activePrefetchTask?.cancel()
         activePrefetchTask = nil
 
-        guard NetworkMonitor.shared.isConnected, !queueItems.isEmpty else { return }
+        guard !queueItems.isEmpty else { return }
 
         let generation = queueGeneration
         prefetchDelayTask = Task { [weak self] in
@@ -1264,49 +1845,124 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func startSequentialAssetPrefetch(generation: UUID) {
-        guard NetworkMonitor.shared.isConnected, !queueItems.isEmpty else { return }
+        guard !queueItems.isEmpty else { return }
 
-        let targets = upcomingNetworkTracks(limit: maxPrefetchNetworkWindow)
+        let targets = upcomingTracksForPrefetch(limit: maxPrefetchLookahead)
         let targetIDs = Set(targets.map(\.id))
-
         let now = Date()
+
         for (tid, entry) in prefetchedAssets {
             if !targetIDs.contains(tid) || now.timeIntervalSince(entry.createdAt) >= prefetchTTL {
                 prefetchedAssets.removeValue(forKey: tid)
             }
         }
+        prunePreloadedItemsBehindCurrent()
 
-        let unattempted = targets.filter { track in
-            prefetchedAssets[track.id] == nil && !prefetchAttemptedIDs.contains(track.id)
-        }
-        guard !unattempted.isEmpty else { return }
+        guard !targets.isEmpty else { return }
 
-        for track in unattempted {
-            prefetchAttemptedIDs.insert(track.id)
-        }
-
+        let isConnected = NetworkMonitor.shared.isConnected
         let streamTier = ProviderRegistry.shared.audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi)
         let timeoutSeconds = prefetchResolveTimeout
+        let initialConfirmedSnapshot = prefetchedAssets
+        let initialPreloadedIDs = Set(preloadedItems.keys)
 
         activePrefetchTask?.cancel()
         activePrefetchTask = Task.detached(priority: .utility) { [weak self] in
-            for track in unattempted {
-                if Task.isCancelled { return }
-                guard let provider = ProviderRegistry.shared.provider(for: track.sourceID) else { continue }
+            guard let self = self else { return }
+            var confirmedCount = 0
+            var preloadedNetworkCount = initialPreloadedIDs.count
+
+            for track in targets {
+                if Task.isCancelled || confirmedCount >= self.maxConfirmedPrefetch { break }
                 let stillSameGen = await MainActor.run { [weak self] () -> Bool in
                     self?.queueGeneration == generation
                 }
                 if !stillSameGen { return }
 
+                // Offline check via FileManager / HLS bookmark
+                if track.isAvailableOffline {
+                    var offlineExists = false
+                    if let rel = track.relativeAudioPath {
+                        let url = StorageManager.shared.resolveAudioURL(relativePath: rel)
+                        offlineExists = FileManager.default.fileExists(atPath: url.path)
+                    } else if track.hlsBookmarkData != nil || track.hlsRelativePath != nil {
+                        offlineExists = StorageManager.shared.resolveHLSAsset(
+                            bookmarkData: track.hlsBookmarkData,
+                            fallbackRelativePath: track.hlsRelativePath
+                        ) != nil
+                    }
+                    if offlineExists {
+                        confirmedCount += 1
+                        continue
+                    } else if !track.canStream {
+                        await self.markTrackUnplayableInPrefetch(trackID: track.id, generation: generation)
+                        continue
+                    }
+                }
+
+                guard isConnected, track.canStream else { continue }
+
+                // Reuse already-cached PlaybackAsset if still fresh, and pre-warm AVPlayerItem if needed
+                if let existing = initialConfirmedSnapshot[track.id],
+                   now.timeIntervalSince(existing.createdAt) < self.prefetchTTL {
+                    confirmedCount += 1
+                    if preloadedNetworkCount < self.maxPreloadedItems && !initialPreloadedIDs.contains(track.id) {
+                        await self.warmAVPlayerItemFromCached(existing, trackID: track.id, streamTier: streamTier, generation: generation)
+                        preloadedNetworkCount += 1
+                    }
+                    continue
+                }
+
+                let alreadyAttempted = await MainActor.run { [weak self] () -> Bool in
+                    guard let self = self else { return true }
+                    if self.prefetchAttemptedIDs.contains(track.id) { return true }
+                    self.prefetchAttemptedIDs.insert(track.id)
+                    return false
+                }
+                if alreadyAttempted { continue }
+
+                guard let provider = ProviderRegistry.shared.provider(for: track.sourceID) else { continue }
+
+                var resolvedAsset: (asset: PlaybackAsset, badgeOverride: String?)?
                 do {
                     let remoteURL = track.remoteURL.flatMap { URL(string: $0) }
-                    let resolved: (asset: PlaybackAsset, badgeOverride: String?) = try await {
-                        do {
-                            let asset = try await withThrowingTaskGroup(of: PlaybackAsset.self) { group in
+                    let asset = try await withThrowingTaskGroup(of: PlaybackAsset.self) { group in
+                        group.addTask {
+                            try await provider.resolvePlaybackAsset(
+                                trackID: track.remoteID,
+                                remoteURL: remoteURL,
+                                preferredQuality: streamTier
+                            )
+                        }
+                        group.addTask {
+                            try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                            throw PrefetchTimeoutError.timedOut
+                        }
+                        guard let first = try await group.next() else {
+                            throw PrefetchTimeoutError.timedOut
+                        }
+                        group.cancelAll()
+                        return first
+                    }
+                    resolvedAsset = (asset, nil)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    // SoundCloud-only reupload fallback (up to 2 SC alternatives). NEVER invoke YouTube fallback here.
+                    if track.sourceID == "soundcloud" {
+                        let scAlts = await SoundCloudTrackMatcher.shared.findBestPlayableAlternatives(
+                            title: track.title,
+                            artist: track.artist,
+                            durationSec: track.duration,
+                            excludingRemoteID: track.remoteID
+                        )
+                        for alt in scAlts.prefix(2) {
+                            if Task.isCancelled { return }
+                            if let altAsset = try? await withThrowingTaskGroup(of: PlaybackAsset.self, body: { group in
                                 group.addTask {
-                                    try await provider.resolvePlaybackAsset(
-                                        trackID: track.remoteID,
-                                        remoteURL: remoteURL,
+                                    try await ProviderRegistry.shared.soundCloud.resolvePlaybackAsset(
+                                        trackID: alt.remoteID,
+                                        remoteURL: alt.remoteURL,
                                         preferredQuality: streamTier
                                     )
                                 }
@@ -1319,82 +1975,125 @@ final class AudioPlayerManager: ObservableObject {
                                 }
                                 group.cancelAll()
                                 return first
+                            }) {
+                                resolvedAsset = (altAsset, "SC")
+                                break
                             }
-                            return (asset, nil)
-                        } catch is CancellationError {
-                            throw CancellationError()
-                        } catch let err {
-                            if track.sourceID == "youtube" {
-                                let sc = try await withThrowingTaskGroup(of: PlaybackAsset?.self) { group in
-                                    group.addTask {
-                                        await ProviderRegistry.shared.resolveSoundCloudFallbackAsset(for: track, preferredQuality: streamTier)
-                                    }
-                                    group.addTask {
-                                        try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                                        throw PrefetchTimeoutError.timedOut
-                                    }
-                                    guard let first = try await group.next() else {
-                                        throw PrefetchTimeoutError.timedOut
-                                    }
-                                    group.cancelAll()
-                                    return first
-                                }
-                                if let sc {
-                                    return (sc, "SoundCloud")
-                                }
-                            } else if track.sourceID == "soundcloud" {
-                                let alt = try await withThrowingTaskGroup(of: (asset: PlaybackAsset, sourceLabel: String)?.self) { group in
-                                    group.addTask {
-                                        await ProviderRegistry.shared.resolveAlternativePlaybackAsset(for: track, preferredQuality: streamTier)
-                                    }
-                                    group.addTask {
-                                        try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                                        throw PrefetchTimeoutError.timedOut
-                                    }
-                                    guard let first = try await group.next() else {
-                                        throw PrefetchTimeoutError.timedOut
-                                    }
-                                    group.cancelAll()
-                                    return first
-                                }
-                                if let alt {
-                                    return (alt.asset, alt.sourceLabel)
-                                }
-                            }
-                            throw err
                         }
-                    }()
+                    }
+                }
 
-                    if Task.isCancelled { return }
-                    let kbpsSuffix = resolved.asset.bitrateKbps.map { " \($0)k" } ?? ""
-                    let badgeSource = resolved.badgeOverride ?? track.sourceBadge
-                    let badge: String
-                    switch resolved.asset.kind {
-                    case .remoteDirect(_, _, let fmt):
-                        badge = "Поток • \(badgeSource) \(fmt)\(kbpsSuffix)"
-                    case .remoteHLS:
-                        badge = "Поток • \(badgeSource) HLS\(kbpsSuffix)"
-                    case .localFile:
-                        badge = "Офлайн"
-                    case .localHLSBookmark:
-                        badge = "Офлайн • HLS"
+                if Task.isCancelled { return }
+
+                guard let finalResolved = resolvedAsset else {
+                    await self.markTrackUnplayableInPrefetch(trackID: track.id, generation: generation)
+                    continue
+                }
+
+                confirmedCount += 1
+                let kbpsSuffix = finalResolved.asset.bitrateKbps.map { " \($0)k" } ?? ""
+                let badgeSource = finalResolved.badgeOverride ?? track.sourceBadge
+                let badge: String
+                switch finalResolved.asset.kind {
+                case .remoteDirect(_, _, let fmt):
+                    badge = "Поток • \(badgeSource) \(fmt)\(kbpsSuffix)"
+                case .remoteHLS:
+                    badge = "Поток • \(badgeSource) HLS\(kbpsSuffix)"
+                case .localFile:
+                    badge = "Офлайн"
+                case .localHLSBookmark:
+                    badge = "Офлайн • HLS"
+                }
+
+                let cached = CachedResolvedAsset(
+                    trackID: track.id,
+                    asset: finalResolved.asset,
+                    badge: badge,
+                    createdAt: Date()
+                )
+
+                var warmedAsset: AVURLAsset?
+                if preloadedNetworkCount < self.maxPreloadedItems {
+                    switch finalResolved.asset.kind {
+                    case .remoteDirect(let url, let headers, _), .remoteHLS(let url, let headers, _):
+                        let avAsset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+                        _ = try? await avAsset.load(.isPlayable, .duration)
+                        warmedAsset = avAsset
+                    default:
+                        break
                     }
-                    let cached = CachedResolvedAsset(
-                        trackID: track.id,
-                        asset: resolved.asset,
-                        badge: badge,
-                        createdAt: Date()
-                    )
-                    await MainActor.run { [weak self] in
-                        guard let self = self, self.queueGeneration == generation else { return }
-                        self.prefetchedAssets[track.id] = cached
+                }
+
+                if Task.isCancelled { return }
+                let assetToPreload = warmedAsset
+                let didPreload: Bool = await MainActor.run { [weak self] in
+                    guard let self = self, self.queueGeneration == generation else { return false }
+                    self.prefetchedAssets[track.id] = cached
+                    if let avAsset = assetToPreload,
+                       self.preloadedItems.count < self.maxPreloadedItems,
+                       self.preloadedItems[track.id] == nil {
+                        let item = AVPlayerItem(asset: avAsset)
+                        item.preferredForwardBufferDuration = 8.0
+                        item.preferredPeakBitRate = streamTier.preferredPeakBitRate
+                        self.preloadedItems[track.id] = item
+                        self.preloadedBadges[track.id] = badge
+                        return true
                     }
-                } catch {
-                    // Attempted once; move on to next track without retrying
+                    return false
+                }
+                if didPreload {
+                    preloadedNetworkCount += 1
                 }
             }
+
             await MainActor.run { [weak self] in
                 self?.activePrefetchTask = nil
+            }
+        }
+    }
+
+    nonisolated private func warmAVPlayerItemFromCached(
+        _ cached: CachedResolvedAsset,
+        trackID: String,
+        streamTier: AudioQualityTier,
+        generation: UUID
+    ) async {
+        let avAsset: AVURLAsset
+        switch cached.asset.kind {
+        case .remoteDirect(let url, let headers, _), .remoteHLS(let url, let headers, _):
+            avAsset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        default:
+            return
+        }
+        _ = try? await avAsset.load(.isPlayable, .duration)
+        if Task.isCancelled { return }
+        await MainActor.run { [weak self] in
+            guard let self = self,
+                  self.queueGeneration == generation,
+                  self.preloadedItems.count < self.maxPreloadedItems,
+                  self.preloadedItems[trackID] == nil else { return }
+            let item = AVPlayerItem(asset: avAsset)
+            item.preferredForwardBufferDuration = 8.0
+            item.preferredPeakBitRate = streamTier.preferredPeakBitRate
+            self.preloadedItems[trackID] = item
+            self.preloadedBadges[trackID] = cached.badge
+        }
+    }
+
+    nonisolated private func markTrackUnplayableInPrefetch(trackID: String, generation: UUID) async {
+        await MainActor.run { [weak self] in
+            guard let self = self, self.queueGeneration == generation else { return }
+            self.unplayableTrackIDs.insert(trackID)
+            if self.discoveredTrackIDs.contains(trackID) {
+                var idx = self.queueItems.count - 1
+                while idx > self.currentIndex {
+                    if self.queueItems[idx].track.id == trackID {
+                        self.queueItems.remove(at: idx)
+                    }
+                    idx -= 1
+                }
+                self.originalQueue.removeAll { $0.track.id == trackID }
+                self.persistQueueState()
             }
         }
     }
@@ -1512,6 +2211,23 @@ final class AudioPlayerManager: ObservableObject {
         refreshCurrentArtwork(for: queuedTrack)
         startTelemetry(for: queuedTrack.id)
         resetWatchdogState()
+        prunePreloadedItemsBehindCurrent()
+
+        if !forceStream,
+           let preloaded = preloadedItems.removeValue(forKey: queuedTrack.id),
+           preloaded.status != .failed {
+            let badge = preloadedBadges.removeValue(forKey: queuedTrack.id)
+                ?? prefetchedAssets.removeValue(forKey: queuedTrack.id)?.badge
+                ?? "Поток • \(queuedTrack.sourceBadge)"
+            prefetchedAssets.removeValue(forKey: queuedTrack.id)
+            effectsEngine.stop()
+            isUsingEffectsEngine = false
+            currentLoadIsOffline = false
+            playbackBadge = badge
+            attachAndPlay(item: preloaded, track: queuedTrack, autoPlay: autoPlay)
+            schedulePrefetchAfterStart()
+            return
+        }
 
         if !forceStream, let warmed = takeWarmedNextItem(for: queuedTrack.id) {
             effectsEngine.stop()
@@ -1991,10 +2707,16 @@ final class AudioPlayerManager: ObservableObject {
     private func handlePlaybackFailure(message: String) {
         endResolveBackgroundTask()
         lastError = message
-        isPlaying = false
+        isLoadingStream = false
+        if playbackBadge == "Загрузка потока..." {
+            playbackBadge = ""
+        }
+        if let cur = currentTrack {
+            unplayableTrackIDs.insert(cur.id)
+        }
         consecutiveErrors += 1
 
-        if !NetworkMonitor.shared.isConnected || consecutiveErrors >= 3 {
+        if (!NetworkMonitor.shared.isConnected || consecutiveErrors >= 3) && consecutiveErrors <= 8 {
             if let offlineIdx = findNextOfflineIndex(after: currentIndex) {
                 consecutiveErrors = 0
                 pendingRestoreTime = nil
@@ -2005,11 +2727,11 @@ final class AudioPlayerManager: ObservableObject {
             }
         }
 
-        if queueItems.count > 1 && NetworkMonitor.shared.isConnected && consecutiveErrors < max(queueItems.count, 10) {
+        if queueItems.count > 1 && NetworkMonitor.shared.isConnected && consecutiveErrors <= 8 {
             let generation = queueGeneration
             autoSkipTask?.cancel()
             autoSkipTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                try? await Task.sleep(nanoseconds: 150_000_000)
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
                     guard let self = self, self.queueGeneration == generation else { return }
@@ -2463,6 +3185,7 @@ final class AudioPlayerManager: ObservableObject {
             currentIndex: currentIndex,
             currentTime: currentTime,
             isShuffle: isShuffle,
+            shuffleMode: shuffleMode,
             repeatMode: repeatMode
         )
         let targetURL = StorageManager.shared.queueStateURL
@@ -2495,7 +3218,7 @@ final class AudioPlayerManager: ObservableObject {
                 self.queueItems = restoredItems
                 self.originalQueue = restoredOriginal.isEmpty ? restoredItems : restoredOriginal
                 self.currentIndex = min(max(0, state.currentIndex), restoredItems.count - 1)
-                self.isShuffle = state.isShuffle
+                self.shuffleMode = state.effectiveShuffleMode
                 self.repeatMode = state.repeatMode
                 self.pendingRestoreTime = state.currentTime
 

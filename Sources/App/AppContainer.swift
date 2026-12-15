@@ -300,10 +300,37 @@ final class AppContainer: ObservableObject {
         let current = feedback(for: trackID)
         let next: TrackFeedbackStatus = (current == .liked) ? .neutral : .liked
         feedbackMap[trackID] = next
+        if next == .liked, let idx = tracks.firstIndex(where: { $0.id == trackID }) {
+            tracks[idx].isDiscovery = false
+        }
         likedTracks = tracks.filter { feedbackMap[$0.id] == .liked }
         showToast(next == .liked ? "Добавлено в избранное" : "Убрано из избранного")
-        Task.detached(priority: .utility) {
+
+        let matchedTrack = tracks.first(where: { $0.id == trackID })
+            ?? recentlyPlayed.first(where: { $0.id == trackID })
+            ?? player.queueItems.first(where: { $0.track.id == trackID })?.track
+
+        if next == .liked, let matchedTrack {
+            player.notifyTrackLiked(matchedTrack)
+            if UserDefaults.standard.bool(forKey: "lp_auto_download_liked"),
+               matchedTrack.canStream && !matchedTrack.isAvailableOffline {
+                downloads.enqueue([matchedTrack])
+            }
+        }
+
+        let shouldAutoDownload = (next == .liked)
+            && (matchedTrack == nil)
+            && UserDefaults.standard.bool(forKey: "lp_auto_download_liked")
+
+        Task.detached(priority: .utility) { [weak self] in
             DatabaseManager.shared.setFeedback(trackID: trackID, status: next)
+            if shouldAutoDownload, let dbTrack = DatabaseManager.shared.fetchTrack(id: trackID),
+               dbTrack.canStream && !dbTrack.isAvailableOffline {
+                await MainActor.run { [weak self] in
+                    self?.player.notifyTrackLiked(dbTrack)
+                    self?.downloads.enqueue([dbTrack])
+                }
+            }
         }
     }
 
@@ -313,29 +340,43 @@ final class AppContainer: ObservableObject {
         let next: TrackFeedbackStatus = (current == .disliked) ? .neutral : .disliked
         feedbackMap[trackID] = next
         likedTracks = tracks.filter { feedbackMap[$0.id] == .liked }
-        if next == .disliked && player.currentTrack?.id == trackID {
-            player.nextTrack(userInitiated: true)
+        if next == .disliked {
+            if let matchedTrack = tracks.first(where: { $0.id == trackID })
+                ?? player.queueItems.first(where: { $0.track.id == trackID })?.track {
+                player.notifyTrackDisliked(matchedTrack)
+            }
+            if player.currentTrack?.id == trackID {
+                player.nextTrack(userInitiated: true)
+            }
         }
         Task.detached(priority: .utility) {
             DatabaseManager.shared.setFeedback(trackID: trackID, status: next)
         }
     }
 
-    func startWave(mode: WaveMode, seedTrack: Track? = nil) {
+    func startWave(mode: WaveMode, seedTrack: Track? = nil, moreDiscovery: Bool = false) {
         let offlineOnly = !network.isConnected
-        let waveQueue = RecommendationEngine.shared.buildQueue(
-            mode: mode,
-            allTracks: tracks,
-            seedTrack: seedTrack ?? player.currentTrack,
-            offlineOnly: offlineOnly,
-            limit: 60
-        )
-        guard !waveQueue.isEmpty else {
-            showToast(offlineOnly ? "Нет скачанных треков для офлайн-волны" : "Сначала добавьте треки в медиатеку")
-            return
+        let allTracksSnapshot = tracks
+        let effectiveSeed = seedTrack ?? player.currentTrack
+        Task.detached(priority: .utility) { [weak self] in
+            let waveQueue = RecommendationEngine.shared.buildQueue(
+                mode: mode,
+                allTracks: allTracksSnapshot,
+                seedTrack: effectiveSeed,
+                offlineOnly: offlineOnly,
+                limit: 60,
+                moreDiscovery: moreDiscovery
+            )
+            await MainActor.run { [weak self] in
+                guard let self = self else { return }
+                guard !waveQueue.isEmpty else {
+                    self.showToast(offlineOnly ? "Нет скачанных треков для офлайн-волны" : "Сначала добавьте треки в медиатеку")
+                    return
+                }
+                self.player.playQueue(waveQueue, startIndex: 0, waveMode: mode, moreDiscovery: moreDiscovery)
+                self.showToast(moreDiscovery && mode == .myWave ? "Запущена «Моя волна» (больше нового)" : "Запущена «\(mode.rawValue)»")
+            }
         }
-        player.playQueue(waveQueue, startIndex: 0, waveMode: mode)
-        showToast("Запущена «\(mode.rawValue)»")
     }
 
     func playRandomAll() {
@@ -362,9 +403,38 @@ final class AppContainer: ObservableObject {
     }
 
     func addTrack(_ track: Track, toPlaylist playlist: Playlist) {
-        DatabaseManager.shared.addTrackToPlaylist(playlistID: playlist.id, trackID: track.id)
-        reloadLibrary()
+        player.markTrackAddedToPlaylist(trackID: track.id)
         showToast("Добавлено в «\(playlist.title)»")
+        Task.detached(priority: .utility) { [weak self] in
+            DatabaseManager.shared.upsertTrack(Track(
+                id: track.id,
+                title: track.title,
+                artist: track.artist,
+                album: track.album,
+                duration: track.duration,
+                genre: track.genre,
+                tags: track.tags,
+                sourceID: track.sourceID,
+                remoteID: track.remoteID,
+                remoteURL: track.remoteURL,
+                artworkRemoteURL: track.artworkRemoteURL,
+                relativeArtworkPath: track.relativeArtworkPath,
+                relativeAudioPath: track.relativeAudioPath,
+                hlsBookmarkData: track.hlsBookmarkData,
+                hlsRelativePath: track.hlsRelativePath,
+                contentHash: track.contentHash,
+                format: track.format,
+                fileSize: track.fileSize,
+                downloadState: track.downloadState,
+                downloadError: track.downloadError,
+                dateAdded: track.dateAdded,
+                isDiscovery: false
+            ))
+            DatabaseManager.shared.addTrackToPlaylist(playlistID: playlist.id, trackID: track.id)
+            await MainActor.run { [weak self] in
+                self?.reloadLibrary()
+            }
+        }
     }
 
     struct PlaylistImportSummary: Sendable {

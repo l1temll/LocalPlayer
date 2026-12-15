@@ -4,6 +4,7 @@ struct SoundCloudSearchCandidate: Sendable {
     let track: RemoteTrack
     let isSnippedOrPreview: Bool
     let hasCompatibleNonOpusFormat: Bool
+    let hasHighQualityAAC: Bool
     let policy: String
 }
 
@@ -528,23 +529,30 @@ final class SoundCloudProvider: RemoteMediaProvider {
             var s = 0
 
             switch preferredQuality {
-            case .maximum:
-                if quality == "hq" { s += 1000 }
-                else if quality == "sq" { s += 200 }
-                if isAAC { s += 420 }
-                else if isMP3 { s += 300 }
-                else if isABR { s += 120 }
-                if proto == "progressive" { s += 60 }
-                s += kbps * 3
+            case .maximum, .high:
+                // Strict priority:
+                // 1) aac_256k  2) aac_160k  3) mp3_0_0 (128k progressive/hls)  4) aac_96k (strictly last fallback)
+                let isAAC256 = isAAC && (preset.contains("256") || kbps >= 256 || quality == "hq")
+                let isAAC160 = isAAC && !isAAC256 && (preset.contains("160") || kbps >= 140)
+                let isAAC96 = isAAC && !isAAC256 && !isAAC160 && (preset.contains("96") || quality == "lq" || kbps <= 104)
 
-            case .high:
-                if quality == "hq" { s += 400 }
-                else if quality == "sq" { s += 300 }
-                if isAAC { s += 380 }
-                else if isMP3 { s += 280 }
-                else if isABR { s += 120 }
-                if proto == "progressive" { s += 50 }
-                s += min(kbps, 192) * 3
+                if isAAC256 {
+                    s = 10_000
+                } else if isAAC160 {
+                    s = 8_000
+                } else if isMP3 && quality != "lq" && kbps >= 112 {
+                    s = 6_000
+                } else if isMP3 {
+                    s = 5_000
+                } else if isABR {
+                    s = 4_000
+                } else if isAAC96 {
+                    s = 1_000
+                } else {
+                    s = 2_000
+                }
+                if proto == "progressive" { s += 200 }
+                s += kbps
 
             case .standard:
                 if quality == "lq" || kbps <= 128 { s += 500 }
@@ -605,16 +613,21 @@ final class SoundCloudProvider: RemoteMediaProvider {
                 let headers = ["User-Agent": userAgent]
 
                 if proto == "progressive" {
+                    let playable = await probePlayableByte(url: finalURL, headers: headers)
+                    guard playable else {
+                        lastError = ProviderError.streamUnavailable("Поток SoundCloud недоступен (probe)")
+                        continue
+                    }
                     let fmtLabel = (mime.contains("mp4") || mime.contains("aac")) ? "M4A" : "MP3"
                     return PlaybackAsset(kind: .remoteDirect(url: finalURL, headers: headers, format: fmtLabel), bitrateKbps: kbps)
                 } else {
-                    let hlsPlayable = await isHLSPlaylistPlayable(url: finalURL, headers: headers, depth: 0)
-                    guard hlsPlayable else {
+                    guard let resolvedHLS = await resolvePlayableHLSPlaylist(url: finalURL, headers: headers, depth: 0) else {
                         lastError = ProviderError.streamUnavailable("HLS-поток SoundCloud не поддерживается iOS")
                         continue
                     }
                     let fmtLabel = mime.contains("mpeg") ? "HLS MP3" : "HLS AAC"
-                    return PlaybackAsset(kind: .remoteHLS(url: finalURL, headers: headers, format: fmtLabel), bitrateKbps: kbps)
+                    let effectiveKbps = resolvedHLS.bandwidthKbps ?? kbps
+                    return PlaybackAsset(kind: .remoteHLS(url: resolvedHLS.url, headers: headers, format: fmtLabel), bitrateKbps: effectiveKbps)
                 }
             } catch is CancellationError {
                 throw CancellationError()
@@ -626,9 +639,41 @@ final class SoundCloudProvider: RemoteMediaProvider {
         throw lastError
     }
 
-    /// Lightweight verification of an HLS playlist before handing it to AVPlayer, rejecting DRM/unsupported key schemes.
+    private func probePlayableByte(url: URL, headers: [String: String]) async -> Bool {
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
+        req.timeoutInterval = 5.0
+        for (k, v) in headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200 || http.statusCode == 206,
+              !data.isEmpty else {
+            return false
+        }
+        let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        if contentType.contains("text/html")
+            || contentType.contains("application/json")
+            || contentType.contains("text/plain") {
+            return false
+        }
+        return true
+    }
+
+    /// Verifies an HLS playlist before handing it to AVPlayer, rejecting DRM/unsupported key schemes,
+    /// selecting the highest-BANDWIDTH variant in master playlists, and probing the first media segment.
     private func isHLSPlaylistPlayable(url: URL, headers: [String: String], depth: Int) async -> Bool {
-        guard depth <= 2 else { return false }
+        await resolvePlayableHLSPlaylist(url: url, headers: headers, depth: depth) != nil
+    }
+
+    private func resolvePlayableHLSPlaylist(
+        url: URL,
+        headers: [String: String],
+        depth: Int
+    ) async -> (url: URL, bandwidthKbps: Int?)? {
+        guard depth <= 2 else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 6
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
@@ -636,20 +681,21 @@ final class SoundCloudProvider: RemoteMediaProvider {
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode) else {
-            return false
+            return nil
         }
 
         let text = String(decoding: data, as: UTF8.self)
-        guard text.contains("#EXTM3U") else { return false }
+        guard text.contains("#EXTM3U") else { return nil }
 
         let lines = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        var hasSegmentOrVariant = false
+        var masterVariants: [(bandwidth: Int, url: URL)] = []
+        var firstSegmentURL: URL?
 
         for (idx, line) in lines.enumerated() where !line.isEmpty {
             if line.hasPrefix("#EXT-X-KEY:") || line.hasPrefix("#EXT-X-SESSION-KEY:") {
                 let upper = line.uppercased()
                 if upper.contains("CTR") || upper.contains("SAMPLE-AES") || upper.contains("SKD://") || upper.contains("DRM://") {
-                    return false
+                    return nil
                 }
                 if let range = line.range(of: #"URI="([^"]+)""#, options: .regularExpression) {
                     let quoted = String(line[range])
@@ -657,7 +703,7 @@ final class SoundCloudProvider: RemoteMediaProvider {
                     guard let keyURL = URL(string: uriRaw, relativeTo: url)?.absoluteURL,
                           let keyScheme = keyURL.scheme?.lowercased(),
                           keyScheme == "http" || keyScheme == "https" else {
-                        return false
+                        return nil
                     }
                 }
             } else if line.hasPrefix("#EXT-X-STREAM-INF") {
@@ -667,33 +713,63 @@ final class SoundCloudProvider: RemoteMediaProvider {
                        let childURL = URL(string: next, relativeTo: url)?.absoluteURL,
                        let childScheme = childURL.scheme?.lowercased(),
                        childScheme == "http" || childScheme == "https" {
-                        hasSegmentOrVariant = true
-                        if await isHLSPlaylistPlayable(url: childURL, headers: headers, depth: depth + 1) {
-                            return true
-                        }
+                        let bw = parseHLSBandwidth(from: line)
+                        masterVariants.append((bandwidth: bw, url: childURL))
                     }
                 }
             } else if !line.hasPrefix("#") {
-                if let segURL = URL(string: line, relativeTo: url)?.absoluteURL,
+                if firstSegmentURL == nil,
+                   let segURL = URL(string: line, relativeTo: url)?.absoluteURL,
                    let segScheme = segURL.scheme?.lowercased(),
                    segScheme == "http" || segScheme == "https" {
-                    hasSegmentOrVariant = true
+                    firstSegmentURL = segURL
                 }
             }
         }
-        return hasSegmentOrVariant && !text.contains("#EXT-X-STREAM-INF")
+
+        if !masterVariants.isEmpty {
+            let sortedVariants = masterVariants.sorted { $0.bandwidth > $1.bandwidth }
+            for variant in sortedVariants {
+                if let resolved = await resolvePlayableHLSPlaylist(url: variant.url, headers: headers, depth: depth + 1) {
+                    let bwKbps = resolved.bandwidthKbps ?? (variant.bandwidth >= 32_000 ? variant.bandwidth / 1000 : nil)
+                    return (resolved.url, bwKbps)
+                }
+            }
+            return nil
+        }
+
+        guard let segURL = firstSegmentURL else { return nil }
+        let segPlayable = await probePlayableByte(url: segURL, headers: headers)
+        return segPlayable ? (url, nil) : nil
+    }
+
+    private func parseHLSBandwidth(from streamInfLine: String) -> Int {
+        guard let rx = try? NSRegularExpression(pattern: #"BANDWIDTH=(\d+)"#, options: [.caseInsensitive]),
+              let match = rx.firstMatch(in: streamInfLine, range: NSRange(streamInfLine.startIndex..., in: streamInfLine)),
+              let range = Range(match.range(at: 1), in: streamInfLine),
+              let bw = Int(streamInfLine[range]) else {
+            return 0
+        }
+        return bw
     }
 
     func relatedTracks(trackID: String) async throws -> [RemoteTrack] {
+        try await relatedPlayableTracks(trackID: trackID, limit: 20)
+    }
+
+    func relatedPlayableTracks(trackID: String, limit: Int = 25) async throws -> [RemoteTrack] {
         let data = try await apiGet(
             path: "/tracks/\(trackID)/related",
-            queryItems: [URLQueryItem(name: "limit", value: "20")]
+            queryItems: [URLQueryItem(name: "limit", value: "\(limit)")]
         )
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let collection = json["collection"] as? [[String: Any]] else {
             return []
         }
-        return collection.compactMap { parseTrackJSON($0) }
+        return collection
+            .compactMap { parseCandidateJSON($0) }
+            .filter { !$0.isSnippedOrPreview && $0.hasCompatibleNonOpusFormat && $0.policy != "BLOCK" }
+            .map(\.track)
     }
 
     private func expandShortURLIfNeeded(_ url: URL) async throws -> URL {
@@ -738,10 +814,24 @@ final class SoundCloudProvider: RemoteMediaProvider {
             }
         }
 
+        let hasHighQualityAAC = transcodings.contains { t in
+            if (t["snipped"] as? Bool) == true { return false }
+            let format = t["format"] as? [String: Any]
+            let proto = ((format?["protocol"] as? String) ?? "").lowercased()
+            if proto.contains("encrypted") { return false }
+            let mime = ((format?["mime_type"] as? String) ?? "").lowercased()
+            let preset = ((t["preset"] as? String) ?? "").lowercased()
+            let quality = ((t["quality"] as? String) ?? "").lowercased()
+            let isAAC = mime.contains("mp4") || mime.contains("aac") || preset.contains("aac")
+            guard isAAC else { return false }
+            return preset.contains("aac_256") || preset.contains("aac_160") || quality == "hq"
+        }
+
         return SoundCloudSearchCandidate(
             track: track,
             isSnippedOrPreview: isPreview,
             hasCompatibleNonOpusFormat: hasCompatible,
+            hasHighQualityAAC: hasHighQualityAAC,
             policy: policy
         )
     }

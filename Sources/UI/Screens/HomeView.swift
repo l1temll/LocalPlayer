@@ -14,6 +14,7 @@ struct HomeView: View {
     @State private var showFolderImporter = false
     @State private var showSettingsSheet = false
     @State private var heroSelectedMode: WaveMode = .myWave
+    @State private var moreDiscovery: Bool = AudioPlayerManager.shared.waveMoreDiscovery
 
     private var audioOnlyTypes: [UTType] {
         var types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff, .mpeg4Movie]
@@ -263,7 +264,7 @@ struct HomeView: View {
                         player.togglePlayPause()
                     } else {
                         heroSelectedMode = displayMode
-                        container.startWave(mode: displayMode)
+                        container.startWave(mode: displayMode, moreDiscovery: moreDiscovery)
                     }
                 } label: {
                     VStack(spacing: 10) {
@@ -300,7 +301,7 @@ struct HomeView: View {
                             let selected = (displayMode == mode)
                             Button {
                                 heroSelectedMode = mode
-                                container.startWave(mode: mode)
+                                container.startWave(mode: mode, moreDiscovery: moreDiscovery)
                             } label: {
                                 HStack(spacing: 5) {
                                     Image(systemName: mode.systemImage)
@@ -318,6 +319,30 @@ struct HomeView: View {
                             }
                             .buttonStyle(.pressScale)
                         }
+
+                        Button {
+                            theme.triggerHaptic(.light)
+                            moreDiscovery.toggle()
+                            player.waveMoreDiscovery = moreDiscovery
+                            if player.activeWaveMode == .myWave {
+                                container.startWave(mode: .myWave, moreDiscovery: moreDiscovery)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: moreDiscovery ? "sparkles" : "sparkle")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("Больше нового")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundStyle(moreDiscovery ? .black : .white.opacity(0.92))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(moreDiscovery ? Color.white : Color.white.opacity(0.14), in: Capsule())
+                            .overlay(
+                                Capsule().stroke(Color.white.opacity(moreDiscovery ? 0 : 0.2), lineWidth: 0.6)
+                            )
+                        }
+                        .buttonStyle(.pressScale)
 
                         Button {
                             container.playRandomAll()

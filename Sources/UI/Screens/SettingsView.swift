@@ -17,6 +17,7 @@ struct SettingsView: View {
 
     @State private var showCustomizationSheet: Bool = false
     @State private var showEqualizerSheet: Bool = false
+    @AppStorage("lp_auto_download_liked") private var autoDownloadLiked: Bool = false
 
     @State private var remoteConfigURL: String = UserDefaults.standard.string(forKey: "lp_remote_config_url") ?? ""
     @State private var ytRegion: String = ProviderRegistry.shared.remoteConfig.youtubeRegion ?? "US"
@@ -161,6 +162,8 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+
+                    Toggle("Автоматически скачивать избранное", isOn: $autoDownloadLiked)
 
                     Toggle("Подмешивать похожие треки из сети в волну", isOn: $player.mixOnlineRecommendations)
                 }

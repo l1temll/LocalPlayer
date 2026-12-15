@@ -92,6 +92,7 @@ final class DatabaseManager: @unchecked Sendable {
             download_state TEXT NOT NULL DEFAULT 'notDownloaded',
             download_error TEXT,
             date_added REAL NOT NULL,
+            is_discovery INTEGER NOT NULL DEFAULT 0,
             UNIQUE(source_id, remote_id)
         );
         CREATE INDEX IF NOT EXISTS idx_tracks_source ON tracks(source_id, remote_id);
@@ -142,6 +143,12 @@ final class DatabaseManager: @unchecked Sendable {
             lrc_text TEXT,
             updated_at REAL NOT NULL,
             FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS followed_artists (
+            artist_key TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            followed_at REAL NOT NULL
         );
         """)
     }
@@ -195,6 +202,19 @@ final class DatabaseManager: @unchecked Sendable {
             );
             """)
             executeUnsafe("PRAGMA user_version = 2;")
+        }
+        if version < 3 {
+            executeUnsafe("""
+            CREATE TABLE IF NOT EXISTS followed_artists (
+                artist_key TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                followed_at REAL NOT NULL
+            );
+            """)
+            if !columnExistsUnsafe(table: "tracks", column: "is_discovery") {
+                executeUnsafe("ALTER TABLE tracks ADD COLUMN is_discovery INTEGER NOT NULL DEFAULT 0;")
+            }
+            executeUnsafe("PRAGMA user_version = 3;")
         }
     }
 
@@ -252,7 +272,8 @@ final class DatabaseManager: @unchecked Sendable {
             fileSize: sqlite3_column_int64(stmt, 17),
             downloadState: DownloadState(rawValue: colText(stmt, 18) ?? "") ?? .notDownloaded,
             downloadError: colText(stmt, 19),
-            dateAdded: sqlite3_column_double(stmt, 20)
+            dateAdded: sqlite3_column_double(stmt, 20),
+            isDiscovery: sqlite3_column_int(stmt, 21) == 1
         )
     }
 
@@ -260,7 +281,7 @@ final class DatabaseManager: @unchecked Sendable {
         id, title, artist, album, duration, genre, tags, source_id, remote_id,
         remote_url, artwork_remote_url, relative_artwork_path, relative_audio_path,
         hls_bookmark_data, hls_relative_path, content_hash, format, file_size,
-        download_state, download_error, date_added
+        download_state, download_error, date_added, is_discovery
     """
 
     // MARK: - Tracks CRUD
@@ -283,7 +304,8 @@ final class DatabaseManager: @unchecked Sendable {
                 genre = CASE WHEN ? != '' THEN ? ELSE genre END,
                 tags = CASE WHEN ? != '' THEN ? ELSE tags END,
                 remote_url = COALESCE(?, remote_url),
-                artwork_remote_url = COALESCE(?, artwork_remote_url)
+                artwork_remote_url = COALESCE(?, artwork_remote_url),
+                is_discovery = CASE WHEN ? = 0 THEN 0 ELSE is_discovery END
             WHERE id = ?;
             """
             var stmt: OpaquePointer?
@@ -300,7 +322,8 @@ final class DatabaseManager: @unchecked Sendable {
                 bindText(stmt, 10, track.tags)
                 bindText(stmt, 11, track.remoteURL)
                 bindText(stmt, 12, track.artworkRemoteURL)
-                bindText(stmt, 13, existing.id)
+                sqlite3_bind_int(stmt, 13, track.isDiscovery ? 1 : 0)
+                bindText(stmt, 14, existing.id)
                 stepWriteUnsafe(stmt, context: "upsertTrack.update")
             }
             sqlite3_finalize(stmt)
@@ -309,7 +332,7 @@ final class DatabaseManager: @unchecked Sendable {
 
         let insertSQL = """
         INSERT INTO tracks (\(Self.trackColumns))
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
         if sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil) == SQLITE_OK {
@@ -334,6 +357,7 @@ final class DatabaseManager: @unchecked Sendable {
             bindText(stmt, 19, track.downloadState.rawValue)
             bindText(stmt, 20, track.downloadError)
             sqlite3_bind_double(stmt, 21, track.dateAdded)
+            sqlite3_bind_int(stmt, 22, track.isDiscovery ? 1 : 0)
             stepWriteUnsafe(stmt, context: "upsertTrack.insert")
         }
         sqlite3_finalize(stmt)
@@ -494,6 +518,7 @@ final class DatabaseManager: @unchecked Sendable {
                 return
             }
 
+            let clearsDiscovery = (state == .queued || state == .downloading || state == .downloaded)
             let sql = """
             UPDATE tracks
             SET download_state = ?,
@@ -502,7 +527,7 @@ final class DatabaseManager: @unchecked Sendable {
                 hls_relative_path = COALESCE(?, hls_relative_path),
                 format = COALESCE(?, format),
                 file_size = COALESCE(?, file_size),
-                download_error = ?
+                download_error = ?\(clearsDiscovery ? ", is_discovery = 0" : "")
             WHERE id = ?;
             """
             var stmt: OpaquePointer?
@@ -818,6 +843,15 @@ final class DatabaseManager: @unchecked Sendable {
                 }
             }
             sqlite3_finalize(insStmt)
+            var clearStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "UPDATE tracks SET is_discovery = 0 WHERE id = ?;", -1, &clearStmt, nil) == SQLITE_OK {
+                for tid in trackIDs {
+                    sqlite3_reset(clearStmt)
+                    bindText(clearStmt, 1, tid)
+                    stepWriteUnsafe(clearStmt, context: "setPlaylistTracks.clearDiscovery")
+                }
+            }
+            sqlite3_finalize(clearStmt)
             if began {
                 if !executeUnsafe("COMMIT;") {
                     executeUnsafe("ROLLBACK;")
@@ -841,6 +875,25 @@ final class DatabaseManager: @unchecked Sendable {
                 stepWriteUnsafe(stmt, context: "addTrackToPlaylist")
             }
             sqlite3_finalize(stmt)
+            clearDiscoveryFlagUnsafe(trackID: trackID)
+        }
+    }
+
+    func fetchPlaylistTrackIDs() -> Set<String> {
+        queue.sync {
+            guard let db = db else { return [] }
+            let sql = "SELECT DISTINCT track_id FROM playlist_tracks;"
+            var stmt: OpaquePointer?
+            var set = Set<String>()
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let tid = colText(stmt, 0) {
+                        set.insert(tid)
+                    }
+                }
+            }
+            sqlite3_finalize(stmt)
+            return set
         }
     }
 
@@ -1026,6 +1079,9 @@ final class DatabaseManager: @unchecked Sendable {
                 stepWriteUnsafe(stmt, context: "setFeedback")
             }
             sqlite3_finalize(stmt)
+            if status == .liked {
+                clearDiscoveryFlagUnsafe(trackID: trackID)
+            }
         }
     }
 
@@ -1223,9 +1279,11 @@ final class DatabaseManager: @unchecked Sendable {
         queue.sync {
             guard let db = db else { return }
             let began = executeUnsafe("BEGIN IMMEDIATE;")
+            let clearsDiscovery = (state == .queued || state == .downloading || state == .downloaded)
+            let discoveryClause = clearsDiscovery ? ", is_discovery = 0" : ""
             let sql = clearError
-                ? "UPDATE tracks SET download_state = ?, download_error = NULL WHERE id = ?;"
-                : "UPDATE tracks SET download_state = ? WHERE id = ?;"
+                ? "UPDATE tracks SET download_state = ?, download_error = NULL\(discoveryClause) WHERE id = ?;"
+                : "UPDATE tracks SET download_state = ?\(discoveryClause) WHERE id = ?;"
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
                 for tid in trackIDs {
@@ -1396,6 +1454,106 @@ final class DatabaseManager: @unchecked Sendable {
                 stepWriteUnsafe(stmt, context: "deleteLyrics")
             }
             sqlite3_finalize(stmt)
+        }
+    }
+
+    // MARK: - Followed Artists & Discovery Flag
+
+    private func clearDiscoveryFlagUnsafe(trackID: String) {
+        guard let db = db else { return }
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "UPDATE tracks SET is_discovery = 0 WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK {
+            bindText(stmt, 1, trackID)
+            stepWriteUnsafe(stmt, context: "clearDiscoveryFlag")
+        }
+        sqlite3_finalize(stmt)
+    }
+
+    static func normalizedArtistKey(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    func isArtistFollowed(_ artist: String) -> Bool {
+        let key = Self.normalizedArtistKey(artist)
+        guard !key.isEmpty else { return false }
+        return queue.sync {
+            guard let db = db else { return false }
+            let sql = "SELECT 1 FROM followed_artists WHERE artist_key = ? LIMIT 1;"
+            var stmt: OpaquePointer?
+            var found = false
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                bindText(stmt, 1, key)
+                found = (sqlite3_step(stmt) == SQLITE_ROW)
+            }
+            sqlite3_finalize(stmt)
+            return found
+        }
+    }
+
+    func setArtistFollowed(_ artist: String, followed: Bool) {
+        let trimmed = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = Self.normalizedArtistKey(trimmed)
+        guard !key.isEmpty else { return }
+        queue.sync {
+            guard let db = db else { return }
+            if followed {
+                let sql = """
+                INSERT INTO followed_artists (artist_key, display_name, followed_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(artist_key) DO UPDATE SET display_name = excluded.display_name, followed_at = excluded.followed_at;
+                """
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                    bindText(stmt, 1, key)
+                    bindText(stmt, 2, trimmed)
+                    sqlite3_bind_double(stmt, 3, Date().timeIntervalSince1970)
+                    stepWriteUnsafe(stmt, context: "setArtistFollowed.insert")
+                }
+                sqlite3_finalize(stmt)
+            } else {
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, "DELETE FROM followed_artists WHERE artist_key = ?;", -1, &stmt, nil) == SQLITE_OK {
+                    bindText(stmt, 1, key)
+                    stepWriteUnsafe(stmt, context: "setArtistFollowed.delete")
+                }
+                sqlite3_finalize(stmt)
+            }
+        }
+    }
+
+    func fetchFollowedArtists() -> Set<String> {
+        queue.sync {
+            guard let db = db else { return [] }
+            let sql = "SELECT artist_key FROM followed_artists;"
+            var stmt: OpaquePointer?
+            var set = Set<String>()
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let key = colText(stmt, 0) {
+                        set.insert(key)
+                    }
+                }
+            }
+            sqlite3_finalize(stmt)
+            return set
+        }
+    }
+
+    func fetchFollowedArtistDisplayNames() -> [String: String] {
+        queue.sync {
+            guard let db = db else { return [:] }
+            let sql = "SELECT artist_key, display_name FROM followed_artists ORDER BY followed_at DESC;"
+            var stmt: OpaquePointer?
+            var map: [String: String] = [:]
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let key = colText(stmt, 0), let name = colText(stmt, 1) {
+                        map[key] = name
+                    }
+                }
+            }
+            sqlite3_finalize(stmt)
+            return map
         }
     }
 }

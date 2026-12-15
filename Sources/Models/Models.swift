@@ -77,6 +77,12 @@ enum RepeatMode: String, Codable, CaseIterable, Sendable {
     case one
 }
 
+enum ShuffleMode: String, Codable, CaseIterable, Sendable {
+    case off
+    case standard
+    case smart
+}
+
 enum SmartPlaylistKind: String, CaseIterable, Identifiable, Sendable {
     case topMonth = "Топ-25 за месяц"
     case neverPlayed = "Ни разу не слушал"
@@ -162,6 +168,81 @@ struct Track: Identifiable, Hashable, Codable, Sendable {
     var downloadState: DownloadState
     var downloadError: String?
     var dateAdded: TimeInterval
+    var isDiscovery: Bool = false
+
+    init(
+        id: String,
+        title: String,
+        artist: String,
+        album: String,
+        duration: Double,
+        genre: String,
+        tags: String,
+        sourceID: String,
+        remoteID: String,
+        remoteURL: String?,
+        artworkRemoteURL: String?,
+        relativeArtworkPath: String?,
+        relativeAudioPath: String?,
+        hlsBookmarkData: Data?,
+        hlsRelativePath: String? = nil,
+        contentHash: String?,
+        format: String,
+        fileSize: Int64,
+        downloadState: DownloadState,
+        downloadError: String?,
+        dateAdded: TimeInterval,
+        isDiscovery: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.duration = duration
+        self.genre = genre
+        self.tags = tags
+        self.sourceID = sourceID
+        self.remoteID = remoteID
+        self.remoteURL = remoteURL
+        self.artworkRemoteURL = artworkRemoteURL
+        self.relativeArtworkPath = relativeArtworkPath
+        self.relativeAudioPath = relativeAudioPath
+        self.hlsBookmarkData = hlsBookmarkData
+        self.hlsRelativePath = hlsRelativePath
+        self.contentHash = contentHash
+        self.format = format
+        self.fileSize = fileSize
+        self.downloadState = downloadState
+        self.downloadError = downloadError
+        self.dateAdded = dateAdded
+        self.isDiscovery = isDiscovery
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        artist = try c.decode(String.self, forKey: .artist)
+        album = try c.decodeIfPresent(String.self, forKey: .album) ?? ""
+        duration = try c.decodeIfPresent(Double.self, forKey: .duration) ?? 0
+        genre = try c.decodeIfPresent(String.self, forKey: .genre) ?? ""
+        tags = try c.decodeIfPresent(String.self, forKey: .tags) ?? ""
+        sourceID = try c.decodeIfPresent(String.self, forKey: .sourceID) ?? "local"
+        remoteID = try c.decodeIfPresent(String.self, forKey: .remoteID) ?? ""
+        remoteURL = try c.decodeIfPresent(String.self, forKey: .remoteURL)
+        artworkRemoteURL = try c.decodeIfPresent(String.self, forKey: .artworkRemoteURL)
+        relativeArtworkPath = try c.decodeIfPresent(String.self, forKey: .relativeArtworkPath)
+        relativeAudioPath = try c.decodeIfPresent(String.self, forKey: .relativeAudioPath)
+        hlsBookmarkData = try c.decodeIfPresent(Data.self, forKey: .hlsBookmarkData)
+        hlsRelativePath = try c.decodeIfPresent(String.self, forKey: .hlsRelativePath)
+        contentHash = try c.decodeIfPresent(String.self, forKey: .contentHash)
+        format = try c.decodeIfPresent(String.self, forKey: .format) ?? ""
+        fileSize = try c.decodeIfPresent(Int64.self, forKey: .fileSize) ?? 0
+        downloadState = try c.decodeIfPresent(DownloadState.self, forKey: .downloadState) ?? .notDownloaded
+        downloadError = try c.decodeIfPresent(String.self, forKey: .downloadError)
+        dateAdded = try c.decodeIfPresent(TimeInterval.self, forKey: .dateAdded) ?? Date().timeIntervalSince1970
+        isDiscovery = try c.decodeIfPresent(Bool.self, forKey: .isDiscovery) ?? false
+    }
 
     var isAvailableOffline: Bool {
         downloadState == .downloaded && (relativeAudioPath != nil || hlsBookmarkData != nil || hlsRelativePath != nil)
@@ -191,10 +272,12 @@ struct Track: Identifiable, Hashable, Codable, Sendable {
 struct QueueItem: Identifiable, Hashable, Sendable {
     let id: UUID
     var track: Track
+    var isSmartRecommendation: Bool = false
 
-    init(id: UUID = UUID(), track: Track) {
+    init(id: UUID = UUID(), track: Track, isSmartRecommendation: Bool = false) {
         self.id = id
         self.track = track
+        self.isSmartRecommendation = isSmartRecommendation
     }
 }
 
@@ -204,7 +287,31 @@ struct PersistedQueueState: Codable, Sendable {
     let currentIndex: Int
     let currentTime: Double
     let isShuffle: Bool
+    let shuffleMode: ShuffleMode?
     let repeatMode: RepeatMode
+
+    init(
+        queueIDs: [String],
+        originalQueueIDs: [String],
+        currentIndex: Int,
+        currentTime: Double,
+        isShuffle: Bool,
+        shuffleMode: ShuffleMode? = nil,
+        repeatMode: RepeatMode
+    ) {
+        self.queueIDs = queueIDs
+        self.originalQueueIDs = originalQueueIDs
+        self.currentIndex = currentIndex
+        self.currentTime = currentTime
+        self.isShuffle = isShuffle
+        self.shuffleMode = shuffleMode
+        self.repeatMode = repeatMode
+    }
+
+    var effectiveShuffleMode: ShuffleMode {
+        if let shuffleMode { return shuffleMode }
+        return isShuffle ? .standard : .off
+    }
 }
 
 struct Playlist: Identifiable, Hashable, Codable, Sendable {
@@ -240,7 +347,7 @@ struct RemoteTrack: Identifiable, Hashable, Sendable {
 
     var id: String { "\(sourceID):\(remoteID)" }
 
-    func toTrack() -> Track {
+    func toTrack(isDiscovery: Bool = false) -> Track {
         Track(
             id: UUID().uuidString,
             title: title.isEmpty ? "Без названия" : title,
@@ -262,7 +369,8 @@ struct RemoteTrack: Identifiable, Hashable, Sendable {
             fileSize: 0,
             downloadState: .notDownloaded,
             downloadError: nil,
-            dateAdded: Date().timeIntervalSince1970
+            dateAdded: Date().timeIntervalSince1970,
+            isDiscovery: isDiscovery
         )
     }
 }

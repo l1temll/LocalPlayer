@@ -566,6 +566,7 @@ struct ArtistDetailView: View {
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var theme: ThemeManager
     let group: ArtistGroup
+    @State private var isFollowed: Bool = false
 
     var body: some View {
         ZStack {
@@ -631,6 +632,33 @@ struct ArtistDetailView: View {
         }
         .navigationTitle(group.name)
         .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    theme.triggerHaptic(.light)
+                    let next = !isFollowed
+                    isFollowed = next
+                    let artistName = group.name
+                    Task.detached(priority: .utility) {
+                        DatabaseManager.shared.setArtistFollowed(artistName, followed: next)
+                    }
+                    container.showToast(next ? "Подписка на \(group.name)" : "Отписка от \(group.name)")
+                } label: {
+                    Image(systemName: isFollowed ? "person.fill.checkmark" : "person.badge.plus")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(isFollowed ? theme.accentColor : theme.primaryTextColor)
+                }
+            }
+        }
+        .task(id: group.name) {
+            let name = group.name
+            let followed = await Task.detached(priority: .utility) {
+                DatabaseManager.shared.isArtistFollowed(name)
+            }.value
+            await MainActor.run {
+                isFollowed = followed
+            }
+        }
         .trackPushedDetail(container)
     }
 }

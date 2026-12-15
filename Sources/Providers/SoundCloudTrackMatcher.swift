@@ -316,7 +316,8 @@ final class SoundCloudTrackMatcher: Sendable {
             }
         }
 
-        return bestTitle.score + artistScore + durationScore
+        let qualityBonus = candidate.hasHighQualityAAC ? 0.10 : 0.0
+        return bestTitle.score + artistScore + durationScore + qualityBonus
     }
 
     // MARK: - Text Helpers

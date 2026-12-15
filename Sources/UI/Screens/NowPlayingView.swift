@@ -56,15 +56,29 @@ struct NowPlayingView: View {
                             Spacer()
 
                             VStack(spacing: 3) {
-                                let headerLabel = player.discoveredTrackIDs.contains(track.id)
-                                    ? "МОЯ ВОЛНА • НОВОЕ"
-                                    : (player.activeWaveMode?.rawValue.uppercased() ?? "СЕЙЧАС ИГРАЕТ")
-                                Text(headerLabel)
-                                    .font(.system(size: 10, weight: .bold))
-                                    .tracking(1.1)
-                                    .foregroundStyle(.white.opacity(0.68))
+                                let isSmartRec = player.currentQueueItem?.isSmartRecommendation == true
+                                if isSmartRec {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "sparkles")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(theme.accentColor)
+                                        Text("SMART SHUFFLE")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .tracking(1.1)
+                                            .foregroundStyle(.white.opacity(0.78))
+                                    }
                                     .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
+                                } else {
+                                    let headerLabel = player.discoveredTrackIDs.contains(track.id)
+                                        ? "МОЯ ВОЛНА • НОВОЕ"
+                                        : (player.activeWaveMode?.rawValue.uppercased() ?? "СЕЙЧАС ИГРАЕТ")
+                                    Text(headerLabel)
+                                        .font(.system(size: 10, weight: .bold))
+                                        .tracking(1.1)
+                                        .foregroundStyle(.white.opacity(0.68))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                }
 
                                 if cfg.showQualityBadge {
                                     Text(player.playbackBadge)
@@ -148,6 +162,24 @@ struct NowPlayingView: View {
                             }
 
                             Spacer(minLength: 8)
+
+                            if player.currentQueueItem?.isSmartRecommendation == true {
+                                Button {
+                                    addToPlaylistTrack = track
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "sparkles")
+                                            .font(.system(size: 11, weight: .bold))
+                                        Text("+ В плейлист")
+                                            .font(.system(size: 11, weight: .bold))
+                                    }
+                                    .foregroundStyle(theme.onAccentColor)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(theme.accentColor, in: Capsule())
+                                }
+                                .buttonStyle(.pressScale)
+                            }
 
                             if cfg.showFeedbackButtons {
                                 Button {
@@ -348,6 +380,7 @@ struct NowPlayingView: View {
         }
         .sheet(isPresented: $showQueue) {
             QueueSheetView()
+                .environmentObject(container)
                 .environmentObject(player)
                 .environmentObject(theme)
         }
@@ -818,8 +851,11 @@ private struct VinylDiscStageView: View {
 
 struct QueueSheetView: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
+
+    @State private var addToPlaylistTrack: Track?
 
     var body: some View {
         NavigationStack {
@@ -829,9 +865,9 @@ struct QueueSheetView: View {
                 VStack(spacing: 12) {
                     HStack(spacing: 10) {
                         modePill(
-                            title: "Перемешать",
-                            icon: "shuffle",
-                            isActive: player.isShuffle
+                            title: player.shuffleMode == .smart ? "Умный микс" : "Перемешать",
+                            icon: player.shuffleMode == .smart ? "sparkles" : "shuffle",
+                            isActive: player.shuffleMode != .off
                         ) {
                             player.toggleShuffle()
                         }
@@ -892,16 +928,36 @@ struct QueueSheetView: View {
                                     HStack(spacing: 12) {
                                         ArtworkView(track: item.track, cornerRadius: 8, size: 44)
                                         VStack(alignment: .leading, spacing: 2) {
-                                            Text(item.track.title)
-                                                .font(.system(size: 14, weight: .medium))
-                                                .foregroundStyle(.white)
-                                                .lineLimit(1)
+                                            HStack(spacing: 5) {
+                                                if item.isSmartRecommendation {
+                                                    Image(systemName: "sparkles")
+                                                        .font(.system(size: 11, weight: .bold))
+                                                        .foregroundStyle(theme.accentColor)
+                                                }
+                                                Text(item.track.title)
+                                                    .font(.system(size: 14, weight: .medium))
+                                                    .foregroundStyle(.white)
+                                                    .lineLimit(1)
+                                            }
                                             Text(item.track.artist)
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(1)
                                         }
                                         Spacer()
+                                        if item.isSmartRecommendation {
+                                            Button {
+                                                addToPlaylistTrack = item.track
+                                            } label: {
+                                                Text("+ В плейлист")
+                                                    .font(.system(size: 11, weight: .semibold))
+                                                    .foregroundStyle(theme.accentColor)
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.vertical, 4)
+                                                    .background(theme.accentColor.opacity(0.16), in: Capsule())
+                                            }
+                                            .buttonStyle(.borderless)
+                                        }
                                     }
                                 }
                                 .buttonStyle(.plain)
@@ -929,6 +985,11 @@ struct QueueSheetView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Готово") { dismiss() }
                 }
+            }
+            .sheet(item: $addToPlaylistTrack) { track in
+                AddToPlaylistSheet(track: track)
+                    .environmentObject(container)
+                    .environmentObject(theme)
             }
         }
     }
