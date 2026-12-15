@@ -48,6 +48,7 @@ enum HomeSectionID: String, CaseIterable, Identifiable, Codable {
     case statusPill = "Статус сети и офлайна"
     case topPicks = "Моя волна (Hero)"
     case recentlyPlayed = "Недавно прослушано"
+    case favoriteArtists = "Любимые артисты"
     case smartPlaylists = "Умные плейлисты"
     case quickImport = "Кнопки импорта"
     case playlists = "Ваши плейлисты"

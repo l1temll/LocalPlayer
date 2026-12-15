@@ -1065,14 +1065,19 @@ final class AudioPlayerManager: ObservableObject {
                     .filter { feedback[$0.id] == .disliked }
                     .map { "\($0.sourceID):\($0.remoteID)" }
             )
+            let existingDedupKeys = Set(queueItems.map(\.track.dedupKey))
             let seedScript = RecommendationEngine.shared.detectScript(for: seed)
 
+            var seenDedup = existingDedupKeys
             let filtered = related.filter { rt in
                 let pair = "\(rt.sourceID):\(rt.remoteID)"
                 guard !existingPairKeys.contains(pair), !dislikedPairs.contains(pair) else { return false }
                 if rt.duration > 0 && (rt.duration < 42 || rt.duration > 660) { return false }
+                let resolved = ArtistResolver.resolve(remoteTrack: rt)
+                if resolved.versionTag == "snippet" { return false }
+                guard seenDedup.insert(resolved.dedupKey).inserted else { return false }
                 if seedScript == .cyrillic {
-                    let s = RecommendationEngine.shared.detectScript(title: rt.title, artist: rt.artist, genre: rt.genre)
+                    let s = RecommendationEngine.shared.detectScript(title: resolved.cleanTitle, artist: resolved.canonicalArtist, genre: rt.genre)
                     if s != .cyrillic { return false }
                 }
                 return true
@@ -1096,7 +1101,8 @@ final class AudioPlayerManager: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self = self, self.queueGeneration == generation, !self.queueItems.isEmpty else { return }
                 let liveIDs = Set(self.queueItems.map(\.track.id))
-                let fresh = stored.filter { !liveIDs.contains($0.id) }
+                let liveDedupKeys = Set(self.queueItems.map(\.track.dedupKey))
+                let fresh = stored.filter { !liveIDs.contains($0.id) && !liveDedupKeys.contains($0.dedupKey) }
                 guard !fresh.isEmpty else { return }
 
                 for (tid, entry) in assetsByTrackID {
@@ -1239,6 +1245,7 @@ final class AudioPlayerManager: ObservableObject {
         let onlinePerFamiliar = moreDiscovery ? 19 : 3
         var blended: [Track] = []
         var seen = Set<String>()
+        var seenDedup = Set<String>()
         var oIdx = 0
         var fIdx = 0
 
@@ -1247,7 +1254,7 @@ final class AudioPlayerManager: ObservableObject {
             while streak < onlinePerFamiliar && oIdx < online.count {
                 let t = online[oIdx]
                 oIdx += 1
-                if seen.insert(t.id).inserted {
+                if seen.insert(t.id).inserted && seenDedup.insert(t.dedupKey).inserted {
                     blended.append(t)
                     streak += 1
                 }
@@ -1255,7 +1262,7 @@ final class AudioPlayerManager: ObservableObject {
             if fIdx < familiar.count {
                 let f = familiar[fIdx]
                 fIdx += 1
-                if seen.insert(f.id).inserted {
+                if seen.insert(f.id).inserted && seenDedup.insert(f.dedupKey).inserted {
                     blended.append(f)
                 }
             }
@@ -1304,7 +1311,8 @@ final class AudioPlayerManager: ObservableObject {
                 }
 
                 let playedOrCurrentIDs = Set(self.queueItems.prefix(self.currentIndex + 1).map(\.track.id))
-                let freshOnline = stored.filter { !playedOrCurrentIDs.contains($0.id) }
+                let playedOrCurrentDedupKeys = Set(self.queueItems.prefix(self.currentIndex + 1).map(\.track.dedupKey))
+                let freshOnline = stored.filter { !playedOrCurrentIDs.contains($0.id) && !playedOrCurrentDedupKeys.contains($0.dedupKey) }
                 guard !freshOnline.isEmpty else { return }
 
                 for t in freshOnline { self.discoveredTrackIDs.insert(t.id) }
@@ -1399,8 +1407,9 @@ final class AudioPlayerManager: ObservableObject {
                 }
 
                 let existingQueueIDs = Set(self.queueItems.suffix(30).map(\.track.id))
-                let onlineFiltered = storedOnline.filter { !existingQueueIDs.contains($0.id) }
-                let localFiltered = localFresh.filter { !existingQueueIDs.contains($0.id) }
+                let existingQueueDedupKeys = Set(self.queueItems.suffix(45).map(\.track.dedupKey))
+                let onlineFiltered = storedOnline.filter { !existingQueueIDs.contains($0.id) && !existingQueueDedupKeys.contains($0.dedupKey) }
+                let localFiltered = localFresh.filter { !existingQueueIDs.contains($0.id) && !existingQueueDedupKeys.contains($0.dedupKey) }
 
                 for t in onlineFiltered { self.discoveredTrackIDs.insert(t.id) }
 
@@ -1544,10 +1553,11 @@ final class AudioPlayerManager: ObservableObject {
 
         let pickedSeeds = Array(streamableSeeds.shuffled().prefix(4))
         let existingPairKeys = Set(seeds.map { "\($0.sourceID):\($0.remoteID)" } + queueItems.map { "\($0.track.sourceID):\($0.track.remoteID)" })
-        let seedArtistsNormalized = Set(seeds.flatMap { RecommendationEngine.shared.splitArtists($0.artist).map { $0.lowercased() } })
+        let existingDedupKeys = Set(seeds.map(\.dedupKey) + queueItems.map(\.track.dedupKey))
+        let seedArtistsNormalized = Set(seeds.flatMap { [$0.effectiveArtistKey] + $0.featuredArtistKeys }.filter { !$0.isEmpty })
         let dominantScript = RecommendationEngine.shared.detectScript(
-            title: pickedSeeds.map(\.title).joined(separator: " "),
-            artist: pickedSeeds.map(\.artist).joined(separator: " "),
+            title: pickedSeeds.map(\.displayTitle).joined(separator: " "),
+            artist: pickedSeeds.map(\.displayArtist).joined(separator: " "),
             genre: ""
         )
         let desiredRecs = max(2, min(10, (queueItems.count - currentIndex) / 3 + 2))
@@ -1583,16 +1593,19 @@ final class AudioPlayerManager: ObservableObject {
             )
 
             var seenPairs = Set<String>()
+            var seenDedupKeys = existingDedupKeys
             let filtered = candidates.filter { rt in
                 let pair = "\(rt.sourceID):\(rt.remoteID)"
                 guard !existingPairKeys.contains(pair),
                       !dislikedPairs.contains(pair),
                       seenPairs.insert(pair).inserted else { return false }
                 if rt.duration > 0 && (rt.duration < 42 || rt.duration > 660) { return false }
+                let resolved = ArtistResolver.resolve(remoteTrack: rt)
+                if resolved.versionTag == "snippet" { return false }
+                guard seenDedupKeys.insert(resolved.dedupKey).inserted else { return false }
                 if dominantScript == .cyrillic {
-                    let s = RecommendationEngine.shared.detectScript(title: rt.title, artist: rt.artist, genre: rt.genre)
-                    let realArtist = RecommendationEngine.shared.extractRealArtistFromTitle(rt.title, fallbackArtist: rt.artist)
-                    let rtArtists = Set((RecommendationEngine.shared.splitArtists(realArtist) + RecommendationEngine.shared.splitArtists(rt.artist)).map { $0.lowercased() })
+                    let s = RecommendationEngine.shared.detectScript(title: resolved.cleanTitle, artist: resolved.canonicalArtist, genre: rt.genre)
+                    let rtArtists = Set(([resolved.artistKey] + resolved.featuredArtistKeys).filter { !$0.isEmpty })
                     if s != .cyrillic && rtArtists.isDisjoint(with: seedArtistsNormalized) {
                         return false
                     }

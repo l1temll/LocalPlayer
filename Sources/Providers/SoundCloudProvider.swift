@@ -8,6 +8,16 @@ struct SoundCloudSearchCandidate: Sendable {
     let policy: String
 }
 
+struct SoundCloudUserProfile: Sendable {
+    let id: String
+    let username: String
+    let permalink: String
+    let avatarURL: URL?
+    let followersCount: Int
+    let trackCount: Int
+    let verified: Bool
+}
+
 actor SoundCloudClientIDStore {
     private var cachedID: String?
     private var rejectedOverrideID: String?
@@ -836,6 +846,47 @@ final class SoundCloudProvider: RemoteMediaProvider {
         )
     }
 
+    func searchUsers(query: String, limit: Int = 8) async throws -> [SoundCloudUserProfile] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let data = try await apiGet(
+            path: "/search/users",
+            queryItems: [
+                URLQueryItem(name: "q", value: trimmed),
+                URLQueryItem(name: "limit", value: "\(limit)")
+            ]
+        )
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let collection = json["collection"] as? [[String: Any]] else {
+            return []
+        }
+        return collection.compactMap { u in
+            guard let rawID = u["id"],
+                  let username = u["username"] as? String,
+                  !username.isEmpty else { return nil }
+            let permalink = (u["permalink"] as? String) ?? ""
+            let rawAvatar = u["avatar_url"] as? String
+            let avatarURL: URL?
+            if let rawAvatar, !rawAvatar.isEmpty, !rawAvatar.contains("default_avatar") {
+                avatarURL = parseArtworkURL(rawAvatar)
+            } else {
+                avatarURL = nil
+            }
+            let followers = (u["followers_count"] as? Int) ?? 0
+            let tracks = (u["track_count"] as? Int) ?? 0
+            let verified = (u["verified"] as? Bool) ?? false
+            return SoundCloudUserProfile(
+                id: "\(rawID)",
+                username: username,
+                permalink: permalink,
+                avatarURL: avatarURL,
+                followersCount: followers,
+                trackCount: tracks,
+                verified: verified
+            )
+        }
+    }
+
     private func parseTrackJSON(_ json: [String: Any]) -> RemoteTrack? {
         guard let rawID = json["id"] else { return nil }
         let tid = "\(rawID)"
@@ -843,11 +894,21 @@ final class SoundCloudProvider: RemoteMediaProvider {
 
         let user = json["user"] as? [String: Any]
         let artist = (user?["username"] as? String) ?? "SoundCloud Artist"
+        let pubMeta = json["publisher_metadata"] as? [String: Any]
+        let publisherArtist = (pubMeta?["artist"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawUserAvatar = user?["avatar_url"] as? String
+        let uploaderAvatarURL: URL? = {
+            guard let raw = rawUserAvatar, !raw.isEmpty, !raw.contains("default_avatar") else { return nil }
+            return parseArtworkURL(raw)
+        }()
+        let uploaderUserID = user?["id"].map { "\($0)" }
+        let uploaderVerified = (user?["verified"] as? Bool) ?? false
+
         let durationMs = (json["duration"] as? Double) ?? Double((json["duration"] as? Int) ?? 0)
         let genre = (json["genre"] as? String) ?? ""
         let tagList = (json["tag_list"] as? String) ?? ""
         let permalink = (json["permalink_url"] as? String).flatMap { URL(string: $0) }
-        let rawArt = (json["artwork_url"] as? String) ?? (user?["avatar_url"] as? String)
+        let rawArt = (json["artwork_url"] as? String) ?? rawUserAvatar
         let artworkURL = parseArtworkURL(rawArt)
 
         return RemoteTrack(
@@ -860,13 +921,19 @@ final class SoundCloudProvider: RemoteMediaProvider {
             genre: genre,
             tags: tagList,
             remoteURL: permalink,
-            artworkURL: artworkURL
+            artworkURL: artworkURL,
+            publisherArtist: publisherArtist,
+            uploaderAvatarURL: uploaderAvatarURL,
+            uploaderUserID: uploaderUserID,
+            uploaderVerified: uploaderVerified
         )
     }
 
     private func parseArtworkURL(_ raw: String?) -> URL? {
         guard let raw = raw, !raw.isEmpty else { return nil }
-        let highRes = raw.replacingOccurrences(of: "-large.", with: "-t500x500.")
+        let highRes = raw
+            .replacingOccurrences(of: "-large.", with: "-t500x500.")
+            .replacingOccurrences(of: "-large?", with: "-t500x500?")
         return URL(string: highRes)
     }
 }

@@ -176,6 +176,10 @@ struct HomeView: View {
             if !container.recentlyPlayed.isEmpty {
                 recentlyPlayedSection
             }
+        case .favoriteArtists:
+            if !container.favoriteArtists.isEmpty {
+                favoriteArtistsSection
+            }
         case .smartPlaylists:
             if !container.tracks.isEmpty {
                 smartPlaylistsSection
@@ -431,6 +435,54 @@ struct HomeView: View {
                                     .lineLimit(1)
                             }
                             .frame(width: cardSize, alignment: .leading)
+                        }
+                        .buttonStyle(.pressScale)
+                    }
+                }
+            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 5).onChanged { v in
+                    if abs(v.translation.width) > abs(v.translation.height) {
+                        container.suppressTabSwipeBriefly()
+                    }
+                }
+            )
+        }
+    }
+
+    // MARK: - Favorite Artists
+
+    private var favoriteArtistsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            NavigationLink(value: AppNavRoute.artistsList) {
+                HStack(spacing: 6) {
+                    Text("Любимые артисты")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(theme.primaryTextColor)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(theme.secondaryTextColor)
+                    Spacer()
+                }
+            }
+            .buttonStyle(.pressScale)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 14) {
+                    ForEach(container.favoriteArtists) { artist in
+                        NavigationLink(value: AppNavRoute.artistDetail(artist)) {
+                            VStack(spacing: 7) {
+                                ArtistAvatarView(group: artist, size: 84, showVerifiedBadge: true)
+                                Text(artist.name)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(theme.primaryTextColor)
+                                    .lineLimit(1)
+                                Text("\(artist.tracks.count) трек.")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(theme.secondaryTextColor)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 92)
                         }
                         .buttonStyle(.pressScale)
                     }

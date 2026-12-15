@@ -169,6 +169,11 @@ struct Track: Identifiable, Hashable, Codable, Sendable {
     var downloadError: String?
     var dateAdded: TimeInterval
     var isDiscovery: Bool = false
+    var canonicalArtist: String? = nil
+    var cleanTitle: String? = nil
+    var artistKey: String? = nil
+    var featuredArtistKeys: [String] = []
+    var versionTag: String? = nil
 
     init(
         id: String,
@@ -192,7 +197,12 @@ struct Track: Identifiable, Hashable, Codable, Sendable {
         downloadState: DownloadState,
         downloadError: String?,
         dateAdded: TimeInterval,
-        isDiscovery: Bool = false
+        isDiscovery: Bool = false,
+        canonicalArtist: String? = nil,
+        cleanTitle: String? = nil,
+        artistKey: String? = nil,
+        featuredArtistKeys: [String] = [],
+        versionTag: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -216,6 +226,11 @@ struct Track: Identifiable, Hashable, Codable, Sendable {
         self.downloadError = downloadError
         self.dateAdded = dateAdded
         self.isDiscovery = isDiscovery
+        self.canonicalArtist = canonicalArtist
+        self.cleanTitle = cleanTitle
+        self.artistKey = artistKey
+        self.featuredArtistKeys = featuredArtistKeys
+        self.versionTag = versionTag
     }
 
     init(from decoder: Decoder) throws {
@@ -242,6 +257,11 @@ struct Track: Identifiable, Hashable, Codable, Sendable {
         downloadError = try c.decodeIfPresent(String.self, forKey: .downloadError)
         dateAdded = try c.decodeIfPresent(TimeInterval.self, forKey: .dateAdded) ?? Date().timeIntervalSince1970
         isDiscovery = try c.decodeIfPresent(Bool.self, forKey: .isDiscovery) ?? false
+        canonicalArtist = try c.decodeIfPresent(String.self, forKey: .canonicalArtist)
+        cleanTitle = try c.decodeIfPresent(String.self, forKey: .cleanTitle)
+        artistKey = try c.decodeIfPresent(String.self, forKey: .artistKey)
+        featuredArtistKeys = try c.decodeIfPresent([String].self, forKey: .featuredArtistKeys) ?? []
+        versionTag = try c.decodeIfPresent(String.self, forKey: .versionTag)
     }
 
     var isAvailableOffline: Bool {
@@ -266,6 +286,31 @@ struct Track: Identifiable, Hashable, Codable, Sendable {
         let mins = total / 60
         let secs = total % 60
         return String(format: "%d:%02d", mins, secs)
+    }
+
+    var displayArtist: String {
+        if let c = canonicalArtist?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+            return c
+        }
+        return artist
+    }
+
+    var displayTitle: String {
+        if let c = cleanTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+            return c
+        }
+        return title
+    }
+
+    var effectiveArtistKey: String {
+        if let k = artistKey?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty {
+            return k
+        }
+        return ArtistResolver.artistKey(for: displayArtist)
+    }
+
+    var dedupKey: String {
+        ArtistResolver.dedupKey(artistKey: effectiveArtistKey, cleanTitle: displayTitle)
     }
 }
 
@@ -344,11 +389,48 @@ struct RemoteTrack: Identifiable, Hashable, Sendable {
     let tags: String
     let remoteURL: URL?
     let artworkURL: URL?
+    let publisherArtist: String?
+    let uploaderAvatarURL: URL?
+    let uploaderUserID: String?
+    let uploaderVerified: Bool
+
+    init(
+        sourceID: String,
+        remoteID: String,
+        title: String,
+        artist: String,
+        album: String,
+        duration: Double,
+        genre: String,
+        tags: String,
+        remoteURL: URL?,
+        artworkURL: URL?,
+        publisherArtist: String? = nil,
+        uploaderAvatarURL: URL? = nil,
+        uploaderUserID: String? = nil,
+        uploaderVerified: Bool = false
+    ) {
+        self.sourceID = sourceID
+        self.remoteID = remoteID
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.duration = duration
+        self.genre = genre
+        self.tags = tags
+        self.remoteURL = remoteURL
+        self.artworkURL = artworkURL
+        self.publisherArtist = publisherArtist
+        self.uploaderAvatarURL = uploaderAvatarURL
+        self.uploaderUserID = uploaderUserID
+        self.uploaderVerified = uploaderVerified
+    }
 
     var id: String { "\(sourceID):\(remoteID)" }
 
     func toTrack(isDiscovery: Bool = false) -> Track {
-        Track(
+        let resolved = ArtistResolver.resolve(title: title, uploader: artist, publisherArtist: publisherArtist)
+        return Track(
             id: UUID().uuidString,
             title: title.isEmpty ? "Без названия" : title,
             artist: artist.isEmpty ? "Неизвестный исполнитель" : artist,
@@ -370,7 +452,12 @@ struct RemoteTrack: Identifiable, Hashable, Sendable {
             downloadState: .notDownloaded,
             downloadError: nil,
             dateAdded: Date().timeIntervalSince1970,
-            isDiscovery: isDiscovery
+            isDiscovery: isDiscovery,
+            canonicalArtist: resolved.canonicalArtist,
+            cleanTitle: resolved.cleanTitle,
+            artistKey: resolved.artistKey,
+            featuredArtistKeys: resolved.featuredArtistKeys,
+            versionTag: resolved.versionTag
         )
     }
 }

@@ -17,8 +17,9 @@ struct WaveTasteProfile: Sendable {
     let followedArtists: Set<String>
     let followedArtistDisplayNames: [String]
     let knownArtistsNormalized: Set<String>
+    let reuploaderKeys: Set<String>
     let playlistTrackIDs: Set<String>
-    let allowsEditTags: Bool
+    let allowedVersionTags: Set<String>
 }
 
 final class RecommendationEngine: Sendable {
@@ -30,10 +31,7 @@ final class RecommendationEngine: Sendable {
         "version", "edit", "track", "song", "sound", "soundcloud", "youtube", "the", "and"
     ]
 
-    private let noiseEditKeywords: [String] = [
-        "slowed", "reverb", "nightcore", "speed up", "sped up", "8d",
-        "karaoke", "earrape", "bass boosted", "bassboosted", "mashup"
-    ]
+    private let penalizedVersionTags: Set<String> = ["slowed", "sped_up", "snippet", "live"]
 
     private init() {}
 
@@ -51,6 +49,7 @@ final class RecommendationEngine: Sendable {
         let events = DatabaseManager.shared.fetchListeningEvents(limit: 2000)
         let playlistTrackIDs = DatabaseManager.shared.fetchPlaylistTrackIDs()
         let followedArtists = DatabaseManager.shared.fetchFollowedArtists()
+        let reuploaderKeys = DatabaseManager.shared.fetchReuploaderUploaderKeys()
 
         let allAvailable = allTracks.filter { track in
             if offlineOnly && !track.isAvailableOffline { return false }
@@ -97,6 +96,32 @@ final class RecommendationEngine: Sendable {
 
         let tracksByID = Dictionary(uniqueKeysWithValues: allTracks.map { ($0.id, $0) })
 
+        // Track which version tags (slowed/sped_up/snippet/live) the user regularly finishes or likes
+        var versionCompletions: [String: Int] = [:]
+        var versionLikes: [String: Int] = [:]
+        for t in allTracks {
+            guard let vTag = t.versionTag, penalizedVersionTags.contains(vTag) else { continue }
+            if (completions[t.id] ?? 0) > 0 {
+                versionCompletions[vTag, default: 0] += completions[t.id] ?? 0
+            }
+            if feedback[t.id] == .liked {
+                versionLikes[vTag, default: 0] += 1
+            }
+        }
+        let allowedVersionTags = Set(
+            penalizedVersionTags.filter { tag in
+                (versionCompletions[tag] ?? 0) >= 3 || (versionLikes[tag] ?? 0) >= 2
+            }
+        )
+
+        // Recently played dedupKeys to prevent duplicate reuploads from replaying back-to-back
+        var recentDedupKeys = Set<String>()
+        for ev in events.prefix(20) where (now - ev.startedAt) < 7200 {
+            if let t = tracksByID[ev.trackID] {
+                recentDedupKeys.insert(t.dedupKey)
+            }
+        }
+
         // Session momentum from the last 8 events (last 45 min)
         var sessionLikedArtists: [String: Double] = [:]
         var sessionLikedTokens: [String: Double] = [:]
@@ -105,26 +130,32 @@ final class RecommendationEngine: Sendable {
 
         for ev in events.prefix(8) where (now - ev.startedAt) < 2700 {
             guard let t = tracksByID[ev.trackID] else { continue }
-            let aKey = normalized(t.artist)
+            let aKey = t.effectiveArtistKey
             let toks = tokens(for: t)
             if ev.completionRatio >= 0.70 {
-                sessionLikedArtists[aKey, default: 0] += 1.0
+                if !aKey.isEmpty && !reuploaderKeys.contains(aKey) {
+                    sessionLikedArtists[aKey, default: 0] += 1.0
+                }
                 for tok in toks { sessionLikedTokens[tok, default: 0] += 1.0 }
             } else if ev.wasSkipped && ev.listenedDuration < 15 && (now - ev.startedAt) < 1200 {
-                recentSkippedArtists.insert(aKey)
+                if !aKey.isEmpty && !reuploaderKeys.contains(aKey) {
+                    recentSkippedArtists.insert(aKey)
+                }
                 for tok in toks { recentSkippedTokens.insert(tok) }
             }
         }
 
-        // Long-term artist, token, and language script affinity
+        // Long-term artist (strictly by artist_key + reduced featured weight), token, and script affinity
         var artistAffinity: [String: Double] = [:]
         var tokenAffinity: [String: Double] = [:]
         var scriptAffinity: [LanguageScript: Double] = [:]
         var likedDurations: [Double] = []
 
         for track in candidates {
-            let keyArtist = normalized(extractRealArtistFromTitle(track.title, fallbackArtist: track.artist))
-            let artistParts = splitArtists(keyArtist).map { normalized($0) }
+            let pKey = track.effectiveArtistKey
+            let validPrimary = (!pKey.isEmpty && !reuploaderKeys.contains(pKey)) ? pKey : nil
+            let validFeatured = track.featuredArtistKeys.filter { !$0.isEmpty && !reuploaderKeys.contains($0) }
+
             var weight = 0.0
             if feedback[track.id] == .liked {
                 weight += 4.5
@@ -135,14 +166,20 @@ final class RecommendationEngine: Sendable {
             if playlistTrackIDs.contains(track.id) {
                 weight += 3.0
             }
-            if artistParts.contains(where: { followedArtists.contains($0) }) {
+            if let pk = validPrimary, followedArtists.contains(pk) {
                 weight += 5.0
+            } else if validFeatured.contains(where: { followedArtists.contains($0) }) {
+                weight += 2.5
             }
             weight += min(4.5, Double(completions[track.id] ?? 0) * 1.5)
             weight -= Double(earlySkips[track.id] ?? 0) * 1.5
+
             if weight != 0 {
-                for aPart in (artistParts.isEmpty ? [keyArtist] : artistParts) {
-                    artistAffinity[aPart, default: 0] += weight
+                if let pk = validPrimary {
+                    artistAffinity[pk, default: 0] += weight
+                }
+                for fk in validFeatured {
+                    artistAffinity[fk, default: 0] += weight * 0.45
                 }
                 for tok in tokens(for: track) {
                     tokenAffinity[tok, default: 0] += weight
@@ -156,7 +193,7 @@ final class RecommendationEngine: Sendable {
         let maxArtist = max(artistAffinity.values.max() ?? 1.0, 1.0)
         let maxToken = max(tokenAffinity.values.max() ?? 1.0, 1.0)
         let seedTokens = seedTrack.map { Set(tokens(for: $0)) } ?? []
-        let seedArtist = seedTrack.map { normalized($0.artist) } ?? ""
+        let seedArtistKey = seedTrack?.effectiveArtistKey ?? ""
         let targetScript: LanguageScript = seedTrack.map { detectScript(for: $0) }
             ?? (scriptAffinity.max { $0.value < $1.value }?.key ?? .mixed)
 
@@ -166,7 +203,7 @@ final class RecommendationEngine: Sendable {
         scored.reserveCapacity(candidates.count)
 
         for track in candidates {
-            if mode == .similar, let seed = seedTrack, track.id == seed.id {
+            if mode == .similar, let seed = seedTrack, (track.id == seed.id || track.dedupKey == seed.dedupKey) {
                 continue
             }
 
@@ -177,12 +214,14 @@ final class RecommendationEngine: Sendable {
             let lastTime = lastPlayedAt[track.id] ?? 0
             let hoursSincePlayed = lastTime > 0 ? (now - lastTime) / 3600.0 : 9999.0
 
-            let realArtist = extractRealArtistFromTitle(track.title, fallbackArtist: track.artist)
-            let artistKey = normalized(realArtist)
-            let artistParts = splitArtists(realArtist).map { normalized($0) }
-            let artistLookupPool = artistParts.isEmpty ? [artistKey] : artistParts
-            let bestArtistWeight = artistLookupPool.map { artistAffinity[$0] ?? 0 }.max() ?? 0
+            let pKey = track.effectiveArtistKey
+            let fKeys = track.featuredArtistKeys.filter { !$0.isEmpty && !reuploaderKeys.contains($0) }
+
+            let primaryWeight = (!pKey.isEmpty && !reuploaderKeys.contains(pKey)) ? (artistAffinity[pKey] ?? 0) : 0
+            let featuredWeight = fKeys.map { (artistAffinity[$0] ?? 0) * 0.7 }.max() ?? 0
+            let bestArtistWeight = max(primaryWeight, featuredWeight)
             let normArtist = max(0, bestArtistWeight / maxArtist)
+
             let trackToks = tokens(for: track)
             let normGenre: Double
             if trackToks.isEmpty {
@@ -196,18 +235,26 @@ final class RecommendationEngine: Sendable {
             let tasteAffinity = min(1.0, baseTaste + min(0.35, comp * 0.08))
             let novelty: Double = hoursSincePlayed > 72 ? 1.0 : (hoursSincePlayed > 24 ? 0.60 : 0.10)
             let skipPenalty = min(0.85, skips * 0.24)
-            let repetitionPenalty: Double = hoursSincePlayed < 2.0 ? 0.95 : (hoursSincePlayed < 12.0 ? 0.35 : 0.0)
+            let isRecentDedup = recentDedupKeys.contains(track.dedupKey)
+            let repetitionPenalty: Double = (hoursSincePlayed < 2.0 || isRecentDedup) ? 0.95 : (hoursSincePlayed < 12.0 ? 0.35 : 0.0)
+
+            var versionPenalty = 0.0
+            if let vTag = track.versionTag,
+               penalizedVersionTags.contains(vTag),
+               !allowedVersionTags.contains(vTag) {
+                versionPenalty = (vTag == "snippet") ? 0.65 : 0.45
+            }
 
             let trackScript = detectScript(for: track)
             let scriptMatchBonus: Double = (targetScript != .mixed && trackScript == targetScript) ? 0.14 : 0.0
 
             var sessionMomentum = 0.0
-            if sessionLikedArtists[artistKey] != nil { sessionMomentum += 0.10 }
+            if !pKey.isEmpty && sessionLikedArtists[pKey] != nil { sessionMomentum += 0.10 }
             if !trackToks.isEmpty {
                 let hit = trackToks.filter { sessionLikedTokens[$0] != nil }.count
                 sessionMomentum += min(0.12, Double(hit) * 0.04)
             }
-            if recentSkippedArtists.contains(artistKey) {
+            if !pKey.isEmpty && recentSkippedArtists.contains(pKey) {
                 sessionMomentum -= 0.25
             } else if !trackToks.isEmpty && !recentSkippedTokens.isEmpty {
                 let skipOverlap = trackToks.filter { recentSkippedTokens.contains($0) }.count
@@ -218,12 +265,12 @@ final class RecommendationEngine: Sendable {
             if let refDur = targetDuration, refDur > 20, track.duration > 20 {
                 let ratio = abs(track.duration - refDur) / max(refDur, 60)
                 if ratio < 0.35 { durationFit = 0.05 }
-                else if track.duration > 660 { durationFit = -0.25 } // penalize long mixes
+                else if track.duration > 660 { durationFit = -0.25 }
             }
 
             var contextFit = 0.28
             if seedTrack != nil {
-                let sameArtist = artistKey == seedArtist
+                let sameArtist = !seedArtistKey.isEmpty && (pKey == seedArtistKey || fKeys.contains(seedArtistKey))
                 let overlap = seedTokens.isEmpty ? 0.0 : Double(seedTokens.intersection(Set(trackToks)).count) / Double(seedTokens.count)
                 contextFit = (sameArtist ? 0.55 : 0.0) + overlap * 0.45
             }
@@ -241,16 +288,17 @@ final class RecommendationEngine: Sendable {
                     sessionMomentum +
                     durationFit -
                     skipPenalty -
-                    repetitionPenalty
+                    repetitionPenalty -
+                    versionPenalty
             case .forgotten:
                 let loved = (fb == .liked || comp >= 2) ? 1.0 : 0.2
                 let ageBoost = min(1.0, hoursSincePlayed / (24.0 * 14.0))
-                finalScore = loved * 0.6 + ageBoost * 0.4 + scriptMatchBonus - repetitionPenalty
+                finalScore = loved * 0.6 + ageBoost * 0.4 + scriptMatchBonus - repetitionPenalty - (versionPenalty * 0.5)
             case .discovery:
                 let rarity = plays == 0 ? 1.0 : 1.0 / Double(plays + 1)
-                finalScore = rarity * 0.60 + normArtist * 0.20 + normGenre * 0.15 + scriptMatchBonus - skipPenalty
+                finalScore = rarity * 0.60 + normArtist * 0.20 + normGenre * 0.15 + scriptMatchBonus - skipPenalty - versionPenalty
             case .similar:
-                finalScore = contextFit * 0.60 + normArtist * 0.20 + tasteAffinity * 0.15 + scriptMatchBonus - repetitionPenalty
+                finalScore = contextFit * 0.60 + normArtist * 0.20 + tasteAffinity * 0.15 + scriptMatchBonus - repetitionPenalty - (versionPenalty * 0.6)
             }
 
             finalScore += Double.random(in: -0.06...0.06)
@@ -271,7 +319,8 @@ final class RecommendationEngine: Sendable {
         }
 
         if mode == .similar, let seed = seedTrack {
-            return [seed] + pool
+            let dedupPool = pool.filter { $0.dedupKey != seed.dedupKey }
+            return [seed] + dedupPool
         }
         return pool
     }
@@ -279,68 +328,21 @@ final class RecommendationEngine: Sendable {
     // MARK: - Online Discovery (My Wave 2.0)
 
     func splitArtists(_ raw: String) -> [String] {
-        var cleaned = raw.replacingOccurrences(of: "\u{00A0}", with: " ")
-        let regexSeparators = [
-            #"\s+(?:feat\.?|ft\.?|featuring|with|vs\.?)\s+"#,
-            #"\s+[xX×]\s+"#
-        ]
-        for pattern in regexSeparators {
-            if let rx = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-                cleaned = rx.stringByReplacingMatches(
-                    in: cleaned,
-                    range: NSRange(cleaned.startIndex..., in: cleaned),
-                    withTemplate: ", "
-                )
-            }
-        }
-        let plainSeparators = [", ", " & ", "; "]
-        var parts = [cleaned]
-        for sep in plainSeparators {
-            parts = parts.flatMap { $0.components(separatedBy: sep) }
-        }
-        var seen = Set<String>()
-        var result: [String] = []
-        for p in parts {
-            let trimmed = p.trimmingCharacters(in: .whitespacesAndNewlines)
-            let key = normalized(trimmed)
-            guard !key.isEmpty,
-                  key != "неизвестный исполнитель",
-                  key != "unknown artist",
-                  key != "soundcloud artist",
-                  seen.insert(key).inserted else {
-                continue
-            }
-            result.append(trimmed)
-        }
-        return result
+        ArtistResolver.splitCompoundArtists(raw)
     }
 
     func extractRealArtistFromTitle(_ title: String, fallbackArtist: String) -> String {
-        let versionKeywords = [
-            "remix", "edit", "remaster", "live", "acoustic", "instrumental",
-            "slowed", "reverb", "sped up", "speed up", "version", "mix", "pt.", "part "
-        ]
-        for sep in [" — ", " – ", " - "] {
-            if let range = title.range(of: sep) {
-                let left = String(title[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let right = String(title[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let rightLower = right.lowercased()
-                let isVersionSuffix = versionKeywords.contains { rightLower.contains($0) }
-                    || right.allSatisfy(\.isNumber)
-                if left.count >= 2 && right.count >= 2 && !isVersionSuffix {
-                    return left
-                }
-            }
-        }
-        return fallbackArtist
+        ArtistResolver.resolve(title: title, uploader: fallbackArtist).canonicalArtist
     }
 
     func buildTasteProfile(allTracks: [Track], seedTrack: Track? = nil) -> WaveTasteProfile {
         let feedback = DatabaseManager.shared.fetchAllFeedback()
         let events = DatabaseManager.shared.fetchListeningEvents(limit: 1200)
         let followedMap = DatabaseManager.shared.fetchFollowedArtistDisplayNames()
-        let followedSet = Set(followedMap.keys)
+        let followedSet = Set(followedMap.keys.map { ArtistResolver.artistKey(for: $0) }).filter { !$0.isEmpty }
         let playlistTrackIDs = DatabaseManager.shared.fetchPlaylistTrackIDs()
+        let reuploaderKeys = DatabaseManager.shared.fetchReuploaderUploaderKeys()
+        let artistProfiles = DatabaseManager.shared.fetchArtistProfiles()
 
         var completions: [String: Int] = [:]
         var earlySkips: [String: Int] = [:]
@@ -353,55 +355,61 @@ final class RecommendationEngine: Sendable {
         }
 
         var artistScores: [String: (display: String, score: Double)] = [:]
-        for (fKey, fDisplay) in followedMap {
-            artistScores[fKey] = (fDisplay, 5.0)
+        for (rawKey, fDisplay) in followedMap {
+            let fKey = ArtistResolver.artistKey(for: rawKey)
+            guard !fKey.isEmpty && !reuploaderKeys.contains(fKey) else { continue }
+            let display = artistProfiles[fKey]?.displayName ?? fDisplay
+            artistScores[fKey] = (display, 5.0)
         }
 
         var genreScores: [String: Double] = [:]
         var scriptScores: [LanguageScript: Double] = [:]
         var existingPairs = Set<String>()
-        var existingNormKeys = Set<String>()
+        var existingDedupKeys = Set<String>()
         var dislikedPairs = Set<String>()
         var knownArtistsNormalized = followedSet
-        var editTagCount = 0
+        var versionCompletions: [String: Int] = [:]
+        var versionLikes: [String: Int] = [:]
 
         var seedCandidates: [(track: Track, priority: Double)] = []
 
         for t in allTracks {
             let pair = "\(t.sourceID):\(t.remoteID)"
             existingPairs.insert(pair)
-            existingNormKeys.insert("\(normalized(t.artist))::\(normalized(t.title))")
+            existingDedupKeys.insert(t.dedupKey)
 
             let fb = feedback[t.id] ?? .neutral
             let isLiked = (fb == .liked)
             let isInPlaylist = playlistTrackIDs.contains(t.id)
 
-            let realArtist = extractRealArtistFromTitle(t.title, fallbackArtist: t.artist)
-            var trackArtists = splitArtists(realArtist)
-            if normalized(realArtist) != normalized(t.artist) {
-                for a in splitArtists(t.artist) where !trackArtists.contains(where: { normalized($0) == normalized(a) }) {
-                    trackArtists.append(a)
-                }
-            }
+            let pKey = t.effectiveArtistKey
+            let validPrimary = (!pKey.isEmpty && !reuploaderKeys.contains(pKey)) ? pKey : nil
+            let validFeatured = t.featuredArtistKeys.filter { !$0.isEmpty && !reuploaderKeys.contains($0) }
 
             if fb == .disliked {
                 dislikedPairs.insert(pair)
-                for a in trackArtists {
-                    let aKey = normalized(a)
-                    let prev = artistScores[aKey]?.score ?? 0
-                    artistScores[aKey] = (a, prev - 3.0)
+                if let pk = validPrimary {
+                    let prev = artistScores[pk]?.score ?? 0
+                    let disp = artistScores[pk]?.display ?? artistProfiles[pk]?.displayName ?? t.displayArtist
+                    artistScores[pk] = (disp, prev - 3.0)
+                }
+                for fk in validFeatured {
+                    let prev = artistScores[fk]?.score ?? 0
+                    let disp = artistScores[fk]?.displayName ?? artistProfiles[fk]?.displayName ?? fk
+                    artistScores[fk] = (disp, prev - 1.35)
                 }
                 continue
             }
 
-            // Temporary wave discovery without like or playlist membership has 0.0 weight
             if t.isDiscovery && !isLiked && !isInPlaylist {
                 continue
             }
 
-            let rawLower = t.title.lowercased()
-            if noiseEditKeywords.contains(where: { rawLower.contains($0) }) && isLiked {
-                editTagCount += 1
+            if let vTag = t.versionTag, penalizedVersionTags.contains(vTag) {
+                versionCompletions[vTag, default: 0] += completions[t.id] ?? 0
+                if isLiked {
+                    versionLikes[vTag, default: 0] += 1
+                }
             }
 
             var w = 0.0
@@ -411,24 +419,30 @@ final class RecommendationEngine: Sendable {
             w -= Double(earlySkips[t.id] ?? 0) * 1.5
 
             if w > 0 {
-                for a in trackArtists {
-                    let aKey = normalized(a)
-                    knownArtistsNormalized.insert(aKey)
-                    let prev = artistScores[aKey]?.score ?? 0
-                    artistScores[aKey] = (artistScores[aKey]?.display ?? a, prev + w)
+                if let pk = validPrimary {
+                    knownArtistsNormalized.insert(pk)
+                    let prev = artistScores[pk]?.score ?? 0
+                    let disp = artistScores[pk]?.displayName ?? artistProfiles[pk]?.displayName ?? t.displayArtist
+                    artistScores[pk] = (disp, prev + w)
+                }
+                for fk in validFeatured {
+                    knownArtistsNormalized.insert(fk)
+                    let prev = artistScores[fk]?.score ?? 0
+                    let disp = artistScores[fk]?.displayName ?? artistProfiles[fk]?.displayName ?? fk
+                    artistScores[fk] = (disp, prev + (w * 0.45))
                 }
                 for tok in tokens(for: t) {
                     genreScores[tok, default: 0] += w
                 }
                 scriptScores[detectScript(for: t), default: 0] += w
             } else if isInPlaylist || isLiked {
-                for a in trackArtists {
-                    knownArtistsNormalized.insert(normalized(a))
-                }
+                if let pk = validPrimary { knownArtistsNormalized.insert(pk) }
+                for fk in validFeatured { knownArtistsNormalized.insert(fk) }
             }
 
             if t.canStream && t.id != seedTrack?.id {
-                let isFollowed = trackArtists.contains { followedSet.contains(normalized($0)) }
+                let isFollowed = (validPrimary.map { followedSet.contains($0) } ?? false)
+                    || validFeatured.contains { followedSet.contains($0) }
                 var seedPriority = 0.0
                 if isLiked { seedPriority += 4.5 }
                 if isInPlaylist { seedPriority += 3.0 }
@@ -475,38 +489,48 @@ final class RecommendationEngine: Sendable {
             seeds.append(cand.track)
         }
 
+        let allowedVersions = Set(
+            penalizedVersionTags.filter { tag in
+                (versionCompletions[tag] ?? 0) >= 3 || (versionLikes[tag] ?? 0) >= 2
+            }
+        )
+
         return WaveTasteProfile(
             topArtists: topArtists,
             topGenres: topGenres,
             dominantScript: dominantScript,
             seedTracks: seeds,
             existingSourcePairs: existingPairs,
-            existingNormalizedKeys: existingNormKeys,
+            existingNormalizedKeys: existingDedupKeys,
             dislikedSourcePairs: dislikedPairs,
             followedArtists: followedSet,
             followedArtistDisplayNames: Array(followedMap.values),
             knownArtistsNormalized: knownArtistsNormalized,
+            reuploaderKeys: reuploaderKeys,
             playlistTrackIDs: playlistTrackIDs,
-            allowsEditTags: editTagCount >= 3
+            allowedVersionTags: allowedVersions
         )
     }
 
     func fetchOnlineDiscoveries(profile: WaveTasteProfile, limit: Int = 18) async -> [RemoteTrack] {
         var collected: [RemoteTrack] = []
 
-        // Build 2-3 favorite / followed artists for strict artist search
+        // Build 2-3 favorite / followed real artists (excluding reuploaders) for strict artist search
         var artistQueries: [String] = []
         var seenArtistKeys = Set<String>()
         for name in profile.followedArtistDisplayNames + profile.topArtists {
-            let key = normalized(name)
-            if !key.isEmpty && seenArtistKeys.insert(key).inserted {
+            let key = ArtistResolver.artistKey(for: name)
+            if !key.isEmpty,
+               !profile.reuploaderKeys.contains(key),
+               !ArtistResolver.isReuploaderName(name),
+               seenArtistKeys.insert(key).inserted {
                 artistQueries.append(name)
             }
             if artistQueries.count >= 3 { break }
         }
 
         await withTaskGroup(of: [RemoteTrack].self) { group in
-            // 1. Related playable tracks from top 3 seed tracks (liked + playlists + followed)
+            // 1. Related playable tracks from top 3 seed tracks
             for seed in profile.seedTracks.prefix(3) {
                 group.addTask {
                     if seed.sourceID == "soundcloud" {
@@ -517,7 +541,7 @@ final class RecommendationEngine: Sendable {
                 }
             }
 
-            // 2. Search candidates for 2-3 favorite / followed artists with strict name matching
+            // 2. Search candidates for top canonical artists + optional clean title search for seed track
             for artist in artistQueries {
                 group.addTask {
                     let cands = (try? await ProviderRegistry.shared.soundCloud.searchCandidates(query: artist, limit: 20)) ?? []
@@ -533,41 +557,53 @@ final class RecommendationEngine: Sendable {
                 }
             }
 
+            if let primarySeed = profile.seedTracks.first {
+                let cleanSeedQuery = "\(primarySeed.displayArtist) \(primarySeed.displayTitle)"
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanSeedQuery.isEmpty {
+                    group.addTask {
+                        let cands = (try? await ProviderRegistry.shared.soundCloud.searchCandidates(query: cleanSeedQuery, limit: 12)) ?? []
+                        return cands.filter {
+                            !$0.isSnippedOrPreview && $0.hasCompatibleNonOpusFormat && $0.policy != "BLOCK"
+                        }.map(\.track)
+                    }
+                }
+            }
+
             for await batch in group {
                 collected.append(contentsOf: batch)
             }
         }
 
+        ArtistAvatarResolver.shared.registerOfficialProfiles(from: collected)
         return rankOnlineDiscoveries(collected, profile: profile, limit: limit)
     }
 
     private func isStrictArtistMatch(track: RemoteTrack, targetArtist: String) -> Bool {
-        let targetNorm = normalized(targetArtist)
-        guard !targetNorm.isEmpty else { return false }
-        let realArtist = extractRealArtistFromTitle(track.title, fallbackArtist: track.artist)
-        let candidateParts = splitArtists(realArtist) + splitArtists(track.artist)
-        return candidateParts.contains { part in
-            let pNorm = normalized(part)
-            return pNorm == targetNorm
-        }
+        let targetKey = ArtistResolver.artistKey(for: targetArtist)
+        guard !targetKey.isEmpty else { return false }
+        let resolved = ArtistResolver.resolve(remoteTrack: track)
+        return resolved.artistKey == targetKey || resolved.featuredArtistKeys.contains(targetKey)
     }
 
     private func rankOnlineDiscoveries(_ raw: [RemoteTrack], profile: WaveTasteProfile, limit: Int) -> [RemoteTrack] {
         var seenIDs = Set<String>()
-        var seenNormKeys = Set<String>()
-        var scored: [(track: RemoteTrack, score: Double)] = []
+        var seenDedupKeys = Set<String>()
+        var scored: [(track: RemoteTrack, score: Double, resolved: ResolvedTrackMetadata)] = []
 
-        let topArtistSet = Set(profile.topArtists.map { normalized($0) })
+        let topArtistKeySet = Set(profile.topArtists.map { ArtistResolver.artistKey(for: $0) }).filter { !$0.isEmpty }
         let topGenreSet = Set(profile.topGenres)
 
         for rt in raw {
             let pair = "\(rt.sourceID):\(rt.remoteID)"
-            let normKey = "\(normalized(rt.artist))::\(normalized(rt.title))"
+            let resolved = ArtistResolver.resolve(remoteTrack: rt)
+            let dedupKey = resolved.dedupKey
+
             guard !profile.existingSourcePairs.contains(pair),
-                  !profile.existingNormalizedKeys.contains(normKey),
+                  !profile.existingNormalizedKeys.contains(dedupKey),
                   !profile.dislikedSourcePairs.contains(pair),
                   seenIDs.insert(pair).inserted,
-                  seenNormKeys.insert(normKey).inserted else {
+                  seenDedupKeys.insert(dedupKey).inserted else {
                 continue
             }
 
@@ -575,24 +611,26 @@ final class RecommendationEngine: Sendable {
                 continue
             }
 
-            let lowerTitle = rt.title.lowercased()
-            if !profile.allowsEditTags && noiseEditKeywords.contains(where: { lowerTitle.contains($0) }) {
-                continue
+            var versionPenalty = 0.0
+            if let vTag = resolved.versionTag,
+               penalizedVersionTags.contains(vTag),
+               !profile.allowedVersionTags.contains(vTag) {
+                if vTag == "snippet" {
+                    continue
+                }
+                versionPenalty = 0.55
             }
 
-            let realArtist = extractRealArtistFromTitle(rt.title, fallbackArtist: rt.artist)
-            let rtArtistParts = splitArtists(realArtist) + splitArtists(rt.artist)
-            let rtArtistNorms = Set(rtArtistParts.map { normalized($0) })
-            let isKnownArtist = rtArtistNorms.contains { profile.knownArtistsNormalized.contains($0) }
+            let candidateKeys = ([resolved.artistKey] + resolved.featuredArtistKeys).filter { !$0.isEmpty }
+            let isKnownArtist = candidateKeys.contains { profile.knownArtistsNormalized.contains($0) }
 
-            let rtScript = detectScript(title: rt.title, artist: rt.artist, genre: rt.genre)
+            let rtScript = detectScript(title: resolved.cleanTitle, artist: resolved.canonicalArtist, genre: rt.genre)
             if profile.dominantScript == .cyrillic && rtScript != .cyrillic && !isKnownArtist {
                 continue
             }
 
             var score = 0.25
 
-            // Language / script coherence
             if profile.dominantScript != .mixed {
                 if rtScript == profile.dominantScript {
                     score += 0.35
@@ -601,36 +639,34 @@ final class RecommendationEngine: Sendable {
                 }
             }
 
-            // Followed / top / known artist match
-            if rtArtistNorms.contains(where: { profile.followedArtists.contains($0) }) {
+            if candidateKeys.contains(where: { profile.followedArtists.contains($0) }) {
                 score += 0.45
-            } else if rtArtistNorms.contains(where: { topArtistSet.contains($0) }) || isKnownArtist {
+            } else if candidateKeys.contains(where: { topArtistKeySet.contains($0) }) || isKnownArtist {
                 score += 0.32
             }
 
-            // Genre / tag overlap
             let rtToks = Set(tokenize("\(rt.genre) \(rt.tags)"))
             if !topGenreSet.isEmpty && !rtToks.isEmpty {
                 let overlap = topGenreSet.intersection(rtToks).count
                 score += min(0.25, Double(overlap) * 0.10)
             }
 
+            score -= versionPenalty
             score += Double.random(in: -0.06...0.06)
-            scored.append((rt, score))
+            scored.append((rt, score, resolved))
         }
 
         scored.sort { $0.score > $1.score }
-        return applyRemoteArtistCooldown(tracks: scored.map(\.track), limit: limit)
+        return applyRemoteArtistCooldown(tracks: scored.map { ($0.track, $0.resolved.artistKey) }, limit: limit)
     }
 
     // MARK: - Helpers & Cooldowns
 
     func detectScript(for track: Track) -> LanguageScript {
-        detectScript(title: track.title, artist: track.artist, genre: track.genre)
+        detectScript(title: track.displayTitle, artist: track.displayArtist, genre: track.genre)
     }
 
     func detectScript(title: String, artist: String, genre: String) -> LanguageScript {
-        // Completely ignore `genre` so Cyrillic music tagged with English genres stays .cyrillic
         let sample = "\(title) \(artist)"
         var cyr = 0
         var lat = 0
@@ -650,6 +686,7 @@ final class RecommendationEngine: Sendable {
     private func interleaveWithCooldown(primary: [Track], secondary: [Track], limit: Int) -> [Track] {
         var combined: [Track] = []
         var usedIDs = Set<String>()
+        var usedDedupKeys = Set<String>()
         var pIdx = 0
         var sIdx = 0
         var recentArtists: [String] = []
@@ -660,9 +697,10 @@ final class RecommendationEngine: Sendable {
             while index < list.count {
                 let candidate = list[index]
                 index += 1
-                if usedIDs.contains(candidate.id) { continue }
-                let artistKey = normalized(candidate.artist)
-                if !recentArtists.contains(artistKey) {
+                let dKey = candidate.dedupKey
+                if usedIDs.contains(candidate.id) || usedDedupKeys.contains(dKey) { continue }
+                let aKey = candidate.effectiveArtistKey
+                if !recentArtists.contains(aKey) {
                     return candidate
                 }
                 if fallback == nil {
@@ -687,8 +725,9 @@ final class RecommendationEngine: Sendable {
             }
             guard let track = chosen else { break }
             usedIDs.insert(track.id)
+            usedDedupKeys.insert(track.dedupKey)
             combined.append(track)
-            recentArtists.append(normalized(track.artist))
+            recentArtists.append(track.effectiveArtistKey)
             if recentArtists.count > 2 { recentArtists.removeFirst() }
         }
         return combined
@@ -698,44 +737,45 @@ final class RecommendationEngine: Sendable {
         var result: [Track] = []
         var remaining = tracks
         var recentArtists: [String] = []
+        var usedDedupKeys = Set<String>()
 
         while result.count < limit && !remaining.isEmpty {
-            if let idx = remaining.firstIndex(where: { !recentArtists.contains(normalized($0.artist)) }) {
+            if let idx = remaining.firstIndex(where: { !usedDedupKeys.contains($0.dedupKey) && !recentArtists.contains($0.effectiveArtistKey) }) {
                 let chosen = remaining.remove(at: idx)
+                usedDedupKeys.insert(chosen.dedupKey)
                 result.append(chosen)
-                recentArtists.append(normalized(chosen.artist))
+                recentArtists.append(chosen.effectiveArtistKey)
+            } else if let idx = remaining.firstIndex(where: { !usedDedupKeys.contains($0.dedupKey) }) {
+                let chosen = remaining.remove(at: idx)
+                usedDedupKeys.insert(chosen.dedupKey)
+                result.append(chosen)
+                recentArtists.append(chosen.effectiveArtistKey)
             } else {
-                let chosen = remaining.removeFirst()
-                result.append(chosen)
-                recentArtists.append(normalized(chosen.artist))
+                break
             }
             if recentArtists.count > 2 { recentArtists.removeFirst() }
         }
         return result
     }
 
-    private func applyRemoteArtistCooldown(tracks: [RemoteTrack], limit: Int) -> [RemoteTrack] {
+    private func applyRemoteArtistCooldown(tracks: [(track: RemoteTrack, artistKey: String)], limit: Int) -> [RemoteTrack] {
         var result: [RemoteTrack] = []
         var remaining = tracks
         var recentArtists: [String] = []
 
         while result.count < limit && !remaining.isEmpty {
-            if let idx = remaining.firstIndex(where: { !recentArtists.contains(normalized($0.artist)) }) {
+            if let idx = remaining.firstIndex(where: { !recentArtists.contains($0.artistKey) }) {
                 let chosen = remaining.remove(at: idx)
-                result.append(chosen)
-                recentArtists.append(normalized(chosen.artist))
+                result.append(chosen.track)
+                recentArtists.append(chosen.artistKey)
             } else {
                 let chosen = remaining.removeFirst()
-                result.append(chosen)
-                recentArtists.append(normalized(chosen.artist))
+                result.append(chosen.track)
+                recentArtists.append(chosen.artistKey)
             }
             if recentArtists.count > 2 { recentArtists.removeFirst() }
         }
         return result
-    }
-
-    private func normalized(_ text: String) -> String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     private func tokens(for track: Track) -> [String] {

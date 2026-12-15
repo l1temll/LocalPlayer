@@ -534,11 +534,12 @@ struct ArtistsListView: View {
                 ForEach(container.groupedArtists) { artistGroup in
                     NavigationLink(value: AppNavRoute.artistDetail(artistGroup)) {
                         HStack(spacing: 14) {
-                            ArtworkView(track: artistGroup.representativeTrack, cornerRadius: 24, size: 48)
+                            ArtistAvatarView(group: artistGroup, size: 48, showVerifiedBadge: true)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(artistGroup.name)
                                     .font(.system(size: 16, weight: .medium))
                                     .foregroundStyle(theme.primaryTextColor)
+                                    .lineLimit(1)
                                 Text("\(artistGroup.tracks.count) треков")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -560,69 +561,162 @@ struct ArtistsListView: View {
 }
 
 struct ArtistDetailView: View {
+    private struct RemoteArtistTrackItem: Identifiable, Sendable {
+        let id: String
+        let remoteTrack: RemoteTrack
+        let previewTrack: Track
+        let cleanTitle: String
+        let cleanArtist: String
+        let versionTag: String?
+    }
+
     @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var network: NetworkMonitor
     @EnvironmentObject private var theme: ThemeManager
+
     let group: ArtistGroup
+
     @State private var isFollowed: Bool = false
+    @State private var headerColors: [Color] = []
+    @State private var moreTracks: [RemoteArtistTrackItem] = []
+    @State private var isLoadingMore = false
+
+    private var deduplicatedQueue: [Track] {
+        ArtistResolver.deduplicateTracksForQueue(group.tracks)
+    }
 
     var body: some View {
         ZStack {
             theme.backgroundColor.ignoresSafeArea()
 
             List {
-                HStack(spacing: 12) {
-                    Button {
-                        player.playQueue(group.tracks, startIndex: 0)
-                    } label: {
-                        Label("Слушать", systemImage: "play.fill")
-                            .font(.system(size: 15, weight: .semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(theme.elevatedColor)
-                            .foregroundStyle(theme.accentColor)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        player.playQueue(group.tracks, startIndex: 0, shuffled: true)
-                    } label: {
-                        Label("Перемешать", systemImage: "shuffle")
-                            .font(.system(size: 15, weight: .semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(theme.elevatedColor)
-                            .foregroundStyle(theme.accentColor)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                    }
-                    .buttonStyle(.plain)
-                }
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-
-                ForEach(Array(group.tracks.enumerated()), id: \.element.id) { idx, track in
-                    TrackRowView(track: track) {
-                        player.playQueue(group.tracks, startIndex: idx)
-                    }
+                headerCard
+                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 12, trailing: 0))
                     .listRowBackground(Color.clear)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button(role: .destructive) {
-                            container.deleteTrack(track)
-                        } label: {
-                            Label("Удалить", systemImage: "trash")
-                        }
+                    .listRowSeparator(.hidden)
 
-                        if track.isAvailableOffline && track.canStream {
-                            Button {
-                                downloads.removeOfflineCopy(for: track)
-                            } label: {
-                                Label("Удалить загрузку", systemImage: "arrow.down.circle.dotted")
-                            }
-                            .tint(.orange)
+                Section {
+                    ForEach(group.tracks) { track in
+                        TrackRowView(track: track, useCleanMetadata: true) {
+                            playLibraryTrack(track)
                         }
+                        .listRowBackground(Color.clear)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                container.deleteTrack(track)
+                            } label: {
+                                Label("Удалить", systemImage: "trash")
+                            }
+
+                            if track.isAvailableOffline && track.canStream {
+                                Button {
+                                    downloads.removeOfflineCopy(for: track)
+                                } label: {
+                                    Label("Удалить загрузку", systemImage: "arrow.down.circle.dotted")
+                                }
+                                .tint(.orange)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("В вашей медиатеке")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(theme.primaryTextColor)
+                        .textCase(nil)
+                }
+
+                if isLoadingMore || !moreTracks.isEmpty {
+                    Section {
+                        if isLoadingMore && moreTracks.isEmpty {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                    .tint(.white)
+                                Text("Ищем другие треки артиста...")
+                                    .font(.caption)
+                                    .foregroundStyle(theme.secondaryTextColor)
+                            }
+                            .padding(.vertical, 8)
+                            .listRowBackground(Color.clear)
+                        } else {
+                            ForEach(moreTracks) { item in
+                                HStack(spacing: 12) {
+                                    Button {
+                                        let saved = container.saveRemoteTrack(item.remoteTrack, playImmediately: true)
+                                        container.showToast("Воспроизведение: \(saved.displayTitle)")
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            ArtworkView(
+                                                track: item.previewTrack,
+                                                cornerRadius: CGFloat(theme.config.trackArtworkRadius),
+                                                size: theme.config.rowDensity.artworkSize
+                                            )
+
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                HStack(spacing: 5) {
+                                                    Text(item.cleanTitle)
+                                                        .font(.system(size: 15, weight: .regular))
+                                                        .foregroundStyle(theme.primaryTextColor)
+                                                        .lineLimit(1)
+
+                                                    if let vTag = item.versionTag, !vTag.isEmpty {
+                                                        Text(vTag)
+                                                            .font(.system(size: 9, weight: .bold))
+                                                            .foregroundStyle(.secondary)
+                                                            .padding(.horizontal, 5)
+                                                            .padding(.vertical, 1.5)
+                                                            .background(Color.white.opacity(0.08), in: Capsule())
+                                                    }
+                                                }
+
+                                                HStack(spacing: 5) {
+                                                    Text(item.cleanArtist)
+                                                        .font(.system(size: 13))
+                                                        .foregroundStyle(theme.secondaryTextColor)
+                                                        .lineLimit(1)
+                                                    Text("•")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary.opacity(0.55))
+                                                    Text("SC")
+                                                        .font(.system(size: 10, weight: .semibold))
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+
+                                            Spacer(minLength: 6)
+
+                                            Text(item.previewTrack.formattedDuration)
+                                                .font(.system(size: 12, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .padding(.vertical, theme.config.rowDensity.verticalPadding)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        _ = container.saveRemoteTrack(item.remoteTrack, playImmediately: false)
+                                        withAnimation(theme.springAnimation) {
+                                            moreTracks.removeAll { $0.id == item.id }
+                                        }
+                                        container.showToast("Добавлено в медиатеку")
+                                    } label: {
+                                        Image(systemName: "plus.circle.fill")
+                                            .font(.system(size: 20))
+                                            .foregroundStyle(theme.accentColor)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .listRowBackground(Color.clear)
+                            }
+                        }
+                    } header: {
+                        Text("Ещё треки артиста")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(theme.primaryTextColor)
+                            .textCase(nil)
                     }
                 }
             }
@@ -631,6 +725,7 @@ struct ArtistDetailView: View {
             .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
         .navigationTitle(group.name)
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -650,16 +745,181 @@ struct ArtistDetailView: View {
                 }
             }
         }
-        .task(id: group.name) {
-            let name = group.name
-            let followed = await Task.detached(priority: .utility) {
-                DatabaseManager.shared.isArtistFollowed(name)
-            }.value
-            await MainActor.run {
-                isFollowed = followed
-            }
+        .task(id: group.artistKey) {
+            await loadHeaderAndMoreTracks()
         }
         .trackPushedDetail(container)
+    }
+
+    private var headerCard: some View {
+        let primaryGlow = (headerColors.first ?? theme.accentColor).opacity(0.30)
+        let secondaryGlow = (headerColors.count > 1 ? headerColors[1] : theme.accentColor).opacity(0.16)
+
+        return VStack(spacing: 14) {
+            ArtistAvatarView(group: group, size: 124, showVerifiedBadge: true)
+                .shadow(color: .black.opacity(0.55), radius: 18, y: 8)
+
+            VStack(spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(group.name)
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundStyle(theme.primaryTextColor)
+                        .lineLimit(1)
+
+                    if group.isVerified {
+                        Image(systemName: "checkmark.seal.fill")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(theme.accentColor)
+                    }
+                }
+
+                Text("Треков в медиатеке: \(group.tracks.count)")
+                    .font(.subheadline)
+                    .foregroundStyle(theme.secondaryTextColor)
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    let queue = deduplicatedQueue
+                    guard !queue.isEmpty else { return }
+                    player.playQueue(queue, startIndex: 0)
+                } label: {
+                    Label("Слушать", systemImage: "play.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(theme.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(theme.onAccentColor)
+                }
+                .buttonStyle(.pressScale)
+
+                Button {
+                    let queue = deduplicatedQueue
+                    guard !queue.isEmpty else { return }
+                    player.playQueue(queue, startIndex: 0, shuffled: true)
+                } label: {
+                    Label("Перемешать", systemImage: "shuffle")
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.white.opacity(0.14), lineWidth: 0.7)
+                        )
+                        .foregroundStyle(theme.primaryTextColor)
+                }
+                .buttonStyle(.pressScale)
+            }
+            .padding(.horizontal, 16)
+        }
+        .padding(.top, 16)
+        .padding(.bottom, 16)
+        .frame(maxWidth: .infinity)
+        .background(
+            ZStack {
+                LinearGradient(
+                    colors: [primaryGlow, secondaryGlow, Color.clear],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+        )
+    }
+
+    private func playLibraryTrack(_ track: Track) {
+        let queue = deduplicatedQueue
+        if let exactIdx = queue.firstIndex(where: { $0.id == track.id }) {
+            player.playQueue(queue, startIndex: exactIdx)
+            return
+        }
+        let targetDedup = track.dedupKey
+        if let dedupIdx = queue.firstIndex(where: { $0.dedupKey == targetDedup }) {
+            var replaced = queue
+            replaced[dedupIdx] = track
+            player.playQueue(replaced, startIndex: dedupIdx)
+            return
+        }
+        player.playQueue([track] + queue, startIndex: 0)
+    }
+
+    private func loadHeaderAndMoreTracks() async {
+        let targetGroup = group
+        let fallbackAccent = theme.accentColor
+        let isConnected = network.isConnected
+
+        let followed = await Task.detached(priority: .utility) {
+            DatabaseManager.shared.isArtistFollowed(targetGroup.name)
+        }.value
+
+        let avatarImage = await ArtistAvatarResolver.shared.resolveAvatar(for: targetGroup)
+        let extractedColors: [Color]
+        if let img = avatarImage {
+            extractedColors = await Task.detached(priority: .utility) {
+                ArtworkColorExtractor.extractColors(from: img, fallbackAccent: fallbackAccent)
+            }.value
+        } else {
+            extractedColors = []
+        }
+
+        await MainActor.run {
+            isFollowed = followed
+            if !extractedColors.isEmpty {
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    headerColors = extractedColors
+                }
+            }
+        }
+
+        guard isConnected else { return }
+        await MainActor.run { isLoadingMore = true }
+
+        let existingPairs = Set(targetGroup.tracks.map { "\($0.sourceID):\($0.remoteID)" })
+        let existingDedupKeys = Set(targetGroup.tracks.map(\.dedupKey))
+
+        let fetchedItems: [RemoteArtistTrackItem] = await Task.detached(priority: .utility) {
+            let candidates = (try? await ProviderRegistry.shared.soundCloud.searchCandidates(query: targetGroup.name, limit: 25)) ?? []
+            ArtistAvatarResolver.shared.registerOfficialProfiles(from: candidates.map(\.track))
+
+            var seenDedup = existingDedupKeys
+            var result: [RemoteArtistTrackItem] = []
+
+            for cand in candidates {
+                guard !cand.isSnippedOrPreview,
+                      cand.hasCompatibleNonOpusFormat,
+                      cand.policy != "BLOCK" else {
+                    continue
+                }
+                let rt = cand.track
+                let pair = "\(rt.sourceID):\(rt.remoteID)"
+                guard !existingPairs.contains(pair) else { continue }
+
+                let resolved = ArtistResolver.resolve(remoteTrack: rt)
+                let matchesArtist = (resolved.artistKey == targetGroup.artistKey)
+                    || resolved.featuredArtistKeys.contains(targetGroup.artistKey)
+                guard matchesArtist else { continue }
+                guard seenDedup.insert(resolved.dedupKey).inserted else { continue }
+
+                result.append(
+                    RemoteArtistTrackItem(
+                        id: pair,
+                        remoteTrack: rt,
+                        previewTrack: rt.toTrack(),
+                        cleanTitle: resolved.cleanTitle,
+                        cleanArtist: resolved.canonicalArtist,
+                        versionTag: resolved.versionTag
+                    )
+                )
+                if result.count >= 20 { break }
+            }
+            return result
+        }.value
+
+        guard !Task.isCancelled else { return }
+        await MainActor.run {
+            moreTracks = fetchedItems
+            isLoadingMore = false
+        }
     }
 }
 

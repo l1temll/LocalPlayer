@@ -284,7 +284,7 @@ final class StorageManager: @unchecked Sendable {
             }
         }
         if let artFiles = try? fileManager.contentsOfDirectory(at: artworkDirectory, includingPropertiesForKeys: nil) {
-            for file in artFiles where !referencedArtworkPaths.contains(file.lastPathComponent) {
+            for file in artFiles where !referencedArtworkPaths.contains(file.lastPathComponent) && !file.lastPathComponent.hasPrefix("artist_") {
                 imageCache.removeObject(forKey: file.lastPathComponent as NSString)
                 if (try? fileManager.removeItem(at: file)) != nil {
                     removed += 1

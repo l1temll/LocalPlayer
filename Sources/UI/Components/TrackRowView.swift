@@ -8,6 +8,7 @@ struct TrackRowView: View {
 
     let track: Track
     var trackNumber: Int? = nil
+    var useCleanMetadata: Bool = false
     var onTap: () -> Void
 
     private var isCurrent: Bool {
@@ -52,14 +53,23 @@ struct TrackRowView: View {
                                     .font(.system(size: 9))
                                     .foregroundStyle(theme.accentColor)
                             }
-                            Text(track.title)
+                            Text(useCleanMetadata ? track.displayTitle : track.title)
                                 .font(.system(size: 15, weight: isCurrent ? .semibold : .regular))
                                 .foregroundStyle(isCurrent ? theme.accentColor : theme.primaryTextColor)
                                 .lineLimit(1)
+
+                            if useCleanMetadata, let vTag = track.versionTag, !vTag.isEmpty {
+                                Text(vTag)
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.white.opacity(0.08), in: Capsule())
+                            }
                         }
 
                         HStack(spacing: 5) {
-                            Text(track.artist)
+                            Text(useCleanMetadata ? track.displayArtist : track.artist)
                                 .font(.system(size: 13))
                                 .foregroundStyle(theme.secondaryTextColor)
                                 .lineLimit(1)

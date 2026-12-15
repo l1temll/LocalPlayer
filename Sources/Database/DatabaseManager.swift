@@ -93,11 +93,17 @@ final class DatabaseManager: @unchecked Sendable {
             download_error TEXT,
             date_added REAL NOT NULL,
             is_discovery INTEGER NOT NULL DEFAULT 0,
+            canonical_artist TEXT,
+            clean_title TEXT,
+            artist_key TEXT,
+            featured_artist_keys TEXT,
+            version_tag TEXT,
             UNIQUE(source_id, remote_id)
         );
         CREATE INDEX IF NOT EXISTS idx_tracks_source ON tracks(source_id, remote_id);
         CREATE INDEX IF NOT EXISTS idx_tracks_hash ON tracks(content_hash);
         CREATE INDEX IF NOT EXISTS idx_tracks_state ON tracks(download_state);
+        CREATE INDEX IF NOT EXISTS idx_tracks_artist_key ON tracks(artist_key);
 
         CREATE TABLE IF NOT EXISTS playlists (
             id TEXT PRIMARY KEY,
@@ -149,6 +155,15 @@ final class DatabaseManager: @unchecked Sendable {
             artist_key TEXT PRIMARY KEY,
             display_name TEXT NOT NULL,
             followed_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS artist_profiles (
+            artist_key TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            avatar_url TEXT,
+            sc_user_id TEXT,
+            is_verified INTEGER DEFAULT 0,
+            updated_at REAL
         );
         """)
     }
@@ -216,6 +231,30 @@ final class DatabaseManager: @unchecked Sendable {
             }
             executeUnsafe("PRAGMA user_version = 3;")
         }
+        if version < 4 {
+            let newCols: [(String, String)] = [
+                ("canonical_artist", "TEXT"),
+                ("clean_title", "TEXT"),
+                ("artist_key", "TEXT"),
+                ("featured_artist_keys", "TEXT"),
+                ("version_tag", "TEXT")
+            ]
+            for (col, type) in newCols where !columnExistsUnsafe(table: "tracks", column: col) {
+                executeUnsafe("ALTER TABLE tracks ADD COLUMN \(col) \(type);")
+            }
+            executeUnsafe("CREATE INDEX IF NOT EXISTS idx_tracks_artist_key ON tracks(artist_key);")
+            executeUnsafe("""
+            CREATE TABLE IF NOT EXISTS artist_profiles (
+                artist_key TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                avatar_url TEXT,
+                sc_user_id TEXT,
+                is_verified INTEGER DEFAULT 0,
+                updated_at REAL
+            );
+            """)
+            executeUnsafe("PRAGMA user_version = 4;")
+        }
     }
 
     // MARK: - Binding Helpers
@@ -250,6 +289,27 @@ final class DatabaseManager: @unchecked Sendable {
         return Data(bytes: bytes, count: count)
     }
 
+    private func encodeFeaturedKeys(_ keys: [String]) -> String? {
+        guard !keys.isEmpty,
+              let data = try? JSONEncoder().encode(keys),
+              let str = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return str
+    }
+
+    private func decodeFeaturedKeys(_ raw: String?) -> [String] {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return []
+        }
+        if raw.hasPrefix("["),
+           let data = raw.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([String].self, from: data) {
+            return decoded.filter { !$0.isEmpty }
+        }
+        return raw.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+
     private func readTrack(_ stmt: OpaquePointer?) -> Track {
         Track(
             id: colText(stmt, 0) ?? UUID().uuidString,
@@ -273,7 +333,12 @@ final class DatabaseManager: @unchecked Sendable {
             downloadState: DownloadState(rawValue: colText(stmt, 18) ?? "") ?? .notDownloaded,
             downloadError: colText(stmt, 19),
             dateAdded: sqlite3_column_double(stmt, 20),
-            isDiscovery: sqlite3_column_int(stmt, 21) == 1
+            isDiscovery: sqlite3_column_int(stmt, 21) == 1,
+            canonicalArtist: colText(stmt, 22),
+            cleanTitle: colText(stmt, 23),
+            artistKey: colText(stmt, 24),
+            featuredArtistKeys: decodeFeaturedKeys(colText(stmt, 25)),
+            versionTag: colText(stmt, 26)
         )
     }
 
@@ -281,7 +346,8 @@ final class DatabaseManager: @unchecked Sendable {
         id, title, artist, album, duration, genre, tags, source_id, remote_id,
         remote_url, artwork_remote_url, relative_artwork_path, relative_audio_path,
         hls_bookmark_data, hls_relative_path, content_hash, format, file_size,
-        download_state, download_error, date_added, is_discovery
+        download_state, download_error, date_added, is_discovery,
+        canonical_artist, clean_title, artist_key, featured_artist_keys, version_tag
     """
 
     // MARK: - Tracks CRUD
@@ -293,8 +359,48 @@ final class DatabaseManager: @unchecked Sendable {
         }
     }
 
+    private func ensureResolvedMetadata(_ track: Track) -> (canonical: String, cleanTitle: String, artistKey: String, featuredNames: [String], featuredKeys: [String], versionTag: String?) {
+        if let key = track.artistKey, !key.isEmpty,
+           let canonical = track.canonicalArtist, !canonical.isEmpty,
+           let clean = track.cleanTitle, !clean.isEmpty {
+            return (canonical, clean, key, [], track.featuredArtistKeys, track.versionTag)
+        }
+        let resolved = ArtistResolver.resolve(track: track)
+        return (
+            resolved.canonicalArtist,
+            resolved.cleanTitle,
+            resolved.artistKey,
+            resolved.featuredArtists,
+            resolved.featuredArtistKeys,
+            resolved.versionTag
+        )
+    }
+
+    private func seedArtistDisplayNamesUnsafe(_ pairs: [(String, String)]) {
+        guard let db = db, !pairs.isEmpty else { return }
+        let sql = "INSERT OR IGNORE INTO artist_profiles (artist_key, display_name, updated_at) VALUES (?, ?, 0);"
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            for (key, name) in pairs where !key.isEmpty && !name.isEmpty {
+                sqlite3_reset(stmt)
+                bindText(stmt, 1, key)
+                bindText(stmt, 2, name)
+                stepWriteUnsafe(stmt, context: "seedArtistDisplayNames")
+            }
+        }
+        sqlite3_finalize(stmt)
+    }
+
     private func upsertTrackUnsafe(_ track: Track) -> Track {
         guard let db = db else { return track }
+        let meta = ensureResolvedMetadata(track)
+        let featuredJSON = encodeFeaturedKeys(meta.featuredKeys)
+
+        var seedPairs: [(String, String)] = [(meta.artistKey, meta.canonical)]
+        for (idx, fKey) in meta.featuredKeys.enumerated() where idx < meta.featuredNames.count {
+            seedPairs.append((fKey, meta.featuredNames[idx]))
+        }
+        seedArtistDisplayNamesUnsafe(seedPairs)
 
         if let existing = fetchTrackBySourceUnsafe(sourceID: track.sourceID, remoteID: track.remoteID) {
             let updateSQL = """
@@ -305,7 +411,12 @@ final class DatabaseManager: @unchecked Sendable {
                 tags = CASE WHEN ? != '' THEN ? ELSE tags END,
                 remote_url = COALESCE(?, remote_url),
                 artwork_remote_url = COALESCE(?, artwork_remote_url),
-                is_discovery = CASE WHEN ? = 0 THEN 0 ELSE is_discovery END
+                is_discovery = CASE WHEN ? = 0 THEN 0 ELSE is_discovery END,
+                canonical_artist = ?,
+                clean_title = ?,
+                artist_key = ?,
+                featured_artist_keys = ?,
+                version_tag = ?
             WHERE id = ?;
             """
             var stmt: OpaquePointer?
@@ -323,7 +434,12 @@ final class DatabaseManager: @unchecked Sendable {
                 bindText(stmt, 11, track.remoteURL)
                 bindText(stmt, 12, track.artworkRemoteURL)
                 sqlite3_bind_int(stmt, 13, track.isDiscovery ? 1 : 0)
-                bindText(stmt, 14, existing.id)
+                bindText(stmt, 14, meta.canonical)
+                bindText(stmt, 15, meta.cleanTitle)
+                bindText(stmt, 16, meta.artistKey)
+                bindText(stmt, 17, featuredJSON)
+                bindText(stmt, 18, meta.versionTag)
+                bindText(stmt, 19, existing.id)
                 stepWriteUnsafe(stmt, context: "upsertTrack.update")
             }
             sqlite3_finalize(stmt)
@@ -332,7 +448,7 @@ final class DatabaseManager: @unchecked Sendable {
 
         let insertSQL = """
         INSERT INTO tracks (\(Self.trackColumns))
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
         if sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil) == SQLITE_OK {
@@ -358,10 +474,21 @@ final class DatabaseManager: @unchecked Sendable {
             bindText(stmt, 20, track.downloadError)
             sqlite3_bind_double(stmt, 21, track.dateAdded)
             sqlite3_bind_int(stmt, 22, track.isDiscovery ? 1 : 0)
+            bindText(stmt, 23, meta.canonical)
+            bindText(stmt, 24, meta.cleanTitle)
+            bindText(stmt, 25, meta.artistKey)
+            bindText(stmt, 26, featuredJSON)
+            bindText(stmt, 27, meta.versionTag)
             stepWriteUnsafe(stmt, context: "upsertTrack.insert")
         }
         sqlite3_finalize(stmt)
-        return track
+        var resolvedTrack = track
+        resolvedTrack.canonicalArtist = meta.canonical
+        resolvedTrack.cleanTitle = meta.cleanTitle
+        resolvedTrack.artistKey = meta.artistKey
+        resolvedTrack.featuredArtistKeys = meta.featuredKeys
+        resolvedTrack.versionTag = meta.versionTag
+        return resolvedTrack
     }
 
     func batchUpsertTracks(_ tracks: [Track]) -> [Track] {
@@ -1142,16 +1269,29 @@ final class DatabaseManager: @unchecked Sendable {
     }
 
     func updateTrackMetadata(trackID: String, title: String, artist: String, album: String, genre: String) {
+        let resolved = ArtistResolver.resolve(title: title, uploader: artist, publisherArtist: nil)
+        let featuredJSON = encodeFeaturedKeys(resolved.featuredArtistKeys)
         queue.sync {
             guard let db = db else { return }
-            let sql = "UPDATE tracks SET title = ?, artist = ?, album = ?, genre = ? WHERE id = ?;"
+            let sql = """
+            UPDATE tracks
+            SET title = ?, artist = ?, album = ?, genre = ?,
+                canonical_artist = ?, clean_title = ?, artist_key = ?,
+                featured_artist_keys = ?, version_tag = ?
+            WHERE id = ?;
+            """
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
                 bindText(stmt, 1, title)
                 bindText(stmt, 2, artist)
                 bindText(stmt, 3, album)
                 bindText(stmt, 4, genre)
-                bindText(stmt, 5, trackID)
+                bindText(stmt, 5, resolved.canonicalArtist)
+                bindText(stmt, 6, resolved.cleanTitle)
+                bindText(stmt, 7, resolved.artistKey)
+                bindText(stmt, 8, featuredJSON)
+                bindText(stmt, 9, resolved.versionTag)
+                bindText(stmt, 10, trackID)
                 stepWriteUnsafe(stmt, context: "updateTrackMetadata")
             }
             sqlite3_finalize(stmt)
@@ -1470,7 +1610,7 @@ final class DatabaseManager: @unchecked Sendable {
     }
 
     static func normalizedArtistKey(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        ArtistResolver.artistKey(for: raw)
     }
 
     func isArtistFollowed(_ artist: String) -> Bool {
@@ -1554,6 +1694,196 @@ final class DatabaseManager: @unchecked Sendable {
             }
             sqlite3_finalize(stmt)
             return map
+        }
+    }
+
+    // MARK: - Artist Resolution Backfill, Reuploader Heuristic & Profiles
+
+    @discardableResult
+    func backfillArtistResolutionIfNeeded() -> Int {
+        queue.sync {
+            guard let db = db else { return 0 }
+            let selectSQL = "SELECT id, title, artist FROM tracks WHERE artist_key IS NULL OR artist_key = '';"
+            var selectStmt: OpaquePointer?
+            var pending: [(id: String, title: String, artist: String)] = []
+            if sqlite3_prepare_v2(db, selectSQL, -1, &selectStmt, nil) == SQLITE_OK {
+                while sqlite3_step(selectStmt) == SQLITE_ROW {
+                    if let tid = colText(selectStmt, 0) {
+                        let t = colText(selectStmt, 1) ?? ""
+                        let a = colText(selectStmt, 2) ?? ""
+                        pending.append((tid, t, a))
+                    }
+                }
+            }
+            sqlite3_finalize(selectStmt)
+            guard !pending.isEmpty else { return 0 }
+
+            let began = executeUnsafe("BEGIN IMMEDIATE;")
+            let updateSQL = """
+            UPDATE tracks
+            SET canonical_artist = ?, clean_title = ?, artist_key = ?, featured_artist_keys = ?, version_tag = ?
+            WHERE id = ?;
+            """
+            var updateStmt: OpaquePointer?
+            var seedPairs: [(String, String)] = []
+            seedPairs.reserveCapacity(pending.count)
+
+            if sqlite3_prepare_v2(db, updateSQL, -1, &updateStmt, nil) == SQLITE_OK {
+                for row in pending {
+                    let resolved = ArtistResolver.resolve(title: row.title, uploader: row.artist)
+                    let featuredJSON = encodeFeaturedKeys(resolved.featuredArtistKeys)
+
+                    sqlite3_reset(updateStmt)
+                    bindText(updateStmt, 1, resolved.canonicalArtist)
+                    bindText(updateStmt, 2, resolved.cleanTitle)
+                    bindText(updateStmt, 3, resolved.artistKey)
+                    bindText(updateStmt, 4, featuredJSON)
+                    bindText(updateStmt, 5, resolved.versionTag)
+                    bindText(updateStmt, 6, row.id)
+                    stepWriteUnsafe(updateStmt, context: "backfillArtistResolution")
+
+                    seedPairs.append((resolved.artistKey, resolved.canonicalArtist))
+                    for (idx, fKey) in resolved.featuredArtistKeys.enumerated() where idx < resolved.featuredArtists.count {
+                        seedPairs.append((fKey, resolved.featuredArtists[idx]))
+                    }
+                }
+            }
+            sqlite3_finalize(updateStmt)
+            seedArtistDisplayNamesUnsafe(seedPairs)
+
+            if began {
+                if !executeUnsafe("COMMIT;") {
+                    executeUnsafe("ROLLBACK;")
+                }
+            }
+            return pending.count
+        }
+    }
+
+    func fetchReuploaderUploaderKeys() -> Set<String> {
+        queue.sync {
+            guard let db = db else { return [] }
+            let sql = "SELECT artist, artist_key FROM tracks WHERE artist IS NOT NULL AND artist != '';"
+            var stmt: OpaquePointer?
+            var uploaderToArtistKeys: [String: Set<String>] = [:]
+            var reuploaders = Set<String>()
+
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let rawUploader = colText(stmt, 0) ?? ""
+                    let aKey = colText(stmt, 1) ?? ""
+                    let uKey = ArtistResolver.artistKey(for: rawUploader)
+                    guard !uKey.isEmpty else { continue }
+                    if ArtistResolver.isReuploaderName(rawUploader) {
+                        reuploaders.insert(uKey)
+                    }
+                    if !aKey.isEmpty {
+                        uploaderToArtistKeys[uKey, default: []].insert(aKey)
+                    }
+                }
+            }
+            sqlite3_finalize(stmt)
+
+            for (uKey, parsedArtists) in uploaderToArtistKeys where parsedArtists.count >= 2 {
+                reuploaders.insert(uKey)
+            }
+            return reuploaders
+        }
+    }
+
+    func fetchArtistProfiles() -> [String: ArtistProfile] {
+        queue.sync {
+            guard let db = db else { return [:] }
+            let sql = "SELECT artist_key, display_name, avatar_url, sc_user_id, is_verified, updated_at FROM artist_profiles;"
+            var stmt: OpaquePointer?
+            var map: [String: ArtistProfile] = [:]
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    guard let key = colText(stmt, 0),
+                          let name = colText(stmt, 1) else { continue }
+                    map[key] = ArtistProfile(
+                        artistKey: key,
+                        displayName: name,
+                        avatarURL: colText(stmt, 2),
+                        scUserID: colText(stmt, 3),
+                        isVerified: sqlite3_column_int(stmt, 4) == 1,
+                        updatedAt: sqlite3_column_double(stmt, 5)
+                    )
+                }
+            }
+            sqlite3_finalize(stmt)
+            return map
+        }
+    }
+
+    func fetchArtistProfile(artistKey: String) -> ArtistProfile? {
+        guard !artistKey.isEmpty else { return nil }
+        return queue.sync {
+            guard let db = db else { return nil }
+            let sql = "SELECT artist_key, display_name, avatar_url, sc_user_id, is_verified, updated_at FROM artist_profiles WHERE artist_key = ? LIMIT 1;"
+            var stmt: OpaquePointer?
+            var profile: ArtistProfile?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                bindText(stmt, 1, artistKey)
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    profile = ArtistProfile(
+                        artistKey: colText(stmt, 0) ?? artistKey,
+                        displayName: colText(stmt, 1) ?? artistKey,
+                        avatarURL: colText(stmt, 2),
+                        scUserID: colText(stmt, 3),
+                        isVerified: sqlite3_column_int(stmt, 4) == 1,
+                        updatedAt: sqlite3_column_double(stmt, 5)
+                    )
+                }
+            }
+            sqlite3_finalize(stmt)
+            return profile
+        }
+    }
+
+    func upsertArtistProfile(_ profile: ArtistProfile) {
+        guard !profile.artistKey.isEmpty else { return }
+        queue.sync {
+            guard let db = db else { return }
+            let sql = """
+            INSERT INTO artist_profiles (artist_key, display_name, avatar_url, sc_user_id, is_verified, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(artist_key) DO UPDATE SET
+                display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE artist_profiles.display_name END,
+                avatar_url = COALESCE(excluded.avatar_url, artist_profiles.avatar_url),
+                sc_user_id = COALESCE(excluded.sc_user_id, artist_profiles.sc_user_id),
+                is_verified = MAX(artist_profiles.is_verified, excluded.is_verified),
+                updated_at = excluded.updated_at;
+            """
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                bindText(stmt, 1, profile.artistKey)
+                bindText(stmt, 2, profile.displayName)
+                bindText(stmt, 3, profile.avatarURL)
+                bindText(stmt, 4, profile.scUserID)
+                sqlite3_bind_int(stmt, 5, profile.isVerified ? 1 : 0)
+                sqlite3_bind_double(stmt, 6, profile.updatedAt)
+                stepWriteUnsafe(stmt, context: "upsertArtistProfile")
+            }
+            sqlite3_finalize(stmt)
+        }
+    }
+
+    func fetchTrackPlayStatsMap() -> [String: (plays: Int, completions: Int)] {
+        queue.sync {
+            guard let db = db else { return [:] }
+            let sql = "SELECT track_id, COUNT(*), SUM(CASE WHEN completion_ratio >= 0.72 THEN 1 ELSE 0 END) FROM listening_events GROUP BY track_id;"
+            var stmt: OpaquePointer?
+            var result: [String: (plays: Int, completions: Int)] = [:]
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let tid = colText(stmt, 0) {
+                        result[tid] = (Int(sqlite3_column_int(stmt, 1)), Int(sqlite3_column_int(stmt, 2)))
+                    }
+                }
+            }
+            sqlite3_finalize(stmt)
+            return result
         }
     }
 }

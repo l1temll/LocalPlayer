@@ -3,10 +3,27 @@ import SwiftUI
 import Combine
 
 struct ArtistGroup: Identifiable, Hashable, Sendable {
-    var id: String { name.lowercased() }
+    var id: String { artistKey }
+    let artistKey: String
     let name: String
     let tracks: [Track]
+    let playScore: Double
+    let isVerified: Bool
     var representativeTrack: Track? { tracks.first }
+
+    init(
+        artistKey: String,
+        name: String,
+        tracks: [Track],
+        playScore: Double = 0,
+        isVerified: Bool = false
+    ) {
+        self.artistKey = artistKey
+        self.name = name
+        self.tracks = tracks
+        self.playScore = playScore
+        self.isVerified = isVerified
+    }
 }
 
 struct AlbumGroup: Identifiable, Hashable, Sendable {
@@ -29,6 +46,7 @@ final class AppContainer: ObservableObject {
     @Published private(set) var likedTracks: [Track] = []
     @Published private(set) var downloadedTracks: [Track] = []
     @Published private(set) var groupedArtists: [ArtistGroup] = []
+    @Published private(set) var favoriteArtists: [ArtistGroup] = []
     @Published private(set) var groupedAlbums: [AlbumGroup] = []
     @Published private(set) var cachedTopMonthIDs: [String] = []
     @Published private(set) var cachedPlayedTrackIDs: Set<String> = []
@@ -73,6 +91,7 @@ final class AppContainer: ObservableObject {
     private var reloadDebounceTask: Task<Void, Never>?
     private var playlistDebounceTask: Task<Void, Never>?
     private var groupingDebounceTask: Task<Void, Never>?
+    private var didPrefetchTopAvatars = false
 
     init() {
         reloadLibrary(immediate: true)
@@ -92,6 +111,12 @@ final class AppContainer: ObservableObject {
 
         Task { [weak self] in
             guard let self = self else { return }
+            let backfilled = await Task.detached(priority: .utility) {
+                DatabaseManager.shared.backfillArtistResolutionIfNeeded()
+            }.value
+            if backfilled > 0 {
+                self.reloadLibrary(immediate: true)
+            }
             let liveIDs = await self.downloads.reconcileActiveBackgroundTasks()
             let repaired = await Task.detached(priority: .utility) {
                 DatabaseManager.shared.verifyOfflineIntegrity(activeDownloadTrackIDs: liveIDs)
@@ -102,6 +127,11 @@ final class AppContainer: ObservableObject {
             }
             await self.network.waitForInitialPath()
             self.downloads.pumpQueue()
+            await MainActor.run { [weak self] in
+                guard let self = self, !self.didPrefetchTopAvatars, !self.favoriteArtists.isEmpty else { return }
+                self.didPrefetchTopAvatars = true
+                ArtistAvatarResolver.shared.prefetchTopArtists(self.favoriteArtists)
+            }
         }
     }
 
@@ -110,6 +140,7 @@ final class AppContainer: ObservableObject {
         let liked: [Track]
         let pending: Int
         let artists: [ArtistGroup]?
+        let favoriteArtists: [ArtistGroup]?
         let albums: [AlbumGroup]?
     }
 
@@ -126,7 +157,11 @@ final class AppContainer: ObservableObject {
     nonisolated private static func buildDerivedCaches(
         from tracks: [Track],
         feedbackMap: [String: TrackFeedbackStatus],
-        includeGroups: Bool
+        includeGroups: Bool,
+        reuploaderKeys: Set<String> = [],
+        artistProfiles: [String: ArtistProfile] = [:],
+        playStats: [String: (plays: Int, completions: Int)] = [:],
+        followedArtists: Set<String> = []
     ) -> DerivedLibraryCaches {
         var offline: [Track] = []
         var liked: [Track] = []
@@ -144,38 +179,124 @@ final class AppContainer: ObservableObject {
         }
 
         guard includeGroups else {
-            return DerivedLibraryCaches(offline: offline, liked: liked, pending: pending, artists: nil, albums: nil)
+            return DerivedLibraryCaches(offline: offline, liked: liked, pending: pending, artists: nil, favoriteArtists: nil, albums: nil)
         }
 
-        let byArtist = Dictionary(grouping: tracks) { track -> String in
-            let trimmed = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? "Неизвестный артист" : trimmed
+        let excludedPlaceholders: Set<String> = [
+            "", "неизвестный артист", "неизвестный исполнитель", "unknown artist", "soundcloud", "youtube", "youtube music"
+        ]
+
+        var tracksByArtistKey: [String: [Track]] = [:]
+        var seenTrackIDsByKey: [String: Set<String>] = [:]
+        var displayNameCounts: [String: [String: Int]] = [:]
+
+        for track in tracks {
+            let pKey = track.effectiveArtistKey
+            if !pKey.isEmpty,
+               !excludedPlaceholders.contains(pKey),
+               !reuploaderKeys.contains(pKey) {
+                if seenTrackIDsByKey[pKey, default: []].insert(track.id).inserted {
+                    tracksByArtistKey[pKey, default: []].append(track)
+                }
+                let rawDisplay = track.displayArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rawDisplay.isEmpty {
+                    displayNameCounts[pKey, default: [:]][rawDisplay, default: 0] += 1
+                }
+            }
+
+            for fKey in track.featuredArtistKeys where !fKey.isEmpty && !excludedPlaceholders.contains(fKey) && !reuploaderKeys.contains(fKey) {
+                if seenTrackIDsByKey[fKey, default: []].insert(track.id).inserted {
+                    tracksByArtistKey[fKey, default: []].append(track)
+                }
+            }
         }
-        let artists = byArtist.map { ArtistGroup(name: $0.key, tracks: $0.value) }
-            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+
+        var allArtists: [ArtistGroup] = []
+        allArtists.reserveCapacity(tracksByArtistKey.count)
+
+        for (key, groupTracks) in tracksByArtistKey {
+            let profile = artistProfiles[key]
+            let bestDisplayName: String
+            if let pName = profile?.displayName.trimmingCharacters(in: .whitespacesAndNewlines), !pName.isEmpty {
+                bestDisplayName = pName
+            } else if let freqName = displayNameCounts[key]?.max(by: { $0.value < $1.value })?.key {
+                bestDisplayName = freqName
+            } else {
+                bestDisplayName = key
+            }
+
+            var playScore = 0.0
+            for t in groupTracks {
+                let stats = playStats[t.id]
+                playScore += Double(stats?.completions ?? 0) * 3.0
+                playScore += Double(stats?.plays ?? 0) * 1.2
+                if feedbackMap[t.id] == .liked {
+                    playScore += 2.5
+                }
+                if !t.isDiscovery {
+                    playScore += 0.8
+                }
+            }
+            if followedArtists.contains(key) {
+                playScore += 6.0
+            }
+
+            allArtists.append(
+                ArtistGroup(
+                    artistKey: key,
+                    name: bestDisplayName,
+                    tracks: groupTracks,
+                    playScore: playScore,
+                    isVerified: profile?.isVerified ?? false
+                )
+            )
+        }
+
+        let artistsSortedAlphabetical = allArtists.sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+
+        let favoritesSorted = Array(
+            allArtists
+                .filter { $0.tracks.contains { !$0.isDiscovery || feedbackMap[$0.id] == .liked } }
+                .sorted {
+                    if abs($0.playScore - $1.playScore) > 0.01 {
+                        return $0.playScore > $1.playScore
+                    }
+                    if $0.tracks.count != $1.tracks.count {
+                        return $0.tracks.count > $1.tracks.count
+                    }
+                    return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+                }
+                .prefix(18)
+        )
 
         let withAlbums = tracks.filter { !$0.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        let byAlbum = Dictionary(grouping: withAlbums) { "\($0.artist)|||\($0.album)" }
+        let byAlbum = Dictionary(grouping: withAlbums) { "\($0.displayArtist)|||\($0.album)" }
         let albums = byAlbum.compactMap { (_, items) -> AlbumGroup? in
             guard let first = items.first else { return nil }
-            return AlbumGroup(title: first.album, artist: first.artist, tracks: items)
+            return AlbumGroup(title: first.album, artist: first.displayArtist, tracks: items)
         }
         .sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
 
-        return DerivedLibraryCaches(offline: offline, liked: liked, pending: pending, artists: artists, albums: albums)
+        return DerivedLibraryCaches(
+            offline: offline,
+            liked: liked,
+            pending: pending,
+            artists: artistsSortedAlphabetical,
+            favoriteArtists: favoritesSorted,
+            albums: albums
+        )
     }
 
     private func rebuildDerivedCaches(includeGroups: Bool) {
-        let derived = Self.buildDerivedCaches(from: tracks, feedbackMap: feedbackMap, includeGroups: includeGroups)
+        let derived = Self.buildDerivedCaches(from: tracks, feedbackMap: feedbackMap, includeGroups: false)
         downloadedTracks = derived.offline
         offlineTracksCount = derived.offline.count
         pendingDownloadsCount = derived.pending
         likedTracks = derived.liked
-        if let artists = derived.artists {
-            groupedArtists = artists
-        }
-        if let albums = derived.albums {
-            groupedAlbums = albums
+        if includeGroups {
+            reloadLibrary(immediate: true)
         }
     }
 
@@ -194,10 +315,18 @@ final class AppContainer: ObservableObject {
                 let fetchedRecent = DatabaseManager.shared.fetchRecentlyPlayedTracks(limit: 14)
                 let topIDs = DatabaseManager.shared.fetchTopTrackIDs(since: since, limit: 25)
                 let playedIDs = DatabaseManager.shared.fetchPlayedTrackIDs()
+                let reuploaders = DatabaseManager.shared.fetchReuploaderUploaderKeys()
+                let profiles = DatabaseManager.shared.fetchArtistProfiles()
+                let playStats = DatabaseManager.shared.fetchTrackPlayStatsMap()
+                let followed = DatabaseManager.shared.fetchFollowedArtists()
                 let derived = Self.buildDerivedCaches(
                     from: fetchedTracks,
                     feedbackMap: fetchedFeedback,
-                    includeGroups: true
+                    includeGroups: true,
+                    reuploaderKeys: reuploaders,
+                    artistProfiles: profiles,
+                    playStats: playStats,
+                    followedArtists: followed
                 )
                 return LibrarySnapshot(
                     tracks: fetchedTracks,
@@ -222,6 +351,13 @@ final class AppContainer: ObservableObject {
             self.likedTracks = snapshot.derived.liked
             if let artists = snapshot.derived.artists {
                 self.groupedArtists = artists
+            }
+            if let favorites = snapshot.derived.favoriteArtists {
+                self.favoriteArtists = favorites
+                if !self.didPrefetchTopAvatars && !favorites.isEmpty && self.network.isConnected {
+                    self.didPrefetchTopAvatars = true
+                    ArtistAvatarResolver.shared.prefetchTopArtists(favorites)
+                }
             }
             if let albums = snapshot.derived.albums {
                 self.groupedAlbums = albums
@@ -406,30 +542,9 @@ final class AppContainer: ObservableObject {
         player.markTrackAddedToPlaylist(trackID: track.id)
         showToast("Добавлено в «\(playlist.title)»")
         Task.detached(priority: .utility) { [weak self] in
-            DatabaseManager.shared.upsertTrack(Track(
-                id: track.id,
-                title: track.title,
-                artist: track.artist,
-                album: track.album,
-                duration: track.duration,
-                genre: track.genre,
-                tags: track.tags,
-                sourceID: track.sourceID,
-                remoteID: track.remoteID,
-                remoteURL: track.remoteURL,
-                artworkRemoteURL: track.artworkRemoteURL,
-                relativeArtworkPath: track.relativeArtworkPath,
-                relativeAudioPath: track.relativeAudioPath,
-                hlsBookmarkData: track.hlsBookmarkData,
-                hlsRelativePath: track.hlsRelativePath,
-                contentHash: track.contentHash,
-                format: track.format,
-                fileSize: track.fileSize,
-                downloadState: track.downloadState,
-                downloadError: track.downloadError,
-                dateAdded: track.dateAdded,
-                isDiscovery: false
-            ))
+            var nonDiscoveryTrack = track
+            nonDiscoveryTrack.isDiscovery = false
+            DatabaseManager.shared.upsertTrack(nonDiscoveryTrack)
             DatabaseManager.shared.addTrackToPlaylist(playlistID: playlist.id, trackID: track.id)
             await MainActor.run { [weak self] in
                 self?.reloadLibrary()
@@ -486,6 +601,7 @@ final class AppContainer: ObservableObject {
         }
 
         let (playlist, storedTracks) = await Task.detached(priority: .utility) { () -> (Playlist, [Track]) in
+            ArtistAvatarResolver.shared.registerOfficialProfiles(from: remotePlaylist.tracks)
             let newTracks = remotePlaylist.tracks.map { $0.toTrack() }
             let stored = DatabaseManager.shared.batchUpsertTracks(newTracks)
             let sourceURLString = remotePlaylist.sourceURL.absoluteString
@@ -551,6 +667,7 @@ final class AppContainer: ObservableObject {
         }
 
         let storedTracks = await Task.detached(priority: .utility) { () -> [Track] in
+            ArtistAvatarResolver.shared.registerOfficialProfiles(from: remotePlaylist.tracks)
             let stored = DatabaseManager.shared.batchUpsertTracks(remotePlaylist.tracks.map { $0.toTrack() })
             if !remotePlaylist.title.isEmpty && remotePlaylist.title != playlist.title {
                 DatabaseManager.shared.updatePlaylistTitle(id: playlist.id, title: remotePlaylist.title)
@@ -601,6 +718,7 @@ final class AppContainer: ObservableObject {
     }
 
     func saveRemoteTrack(_ remote: RemoteTrack, playImmediately: Bool = false, download: Bool = false) -> Track {
+        ArtistAvatarResolver.shared.registerOfficialProfiles(from: [remote])
         let stored = DatabaseManager.shared.upsertTrack(remote.toTrack())
         reloadLibrary()
         if playImmediately {
