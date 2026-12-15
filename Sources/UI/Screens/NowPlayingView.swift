@@ -21,8 +21,7 @@ struct NowPlayingView: View {
     @State private var currentLyrics: TrackLyrics?
     @State private var isLoadingLyrics = false
     @State private var preferredLyricsSource: LyricsSource? = nil
-    @State private var showLyricsSearchAlert = false
-    @State private var customLyricsQuery = ""
+    @State private var lyricsPickerTrack: Track?
     @State private var artworkDragX: CGFloat = 0
 
     private var cfg: ThemeConfig { theme.config }
@@ -113,10 +112,11 @@ struct NowPlayingView: View {
                                 currentLyrics: currentLyrics,
                                 isLoadingLyrics: isLoadingLyrics,
                                 preferredLyricsSource: $preferredLyricsSource,
-                                showLyricsSearchAlert: $showLyricsSearchAlert,
-                                customLyricsQuery: $customLyricsQuery,
                                 onSelectSource: { src in
                                     fetchLyrics(for: track, source: src, forceRefresh: true)
+                                },
+                                onOpenManualSearch: {
+                                    lyricsPickerTrack = track
                                 }
                             )
                             .transition(.opacity.combined(with: .scale(scale: 0.96)))
@@ -405,21 +405,22 @@ struct NowPlayingView: View {
                 .environmentObject(container)
                 .environmentObject(theme)
         }
+        .sheet(item: $lyricsPickerTrack) { pickerTrack in
+            LyricsSearchPickerSheet(track: pickerTrack) { appliedLyrics in
+                if player.currentTrack?.id == pickerTrack.id {
+                    currentLyrics = appliedLyrics
+                    preferredLyricsSource = appliedLyrics.source
+                    isLoadingLyrics = false
+                }
+            }
+            .environmentObject(theme)
+        }
         .onChange(of: player.currentTrack?.id) { _, _ in
             if showLyrics, let t = player.currentTrack {
                 fetchLyrics(for: t, source: preferredLyricsSource)
             } else {
                 currentLyrics = nil
             }
-        }
-        .alert("Найти другой текст", isPresented: $showLyricsSearchAlert) {
-            TextField("Артист и название трека", text: $customLyricsQuery)
-            Button("Искать") {
-                if let t = player.currentTrack {
-                    fetchLyrics(for: t, source: preferredLyricsSource, customQuery: customLyricsQuery, forceRefresh: true)
-                }
-            }
-            Button("Отмена", role: .cancel) {}
         }
     }
 
@@ -428,7 +429,7 @@ struct NowPlayingView: View {
     private func fetchLyrics(for track: Track, source: LyricsSource?, customQuery: String? = nil, forceRefresh: Bool = false) {
         let targetID = track.id
         isLoadingLyrics = true
-        Task {
+        Task.detached(priority: .utility) {
             let result = await LyricsService.shared.loadLyrics(
                 for: track,
                 preferredSource: source,
@@ -615,9 +616,8 @@ private struct NowPlayingLyricsStageView: View {
     let currentLyrics: TrackLyrics?
     let isLoadingLyrics: Bool
     @Binding var preferredLyricsSource: LyricsSource?
-    @Binding var showLyricsSearchAlert: Bool
-    @Binding var customLyricsQuery: String
     let onSelectSource: (LyricsSource) -> Void
+    let onOpenManualSearch: () -> Void
 
     @State private var manualScrollUntil: Date = .distantPast
 
@@ -655,10 +655,9 @@ private struct NowPlayingLyricsStageView: View {
                 Spacer()
 
                 Button {
-                    customLyricsQuery = "\(track.artist) \(track.title)"
-                    showLyricsSearchAlert = true
+                    onOpenManualSearch()
                 } label: {
-                    Label("Другой текст", systemImage: "magnifyingglass")
+                    Label("Другой вариант", systemImage: "magnifyingglass")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.88))
                         .padding(.horizontal, 10)
@@ -680,7 +679,7 @@ private struct NowPlayingLyricsStageView: View {
                     Circle()
                         .fill(lyrics.isSynced ? Color.green : Color.orange)
                         .frame(width: 6, height: 6)
-                    Text(lyrics.isSynced ? "Синхронизация по таймингам • Нажми на строку для перемотки" : "Без таймингов — нажми LRCLIB или «Другой текст»")
+                    Text(lyrics.isSynced ? "Синхронизация по таймингам • Нажми на строку для перемотки" : "Без таймингов — нажми LRCLIB или «Другой вариант»")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.white.opacity(0.68))
                         .lineLimit(1)
@@ -771,8 +770,7 @@ private struct NowPlayingLyricsStageView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.85))
                     Button("Найти вручную") {
-                        customLyricsQuery = "\(track.artist) \(track.title)"
-                        showLyricsSearchAlert = true
+                        onOpenManualSearch()
                     }
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.white)
@@ -1123,5 +1121,290 @@ private struct PulsingEqualizerBackdropView: View {
                 context.fill(path, with: .color(barColor.opacity(0.32)))
             }
         }
+    }
+}
+
+// MARK: - Manual Lyrics Search & Candidate Picker Sheet
+
+private struct LyricsSearchPickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var theme: ThemeManager
+
+    let track: Track
+    let onApplyLyrics: (TrackLyrics) -> Void
+
+    @State private var artistQuery: String
+    @State private var titleQuery: String
+    @State private var candidates: [LyricsCandidate] = []
+    @State private var isSearching = false
+    @State private var hasSearchedOnce = false
+    @State private var searchGeneration = 0
+    @State private var applyingCandidateID: String?
+
+    init(track: Track, onApplyLyrics: @escaping (TrackLyrics) -> Void) {
+        self.track = track
+        self.onApplyLyrics = onApplyLyrics
+        let best = LyricsService.shared.bestLyricsQuery(for: track)
+        _artistQuery = State(initialValue: best.artist)
+        _titleQuery = State(initialValue: best.title)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                theme.backgroundColor.ignoresSafeArea()
+
+                VStack(spacing: 12) {
+                    searchForm
+                        .padding(.horizontal, 16)
+                        .padding(.top, 6)
+
+                    if isSearching && candidates.isEmpty {
+                        Spacer()
+                        ProgressView("Ищем варианты...")
+                            .tint(.white)
+                            .foregroundStyle(theme.secondaryTextColor)
+                        Spacer()
+                    } else if candidates.isEmpty && hasSearchedOnce {
+                        Spacer()
+                        VStack(spacing: 8) {
+                            Image(systemName: "text.magnifyingglass")
+                                .font(.system(size: 28))
+                                .foregroundStyle(theme.secondaryTextColor)
+                            Text("Подходящие тексты не найдены")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(theme.primaryTextColor)
+                            Text("Попробуй сократить название или оставить только трек")
+                                .font(.caption)
+                                .foregroundStyle(theme.secondaryTextColor)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 24)
+                        }
+                        Spacer()
+                    } else {
+                        ScrollView(showsIndicators: false) {
+                            LazyVStack(spacing: 10) {
+                                ForEach(candidates) { candidate in
+                                    candidateRow(candidate)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 20)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Другой вариант")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Закрыть") { dismiss() }
+                }
+            }
+            .task(id: track.id) {
+                runSearch()
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var searchForm: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                TextField("Исполнитель", text: $artistQuery)
+                    .textInputAutocapitalization(.words)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .onSubmit { runSearch() }
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(theme.primaryTextColor)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .stroke(Color.white.opacity(0.12), lineWidth: 0.7)
+                    )
+
+                if !artistQuery.isEmpty {
+                    Button {
+                        artistQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(theme.secondaryTextColor)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("Название", text: $titleQuery)
+                    .textInputAutocapitalization(.words)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .onSubmit { runSearch() }
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(theme.primaryTextColor)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .stroke(Color.white.opacity(0.12), lineWidth: 0.7)
+                    )
+
+                Button {
+                    runSearch()
+                } label: {
+                    Group {
+                        if isSearching {
+                            ProgressView()
+                                .tint(theme.onAccentColor)
+                                .scaleEffect(0.85)
+                        } else {
+                            Text("Найти")
+                                .font(.system(size: 13, weight: .bold))
+                        }
+                    }
+                    .foregroundStyle(theme.onAccentColor)
+                    .frame(minWidth: 72, minHeight: 36)
+                    .background(theme.accentColor, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(titleQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSearching)
+            }
+        }
+        .padding(12)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .stroke(Color.white.opacity(0.10), lineWidth: 0.7)
+        )
+    }
+
+    private func candidateRow(_ candidate: LyricsCandidate) -> some View {
+        Button {
+            applyCandidate(candidate)
+        } label: {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(alignment: .top, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(candidate.title)
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(theme.primaryTextColor)
+                            .lineLimit(1)
+                        Text(candidate.artist)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(theme.secondaryTextColor)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    if applyingCandidateID == candidate.id {
+                        ProgressView()
+                            .scaleEffect(0.8)
+                            .tint(.white)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Text(candidate.source.rawValue)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(candidate.source == .lrclib ? Color.cyan : Color.orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            (candidate.source == .lrclib ? Color.cyan : Color.orange).opacity(0.16),
+                            in: Capsule()
+                        )
+
+                    if candidate.isSynced {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(theme.offlineGreen)
+                                .frame(width: 5, height: 5)
+                            Text("Тайминги")
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                        .foregroundStyle(theme.offlineGreen)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(theme.offlineGreen.opacity(0.16), in: Capsule())
+                    }
+
+                    if let dur = candidate.duration, dur > 0 {
+                        Text(formatDuration(dur))
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(theme.secondaryTextColor)
+                    }
+
+                    Spacer()
+                }
+
+                if !candidate.previewLines.isEmpty {
+                    Text(candidate.previewLines.joined(separator: "\n"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.primaryTextColor.opacity(0.75))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(Color.white.opacity(0.10), lineWidth: 0.7)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(applyingCandidateID != nil)
+    }
+
+    private func runSearch() {
+        let trimmedTitle = titleQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else { return }
+        let trimmedArtist = artistQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trackDuration = track.duration
+
+        searchGeneration += 1
+        let gen = searchGeneration
+        isSearching = true
+
+        Task.detached(priority: .utility) {
+            let found = await LyricsService.shared.searchCandidates(
+                artist: trimmedArtist,
+                title: trimmedTitle,
+                duration: trackDuration
+            )
+            await MainActor.run {
+                guard searchGeneration == gen else { return }
+                candidates = found
+                isSearching = false
+                hasSearchedOnce = true
+            }
+        }
+    }
+
+    private func applyCandidate(_ candidate: LyricsCandidate) {
+        applyingCandidateID = candidate.id
+        let trackID = track.id
+        Task.detached(priority: .utility) {
+            let applied = await LyricsService.shared.applyCandidate(candidate, for: trackID)
+            await MainActor.run {
+                theme.triggerHaptic(.light)
+                onApplyLyrics(applied)
+                dismiss()
+            }
+        }
+    }
+
+    private func formatDuration(_ seconds: Double) -> String {
+        guard seconds.isFinite && seconds > 0 else { return "0:00" }
+        let total = Int(seconds.rounded())
+        return String(format: "%d:%02d", total / 60, total % 60)
     }
 }
