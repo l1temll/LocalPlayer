@@ -343,9 +343,10 @@ final class StorageManager: @unchecked Sendable {
         }
         let url = resolveArtworkURL(relativePath: relativePath)
         guard let data = try? Data(contentsOf: url),
-              let image = UIImage(data: data) else {
+              let rawImage = UIImage(data: data) else {
             return nil
         }
+        let image = rawImage.preparingForDisplay() ?? rawImage
         imageCache.setObject(image, forKey: relativePath as NSString, cost: data.count)
         return image
     }

@@ -605,11 +605,12 @@ struct HomeView: View {
 // MARK: - Animated Organic Gradient for Yandex Wave Hero
 
 private struct OrganicWaveGradientView: View {
+    @EnvironmentObject private var container: AppContainer
     let accent: Color
     let isPlaying: Bool
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !isPlaying || container.isShowingNowPlaying || container.selectedTab != .listen)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate * (isPlaying ? 0.85 : 0.35)
             let dx1 = CGFloat(sin(t) * 0.18)
             let dy1 = CGFloat(cos(t * 0.7) * 0.18)
@@ -685,7 +686,7 @@ struct PlaylistCollageArtworkView: View {
         .task(id: playlistID) {
             let pid = playlistID
             let fetched = await Task.detached(priority: .utility) {
-                Array(DatabaseManager.shared.fetchTracks(inPlaylist: pid).prefix(4))
+                DatabaseManager.shared.fetchTracks(inPlaylist: pid, limit: 4)
             }.value
             await MainActor.run {
                 collageTracks = fetched

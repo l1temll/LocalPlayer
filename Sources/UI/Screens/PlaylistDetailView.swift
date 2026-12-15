@@ -9,6 +9,7 @@ struct PlaylistDetailView: View {
 
     let playlist: Playlist
     @State private var tracks: [Track] = []
+    @State private var indexByID: [String: Int] = [:]
     @State private var searchQuery: String = ""
     @State private var filteredTracks: [Track] = []
     @State private var isRefreshing: Bool = false
@@ -128,7 +129,7 @@ struct PlaylistDetailView: View {
                     .listRowSeparator(.hidden)
                 } else {
                     ForEach(Array(displayTracks.enumerated()), id: \.element.id) { idx, track in
-                        let realIdx = tracks.firstIndex(where: { $0.id == track.id }) ?? idx
+                        let realIdx = indexByID[track.id] ?? idx
                         TrackRowView(track: track, trackNumber: realIdx + 1) {
                             player.playQueue(tracks, startIndex: realIdx)
                         }
@@ -191,12 +192,22 @@ struct PlaylistDetailView: View {
         }
     }
 
+    private func rebuildIndexMap() {
+        var map: [String: Int] = [:]
+        map.reserveCapacity(tracks.count)
+        for (i, t) in tracks.enumerated() {
+            map[t.id] = i
+        }
+        indexByID = map
+    }
+
     private func loadTracks() {
         let pid = playlist.id
         Task.detached(priority: .utility) {
             let fetched = DatabaseManager.shared.fetchTracks(inPlaylist: pid)
             await MainActor.run {
                 tracks = fetched
+                rebuildIndexMap()
                 applySearchFilter(query: searchQuery)
             }
         }
@@ -209,6 +220,7 @@ struct PlaylistDetailView: View {
         }
         let lookup = Dictionary(uniqueKeysWithValues: allTracks.map { ($0.id, $0) })
         tracks = tracks.compactMap { lookup[$0.id] }
+        rebuildIndexMap()
         applySearchFilter(query: searchQuery)
     }
 

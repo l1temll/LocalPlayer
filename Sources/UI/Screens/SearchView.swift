@@ -352,7 +352,7 @@ struct SearchView: View {
                     .buttonStyle(.plain)
 
                     let alreadyOffline = container.tracks.contains {
-                        $0.id == "\(remote.sourceID):\(remote.remoteID)" && $0.isAvailableOffline
+                        $0.sourceID == remote.sourceID && $0.remoteID == remote.remoteID && $0.isAvailableOffline
                     }
                     Button {
                         _ = container.saveRemoteTrack(remote, playImmediately: false, download: true)

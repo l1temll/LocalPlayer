@@ -307,8 +307,9 @@ final class AudioPlayerManager: ObservableObject {
                     guard let self = self, self.isUsingEffectsEngine else { return }
                     let sec = self.effectsEngine.currentTime()
                     let dur = self.effectsEngine.duration
+                    let safeSec: Double? = (self.pendingRestoreTime == nil && sec.isFinite && sec >= 0) ? sec : nil
                     self.progressStore.update(
-                        currentTime: (sec.isFinite && sec >= 0) ? sec : nil,
+                        currentTime: safeSec,
                         duration: (dur.isFinite && dur > 0) ? dur : nil
                     )
                     self.handleTimeTick(seconds: sec, player: nil)
@@ -319,8 +320,9 @@ final class AudioPlayerManager: ObservableObject {
 
     private func handleTimeTick(seconds sec: Double, player: AVPlayer?) {
         let itemDur = player?.currentItem?.duration.seconds
+        let safeSec: Double? = (pendingRestoreTime == nil && sec.isFinite && sec >= 0) ? sec : nil
         progressStore.update(
-            currentTime: (sec.isFinite && sec >= 0) ? sec : nil,
+            currentTime: safeSec,
             duration: (itemDur != nil && itemDur!.isFinite && itemDur! > 0) ? itemDur : nil
         )
         if isPlaying {
@@ -732,6 +734,7 @@ final class AudioPlayerManager: ObservableObject {
             do {
                 try effectsEngine.crossfadeTo(url: fileURL, duration: fadeDuration)
                 currentLoadIsOffline = true
+                updateNowPlayingInfo()
                 persistQueueState()
                 schedulePrefetchAfterStart()
                 Task { @MainActor [weak self] in
@@ -787,6 +790,7 @@ final class AudioPlayerManager: ObservableObject {
                 try effectsEngine.loadAndPlay(url: fileURL, startTime: 0, autoPlay: true, fadeInDuration: fadeDuration)
                 isUsingEffectsEngine = true
                 currentLoadIsOffline = true
+                updateNowPlayingInfo()
                 runDualCrossfadeAVToEngine(outgoing: outgoingPlayer, duration: fadeDuration)
                 persistQueueState()
                 schedulePrefetchAfterStart()
@@ -824,6 +828,7 @@ final class AudioPlayerManager: ObservableObject {
         incomingPlayer.volume = 0.0
         incomingPlayer.play()
         if rate != 1.0 { incomingPlayer.rate = rate }
+        updateNowPlayingInfo()
 
         let steps = max(Int(fadeDuration * 20), 6)
         let stepNs = UInt64((fadeDuration / Double(steps)) * 1_000_000_000)

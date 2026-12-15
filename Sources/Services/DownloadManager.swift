@@ -197,7 +197,7 @@ private final class HLSDownloadDelegate: NSObject, AVAssetDownloadDelegate, Send
 final class DownloadManager: ObservableObject {
     static let shared = DownloadManager()
 
-    @Published private(set) var activeProgress: [String: Double] = [:]
+    let progressStore = DownloadProgressStore()
     @Published private(set) var isPaused: Bool = false
     @Published private(set) var lastStatusMessage: String?
 
@@ -236,6 +236,15 @@ final class DownloadManager: ObservableObject {
     private var validatingTasks: [String: Task<Void, Never>] = [:]
     private var inProcessFallbackIDs: Set<String> = []
     private var scFallbackTriedIDs: Set<String> = []
+    private var hlsFallbackTriedIDs: Set<String> = []
+
+    private struct HLSFallbackContext: Sendable {
+        let track: Track
+        let url: URL
+        let headers: [String: String]
+        let dlQuality: AudioQualityTier
+        let kbpsTag: String
+    }
     private var cancelledIDs: Set<String> = []
     private var retryCounts: [String: Int] = [:]
     private var retryWaitTasks: [String: Task<Void, Never>] = [:]
@@ -388,7 +397,7 @@ final class DownloadManager: ObservableObject {
             onProgress: { [weak self] trackID, progress in
                 Task { @MainActor [weak self] in
                     guard let self = self, !self.cancelledIDs.contains(trackID) else { return }
-                    self.activeProgress[trackID] = progress
+                    self.progressStore.setProgress(progress, for: trackID)
                 }
             },
             onFinished: { [weak self] trackID, relativePath, fileSize, format in
@@ -412,7 +421,7 @@ final class DownloadManager: ObservableObject {
             onProgress: { [weak self] trackID, progress in
                 Task { @MainActor [weak self] in
                     guard let self = self, !self.cancelledIDs.contains(trackID) else { return }
-                    self.activeProgress[trackID] = progress
+                    self.progressStore.setProgress(progress, for: trackID)
                 }
             },
             onFinished: { [weak self] trackID, bookmark, relHomePath, size, format in
@@ -519,6 +528,7 @@ final class DownloadManager: ObservableObject {
             retryCounts.removeValue(forKey: id)
             inProcessFallbackIDs.remove(id)
             scFallbackTriedIDs.remove(id)
+            hlsFallbackTriedIDs.remove(id)
             retryWaitTasks.removeValue(forKey: id)?.cancel()
         }
 
@@ -535,6 +545,7 @@ final class DownloadManager: ObservableObject {
             retryCounts.removeValue(forKey: t.id)
             inProcessFallbackIDs.remove(t.id)
             scFallbackTriedIDs.remove(t.id)
+            hlsFallbackTriedIDs.remove(t.id)
             retryWaitTasks.removeValue(forKey: t.id)?.cancel()
         }
         DatabaseManager.shared.bulkTransitionDownloadState(from: [.failed], to: .queued, clearError: true)
@@ -558,6 +569,7 @@ final class DownloadManager: ObservableObject {
             retryCounts.removeValue(forKey: t.id)
             inProcessFallbackIDs.remove(t.id)
             scFallbackTriedIDs.remove(t.id)
+            hlsFallbackTriedIDs.remove(t.id)
             retryWaitTasks.removeValue(forKey: t.id)?.cancel()
             DatabaseManager.shared.updateDownloadState(trackID: t.id, state: .queued, clearMediaPaths: true)
         }
@@ -590,7 +602,7 @@ final class DownloadManager: ObservableObject {
         inProcessTasks.removeAll()
         validatingTasks.removeAll()
         retryWaitTasks.removeAll()
-        activeProgress.removeAll()
+        progressStore.clearAll()
         if !activeIDs.isEmpty {
             DatabaseManager.shared.batchUpdateDownloadState(trackIDs: activeIDs, state: .queued, clearError: false)
         }
@@ -628,10 +640,11 @@ final class DownloadManager: ObservableObject {
         inProcessTasks.removeAll()
         validatingTasks.removeAll()
         retryWaitTasks.removeAll()
-        activeProgress.removeAll()
+        progressStore.clearAll()
         retryCounts.removeAll()
         inProcessFallbackIDs.removeAll()
         scFallbackTriedIDs.removeAll()
+        hlsFallbackTriedIDs.removeAll()
 
         DatabaseManager.shared.bulkTransitionDownloadState(from: [.queued, .downloading], to: .notDownloaded, clearError: true)
         flushPendingBackgroundCompletionsIfReady()
@@ -656,10 +669,11 @@ final class DownloadManager: ObservableObject {
         if let task = retryWaitTasks.removeValue(forKey: trackID) {
             task.cancel()
         }
-        activeProgress.removeValue(forKey: trackID)
+        progressStore.removeProgress(for: trackID)
         retryCounts.removeValue(forKey: trackID)
         inProcessFallbackIDs.remove(trackID)
         scFallbackTriedIDs.remove(trackID)
+        hlsFallbackTriedIDs.remove(trackID)
         flushPendingBackgroundCompletionsIfReady()
         syncBackgroundKeepAliveState()
     }
@@ -839,7 +853,7 @@ final class DownloadManager: ObservableObject {
 
         cancelledIDs.remove(track.id)
         let launchToken = UUID()
-        activeProgress[track.id] = 0.02
+        progressStore.setProgress(0.02, for: track.id)
         DatabaseManager.shared.updateDownloadState(trackID: track.id, state: .downloading, error: nil)
         onTrackUpdated?(track.id)
         beginResolveBackgroundTaskIfNeeded()
@@ -886,15 +900,15 @@ final class DownloadManager: ObservableObject {
                     defer { self.flushPendingBackgroundCompletionsIfReady() }
 
                     if self.cancelledIDs.contains(track.id) {
-                        self.activeProgress.removeValue(forKey: track.id)
+                        self.progressStore.removeProgress(for: track.id)
                         return
                     }
                     guard DatabaseManager.shared.fetchTrackDownloadState(id: track.id) == .downloading else {
-                        self.activeProgress.removeValue(forKey: track.id)
+                        self.progressStore.removeProgress(for: track.id)
                         return
                     }
                     if self.isPaused {
-                        self.activeProgress.removeValue(forKey: track.id)
+                        self.progressStore.removeProgress(for: track.id)
                         DatabaseManager.shared.updateDownloadState(trackID: track.id, state: .queued)
                         self.onTrackUpdated?(track.id)
                         return
@@ -917,11 +931,11 @@ final class DownloadManager: ObservableObject {
                     defer { self.flushPendingBackgroundCompletionsIfReady() }
 
                     if self.cancelledIDs.contains(track.id) || self.isPaused {
-                        self.activeProgress.removeValue(forKey: track.id)
+                        self.progressStore.removeProgress(for: track.id)
                         return
                     }
                     guard DatabaseManager.shared.fetchTrackDownloadState(id: track.id) == .downloading else {
-                        self.activeProgress.removeValue(forKey: track.id)
+                        self.progressStore.removeProgress(for: track.id)
                         return
                     }
                     self.failDownload(trackID: track.id, reason: error.localizedDescription)
@@ -979,7 +993,7 @@ final class DownloadManager: ObservableObject {
 
         case .localFile, .localHLSBookmark:
             DatabaseManager.shared.updateDownloadState(trackID: track.id, state: .downloaded)
-            activeProgress.removeValue(forKey: track.id)
+            progressStore.removeProgress(for: track.id)
             onTrackUpdated?(track.id)
             pumpQueue()
         }
@@ -1089,7 +1103,7 @@ final class DownloadManager: ObservableObject {
                                 let ratio = min(max(Double(totalWritten) / Double(expected), 0), 1)
                                 await MainActor.run {
                                     guard let self = self, !self.cancelledIDs.contains(trackID) else { return }
-                                    self.activeProgress[trackID] = ratio
+                                    self.progressStore.setProgress(ratio, for: trackID)
                                 }
                             }
                         }
@@ -1124,10 +1138,23 @@ final class DownloadManager: ObservableObject {
 
                 let saved = try StorageManager.shared.saveAudioFile(from: tempURL, preferredExtension: validatedExt)
                 let label = bitrateKbps.map { "\(validatedExt.uppercased()) \($0)k" } ?? validatedExt.uppercased()
+                let fallbackContext = HLSFallbackContext(
+                    track: track,
+                    url: url,
+                    headers: headers,
+                    dlQuality: dlQuality,
+                    kbpsTag: kbpsTag
+                )
                 await MainActor.run {
                     guard let self = self else { return }
                     self.inProcessTasks.removeValue(forKey: trackID)
-                    self.completeDirectDownload(trackID: trackID, relativePath: saved.relativePath, fileSize: saved.fileSize, format: label)
+                    self.completeDirectDownload(
+                        trackID: trackID,
+                        relativePath: saved.relativePath,
+                        fileSize: saved.fileSize,
+                        format: label,
+                        hlsFallback: fallbackContext
+                    )
                 }
             } catch is CancellationError {
                 await MainActor.run {
@@ -1144,10 +1171,16 @@ final class DownloadManager: ObservableObject {
         inProcessTasks[trackID] = task
     }
 
-    private func completeDirectDownload(trackID: String, relativePath: String, fileSize: Int64, format: String) {
+    private func completeDirectDownload(
+        trackID: String,
+        relativePath: String,
+        fileSize: Int64,
+        format: String,
+        hlsFallback: HLSFallbackContext? = nil
+    ) {
         activeTasks.removeValue(forKey: trackID)
         inProcessTasks.removeValue(forKey: trackID)
-        activeProgress.removeValue(forKey: trackID)
+        progressStore.removeProgress(for: trackID)
 
         if cancelledIDs.contains(trackID) || DatabaseManager.shared.fetchTrack(id: trackID) == nil {
             StorageManager.shared.deleteAudioFile(relativePath: relativePath)
@@ -1165,6 +1198,20 @@ final class DownloadManager: ObservableObject {
                 await MainActor.run { [weak self] in
                     guard let self = self else { return }
                     self.validatingTasks.removeValue(forKey: trackID)
+                    if let fallback = hlsFallback,
+                       !self.hlsFallbackTriedIDs.contains(trackID),
+                       !self.cancelledIDs.contains(trackID),
+                       !self.isPaused {
+                        self.hlsFallbackTriedIDs.insert(trackID)
+                        self.startAppleHLSDownloadTask(
+                            track: fallback.track,
+                            url: fallback.url,
+                            headers: fallback.headers,
+                            dlQuality: fallback.dlQuality,
+                            kbpsTag: fallback.kbpsTag
+                        )
+                        return
+                    }
                     self.handleDownloadFailure(trackID: trackID, reason: validationError, statusCode: nil)
                 }
                 return
@@ -1197,6 +1244,7 @@ final class DownloadManager: ObservableObject {
                 self.retryCounts.removeValue(forKey: trackID)
                 self.inProcessFallbackIDs.remove(trackID)
                 self.scFallbackTriedIDs.remove(trackID)
+                self.hlsFallbackTriedIDs.remove(trackID)
                 self.onTrackUpdated?(trackID)
                 self.pumpQueue()
             }
@@ -1205,7 +1253,7 @@ final class DownloadManager: ObservableObject {
 
     private func completeHLSDownload(trackID: String, bookmark: Data, relativeHomePath: String?, size: Int64, format: String) {
         activeTasks.removeValue(forKey: trackID)
-        activeProgress.removeValue(forKey: trackID)
+        progressStore.removeProgress(for: trackID)
 
         if cancelledIDs.contains(trackID) || DatabaseManager.shared.fetchTrack(id: trackID) == nil {
             if let resolved = StorageManager.shared.resolveHLSAsset(bookmarkData: bookmark, fallbackRelativePath: relativeHomePath) {
@@ -1265,6 +1313,7 @@ final class DownloadManager: ObservableObject {
                 self.retryCounts.removeValue(forKey: trackID)
                 self.inProcessFallbackIDs.remove(trackID)
                 self.scFallbackTriedIDs.remove(trackID)
+                self.hlsFallbackTriedIDs.remove(trackID)
                 self.onTrackUpdated?(trackID)
                 self.pumpQueue()
             }
@@ -1274,7 +1323,7 @@ final class DownloadManager: ObservableObject {
     private func handleDownloadFailure(trackID: String, reason: String, statusCode: Int?) {
         activeTasks.removeValue(forKey: trackID)
         inProcessTasks.removeValue(forKey: trackID)
-        activeProgress.removeValue(forKey: trackID)
+        progressStore.removeProgress(for: trackID)
 
         if cancelledIDs.contains(trackID) || DatabaseManager.shared.fetchTrack(id: trackID) == nil {
             return
@@ -1389,7 +1438,7 @@ final class DownloadManager: ObservableObject {
                 let ratio = min(max(Double(offset) / Double(total), 0), 1)
                 await MainActor.run {
                     guard !self.cancelledIDs.contains(trackID) else { return }
-                    self.activeProgress[trackID] = ratio
+                    self.progressStore.setProgress(ratio, for: trackID)
                 }
             }
             if http.statusCode == 200 || (totalSize == nil && Int64(data.count) < chunkSize) {
@@ -1465,6 +1514,14 @@ final class DownloadManager: ObservableObject {
 
             do {
                 let (rootText, _) = try await fetchText(url)
+                if rootText.contains("#EXT-X-KEY:") || rootText.contains("#EXT-X-SESSION-KEY:") {
+                    await MainActor.run {
+                        guard let self = self else { return }
+                        self.inProcessTasks.removeValue(forKey: trackID)
+                        self.startAppleHLSDownloadTask(track: track, url: url, headers: headers, dlQuality: dlQuality, kbpsTag: kbpsTag)
+                    }
+                    return
+                }
                 var mediaURL = url
                 var mediaText = rootText
 
@@ -1495,6 +1552,15 @@ final class DownloadManager: ObservableObject {
                         mediaURL = best.url
                         (mediaText, _) = try await fetchText(best.url)
                     }
+                }
+
+                if mediaText.contains("#EXT-X-KEY:") || mediaText.contains("#EXT-X-SESSION-KEY:") {
+                    await MainActor.run {
+                        guard let self = self else { return }
+                        self.inProcessTasks.removeValue(forKey: trackID)
+                        self.startAppleHLSDownloadTask(track: track, url: url, headers: headers, dlQuality: dlQuality, kbpsTag: kbpsTag)
+                    }
+                    return
                 }
 
                 let mediaLines = mediaText.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
@@ -1568,7 +1634,7 @@ final class DownloadManager: ObservableObject {
                         let ratio = min(max(Double(idx + 1) / Double(totalSegs), 0.05), 0.99)
                         await MainActor.run {
                             guard let self = self, !self.cancelledIDs.contains(trackID) else { return }
-                            self.activeProgress[trackID] = ratio
+                            self.progressStore.setProgress(ratio, for: trackID)
                         }
                     }
                     try handle.close()
@@ -1598,10 +1664,23 @@ final class DownloadManager: ObservableObject {
 
                 let saved = try StorageManager.shared.saveAudioFile(from: tempURL, preferredExtension: validatedExt)
                 let label = bitrateKbps.map { "\(validatedExt.uppercased()) \($0)k" } ?? validatedExt.uppercased()
+                let fallbackContext = HLSFallbackContext(
+                    track: track,
+                    url: url,
+                    headers: headers,
+                    dlQuality: dlQuality,
+                    kbpsTag: kbpsTag
+                )
                 await MainActor.run {
                     guard let self = self else { return }
                     self.inProcessTasks.removeValue(forKey: trackID)
-                    self.completeDirectDownload(trackID: trackID, relativePath: saved.relativePath, fileSize: saved.fileSize, format: label)
+                    self.completeDirectDownload(
+                        trackID: trackID,
+                        relativePath: saved.relativePath,
+                        fileSize: saved.fileSize,
+                        format: label,
+                        hlsFallback: fallbackContext
+                    )
                 }
             } catch is CancellationError {
                 await MainActor.run {
@@ -1634,7 +1713,7 @@ final class DownloadManager: ObservableObject {
         activeTasks.removeValue(forKey: trackID)
         inProcessTasks.removeValue(forKey: trackID)
         retryWaitTasks.removeValue(forKey: trackID)?.cancel()
-        activeProgress.removeValue(forKey: trackID)
+        progressStore.removeProgress(for: trackID)
         guard !cancelledIDs.contains(trackID), DatabaseManager.shared.fetchTrack(id: trackID) != nil else {
             return
         }

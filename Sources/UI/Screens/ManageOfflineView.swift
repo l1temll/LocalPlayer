@@ -215,7 +215,8 @@ struct ManageOfflineView: View {
         .task {
             await reloadEntries()
         }
-        .onChange(of: container.offlineTracksCount) { _, _ in
+        .onChange(of: container.offlineTracksCount) { _, newCount in
+            guard newCount != entries.count + localCount else { return }
             Task { await reloadEntries() }
         }
     }
@@ -259,6 +260,9 @@ struct ManageOfflineView: View {
         entries.removeAll { $0.id == entry.id }
         totalBytes = max(0, totalBytes - entry.bytes)
         selectedIDs.remove(entry.id)
+        if entries.isEmpty {
+            isSelecting = false
+        }
         downloads.removeOfflineCopy(for: entry.track)
         container.showToast("Загрузка удалена (\(StorageManager.formatBytes(entry.bytes)))")
     }

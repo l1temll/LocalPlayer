@@ -9,12 +9,10 @@ struct SmartPlaylistDetailView: View {
 
     let kind: SmartPlaylistKind
 
+    @State private var tracks: [Track] = []
+    @State private var indexByID: [String: Int] = [:]
     @State private var searchQuery: String = ""
     @State private var filteredTracks: [Track] = []
-
-    private var tracks: [Track] {
-        container.tracks(for: kind)
-    }
 
     private var offlineCount: Int {
         tracks.filter(\.isAvailableOffline).count
@@ -138,7 +136,7 @@ struct SmartPlaylistDetailView: View {
                     .listRowSeparator(.hidden)
                 } else {
                     ForEach(Array(displayTracks.enumerated()), id: \.element.id) { idx, track in
-                        let realIdx = tracks.firstIndex(where: { $0.id == track.id }) ?? idx
+                        let realIdx = indexByID[track.id] ?? idx
                         TrackRowView(track: track, trackNumber: realIdx + 1) {
                             player.playQueue(tracks, startIndex: realIdx)
                         }
@@ -170,26 +168,43 @@ struct SmartPlaylistDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchQuery, prompt: "Поиск в плейлисте")
         .trackPushedDetail(container)
-        .onAppear { applySearchFilter(query: searchQuery) }
+        .onAppear { refreshTracksAndFilter() }
         .onChange(of: searchQuery) { _, newValue in
             applySearchFilter(query: newValue)
         }
         .onChange(of: container.tracks) { _, _ in
-            applySearchFilter(query: searchQuery)
+            refreshTracksAndFilter()
         }
         .onChange(of: container.likedTracks) { _, _ in
-            applySearchFilter(query: searchQuery)
+            refreshTracksAndFilter()
+        }
+        .onChange(of: container.cachedTopMonthIDs) { _, _ in
+            if kind == .topMonth { refreshTracksAndFilter() }
+        }
+        .onChange(of: container.cachedPlayedTrackIDs) { _, _ in
+            if kind == .neverPlayed { refreshTracksAndFilter() }
         }
     }
 
+    private func refreshTracksAndFilter() {
+        let resolved = container.tracks(for: kind)
+        tracks = resolved
+        var map: [String: Int] = [:]
+        map.reserveCapacity(resolved.count)
+        for (i, t) in resolved.enumerated() {
+            map[t.id] = i
+        }
+        indexByID = map
+        applySearchFilter(query: searchQuery)
+    }
+
     private func applySearchFilter(query: String) {
-        let all = tracks
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else {
-            filteredTracks = all
+            filteredTracks = tracks
             return
         }
-        filteredTracks = all.filter {
+        filteredTracks = tracks.filter {
             $0.title.localizedCaseInsensitiveContains(q) ||
             $0.artist.localizedCaseInsensitiveContains(q) ||
             $0.album.localizedCaseInsensitiveContains(q)

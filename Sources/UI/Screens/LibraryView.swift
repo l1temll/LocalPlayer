@@ -355,17 +355,24 @@ struct SongsCollectionView: View {
     let sourceMode: Mode
 
     @State private var query: String = ""
+    @State private var filteredTracks: [Track] = []
 
-    private var tracks: [Track] {
-        let base: [Track]
+    private var baseTracks: [Track] {
         switch sourceMode {
-        case .all: base = container.tracks
-        case .downloaded: base = container.downloadedTracks
-        case .liked: base = container.likedTracks
+        case .all: return container.tracks
+        case .downloaded: return container.downloadedTracks
+        case .liked: return container.likedTracks
         }
+    }
+
+    private func updateFilteredTracks(query: String) {
+        let base = baseTracks
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return base }
-        return base.filter { $0.title.lowercased().contains(q) || $0.artist.lowercased().contains(q) }
+        guard !q.isEmpty else {
+            filteredTracks = base
+            return
+        }
+        filteredTracks = base.filter { $0.title.lowercased().contains(q) || $0.artist.lowercased().contains(q) }
     }
 
     var body: some View {
@@ -375,7 +382,7 @@ struct SongsCollectionView: View {
             List {
                 HStack(spacing: 12) {
                     Button {
-                        player.playQueue(tracks, startIndex: 0)
+                        player.playQueue(filteredTracks, startIndex: 0)
                     } label: {
                         Label("Слушать", systemImage: "play.fill")
                             .font(.system(size: 15, weight: .semibold))
@@ -388,7 +395,7 @@ struct SongsCollectionView: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        player.playQueue(tracks, startIndex: 0, shuffled: true)
+                        player.playQueue(filteredTracks, startIndex: 0, shuffled: true)
                     } label: {
                         Label("Перемешать", systemImage: "shuffle")
                             .font(.system(size: 15, weight: .semibold))
@@ -403,9 +410,9 @@ struct SongsCollectionView: View {
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
 
-                ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
+                ForEach(Array(filteredTracks.enumerated()), id: \.element.id) { idx, track in
                     TrackRowView(track: track) {
-                        player.playQueue(tracks, startIndex: idx)
+                        player.playQueue(filteredTracks, startIndex: idx)
                     }
                     .listRowBackground(Color.clear)
                     .listRowSeparatorTint(Color.white.opacity(0.08))
@@ -435,6 +442,19 @@ struct SongsCollectionView: View {
         .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
         .searchable(text: $query, prompt: "Найти в разделе")
         .trackPushedDetail(container)
+        .onAppear { updateFilteredTracks(query: query) }
+        .onChange(of: query) { _, newValue in
+            updateFilteredTracks(query: newValue)
+        }
+        .onChange(of: container.tracks) { _, _ in
+            if sourceMode == .all { updateFilteredTracks(query: query) }
+        }
+        .onChange(of: container.downloadedTracks) { _, _ in
+            if sourceMode == .downloaded { updateFilteredTracks(query: query) }
+        }
+        .onChange(of: container.likedTracks) { _, _ in
+            if sourceMode == .liked { updateFilteredTracks(query: query) }
+        }
     }
 }
 

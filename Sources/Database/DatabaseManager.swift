@@ -858,24 +858,28 @@ final class DatabaseManager: @unchecked Sendable {
         }
     }
 
-    func fetchTracks(inPlaylist playlistID: String) -> [Track] {
+    func fetchTracks(inPlaylist playlistID: String, limit: Int? = nil) -> [Track] {
         queue.sync {
             guard let db = db else { return [] }
             let cols = Self.trackColumns
                 .split(separator: ",")
                 .map { "t." + $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .joined(separator: ", ")
+            let limitClause = (limit.map { $0 > 0 } == true) ? " LIMIT ?" : ""
             let sql = """
             SELECT \(cols)
             FROM playlist_tracks pt
             JOIN tracks t ON t.id = pt.track_id
             WHERE pt.playlist_id = ?
-            ORDER BY pt.position ASC;
+            ORDER BY pt.position ASC\(limitClause);
             """
             var stmt: OpaquePointer?
             var list: [Track] = []
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
                 bindText(stmt, 1, playlistID)
+                if let limit, limit > 0 {
+                    sqlite3_bind_int(stmt, 2, Int32(limit))
+                }
                 while sqlite3_step(stmt) == SQLITE_ROW {
                     list.append(readTrack(stmt))
                 }

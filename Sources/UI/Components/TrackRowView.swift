@@ -79,7 +79,12 @@ struct TrackRowView: View {
 
                     HStack(spacing: 8) {
                         if cfg.showRowOfflineBadge {
-                            statusIndicator
+                            TrackDownloadBadge(
+                                trackID: track.id,
+                                downloadState: track.downloadState,
+                                accentColor: theme.accentColor,
+                                dangerColor: theme.dangerColor
+                            )
                         }
                         if cfg.showRowDuration {
                             Text(track.formattedDuration)
@@ -166,21 +171,29 @@ struct TrackRowView: View {
             Label("Удалить из медиатеки", systemImage: "trash")
         }
     }
+}
 
-    @ViewBuilder
-    private var statusIndicator: some View {
-        if let progress = downloads.activeProgress[track.id] {
+private struct TrackDownloadBadge: View {
+    @EnvironmentObject private var downloadProgress: DownloadProgressStore
+
+    let trackID: String
+    let downloadState: DownloadState
+    let accentColor: Color
+    let dangerColor: Color
+
+    var body: some View {
+        if let progress = downloadProgress.activeProgress[trackID] {
             ZStack {
                 Circle()
                     .stroke(Color.white.opacity(0.15), lineWidth: 2)
                 Circle()
                     .trim(from: 0, to: CGFloat(progress))
-                    .stroke(theme.accentColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .stroke(accentColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
                     .rotationEffect(.degrees(-90))
             }
             .frame(width: 15, height: 15)
         } else {
-            switch track.downloadState {
+            switch downloadState {
             case .downloaded:
                 Image(systemName: "arrow.down.circle.fill")
                     .font(.system(size: 13))
@@ -195,7 +208,7 @@ struct TrackRowView: View {
             case .failed:
                 Image(systemName: "exclamationmark.circle.fill")
                     .font(.system(size: 13))
-                    .foregroundStyle(theme.dangerColor)
+                    .foregroundStyle(dangerColor)
             case .notDownloaded:
                 EmptyView()
             }

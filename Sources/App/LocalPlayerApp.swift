@@ -35,6 +35,7 @@ struct LocalPlayerApp: App {
                 .environmentObject(container.player)
                 .environmentObject(container.player.progressStore)
                 .environmentObject(container.downloads)
+                .environmentObject(container.downloads.progressStore)
                 .environmentObject(container.network)
                 .environmentObject(AudioEffectsEngine.shared)
                 .environmentObject(theme)

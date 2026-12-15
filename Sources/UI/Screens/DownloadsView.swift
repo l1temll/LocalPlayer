@@ -13,20 +13,45 @@ struct DownloadsView: View {
     @State private var freeBytes: Int64 = 0
     @State private var showDeleteAllConfirm: Bool = false
 
-    private var activeTracks: [Track] {
-        container.tracks.filter { $0.downloadState == .downloading }
-    }
+    @State private var activeTracks: [Track] = []
+    @State private var queuedTracks: [Track] = []
+    @State private var failedTracks: [Track] = []
+    @State private var downloadedTracks: [Track] = []
+    @State private var legacyHLSCount: Int = 0
+    @State private var hasRemovableOffline: Bool = false
 
-    private var queuedTracks: [Track] {
-        container.tracks.filter { $0.downloadState == .queued }
-    }
+    private func rebuildTrackBuckets(from allTracks: [Track]) {
+        var active: [Track] = []
+        var queued: [Track] = []
+        var failed: [Track] = []
+        var downloaded: [Track] = []
+        var legacyCount = 0
+        var hasRemovable = false
 
-    private var failedTracks: [Track] {
-        container.tracks.filter { $0.downloadState == .failed }
-    }
+        for t in allTracks {
+            switch t.downloadState {
+            case .downloading: active.append(t)
+            case .queued: queued.append(t)
+            case .failed: failed.append(t)
+            case .downloaded, .notDownloaded: break
+            }
+            if t.isAvailableOffline {
+                downloaded.append(t)
+                if t.sourceID != "local" {
+                    hasRemovable = true
+                }
+            }
+            if (t.hlsBookmarkData != nil || t.hlsRelativePath != nil) && t.relativeAudioPath == nil {
+                legacyCount += 1
+            }
+        }
 
-    private var downloadedTracks: [Track] {
-        container.tracks.filter { $0.isAvailableOffline }
+        activeTracks = active
+        queuedTracks = queued
+        failedTracks = failed
+        downloadedTracks = downloaded
+        legacyHLSCount = legacyCount
+        hasRemovableOffline = hasRemovable
     }
 
     var body: some View {
@@ -65,25 +90,8 @@ struct DownloadsView: View {
                     if !activeTracks.isEmpty {
                         Section("Скачиваются сейчас (\(activeTracks.count))") {
                             ForEach(activeTracks) { track in
-                                VStack(alignment: .leading, spacing: 6) {
-                                    HStack {
-                                        Text(track.title)
-                                            .font(.system(size: 14, weight: .semibold))
-                                            .lineLimit(1)
-                                        Spacer()
-                                        let p = downloads.activeProgress[track.id] ?? 0
-                                        Text("\(Int(p * 100))%")
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(theme.accentColor)
-                                    }
-                                    ProgressView(value: downloads.activeProgress[track.id] ?? 0)
-                                        .tint(theme.accentColor)
-                                    Text("\(track.artist) • \(track.sourceBadge)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                .padding(.vertical, 4)
-                                .listRowBackground(Color.clear)
+                                ActiveDownloadProgressRow(track: track, accentColor: theme.accentColor)
+                                    .listRowBackground(Color.clear)
                             }
                         }
                     }
@@ -189,6 +197,12 @@ struct DownloadsView: View {
             } message: {
                 Text("Освободится \(StorageManager.formatBytes(removableBytes)). Треки останутся в плейлистах и избранном; локально импортированные файлы не будут удалены.")
             }
+            .onAppear {
+                rebuildTrackBuckets(from: container.tracks)
+            }
+            .onChange(of: container.tracks) { _, newTracks in
+                rebuildTrackBuckets(from: newTracks)
+            }
             .task(id: container.offlineTracksCount) {
                 await refreshDiskMetrics()
             }
@@ -214,7 +228,6 @@ struct DownloadsView: View {
     private var summaryCard: some View {
         let total = max(container.tracks.count, 1)
         let ratio = Double(downloadedTracks.count) / Double(total)
-        let hasRemovableOffline = container.tracks.contains { $0.isAvailableOffline && $0.sourceID != "local" }
 
         return VStack(alignment: .leading, spacing: 14) {
             Button {
@@ -294,9 +307,6 @@ struct DownloadsView: View {
                 }
             }
 
-            let legacyHLSCount = container.tracks.filter {
-                ($0.hlsBookmarkData != nil || $0.hlsRelativePath != nil) && $0.relativeAudioPath == nil
-            }.count
             if legacyHLSCount > 0 {
                 Button {
                     let count = downloads.requeueLegacyHLSTracks()
@@ -329,5 +339,33 @@ struct DownloadsView: View {
         }
         .padding(16)
         .adaptiveCard()
+    }
+}
+
+private struct ActiveDownloadProgressRow: View {
+    @EnvironmentObject private var downloadProgress: DownloadProgressStore
+
+    let track: Track
+    let accentColor: Color
+
+    var body: some View {
+        let p = downloadProgress.activeProgress[track.id] ?? 0
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(track.title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .lineLimit(1)
+                Spacer()
+                Text("\(Int(p * 100))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(accentColor)
+            }
+            ProgressView(value: p)
+                .tint(accentColor)
+            Text("\(track.artist) • \(track.sourceBadge)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 4)
     }
 }

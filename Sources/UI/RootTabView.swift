@@ -54,8 +54,8 @@ struct RootTabView: View {
     @Namespace private var tabPillNamespace
     @StateObject private var searchSession = SearchSessionState()
     @State private var tabPaths: [AppTabID: NavigationPath] = [:]
+    @State private var visitedTabs: Set<AppTabID> = [.listen]
     @State private var tabSwipeOffsetX: CGFloat = 0
-    @State private var tabTransitionDirection: Int = 1
 
     private var pendingDownloadsCount: Int {
         container.pendingDownloadsCount
@@ -88,14 +88,16 @@ struct RootTabView: View {
             theme.backgroundColor.ignoresSafeArea()
 
             ZStack {
-                tabDestination(for: container.selectedTab)
-                    .id(container.selectedTab)
-                    .transition(
-                        .asymmetric(
-                            insertion: .move(edge: tabTransitionDirection >= 0 ? .trailing : .leading),
-                            removal: .move(edge: tabTransitionDirection >= 0 ? .leading : .trailing)
-                        )
-                    )
+                ForEach(tabs, id: \.self) { tab in
+                    if visitedTabs.contains(tab) || container.selectedTab == tab {
+                        let isSelected = (container.selectedTab == tab)
+                        tabDestination(for: tab)
+                            .opacity(isSelected ? 1 : 0)
+                            .allowsHitTesting(isSelected)
+                            .accessibilityHidden(!isSelected)
+                            .zIndex(isSelected ? 1 : 0)
+                    }
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .offset(x: tabSwipeOffsetX)
@@ -119,10 +121,11 @@ struct RootTabView: View {
                         let targetIdx = currentIdx + step
 
                         if shouldAdvance && tabs.indices.contains(targetIdx) {
-                            tabTransitionDirection = step
+                            let targetTab = tabs[targetIdx]
+                            visitedTabs.insert(targetTab)
                             withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
                                 tabSwipeOffsetX = 0
-                                container.selectedTab = tabs[targetIdx]
+                                container.selectedTab = targetTab
                             }
                         } else {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
@@ -174,10 +177,11 @@ struct RootTabView: View {
         }
         .animation(theme.springAnimation, value: player.currentTrack?.id)
         .animation(theme.springAnimation, value: container.toastMessage)
-        .onChange(of: container.selectedTab) { oldTab, newTab in
-            if let oldIdx = tabs.firstIndex(of: oldTab), let newIdx = tabs.firstIndex(of: newTab) {
-                tabTransitionDirection = newIdx >= oldIdx ? 1 : -1
-            }
+        .onAppear {
+            visitedTabs.insert(container.selectedTab)
+        }
+        .onChange(of: container.selectedTab) { _, newTab in
+            visitedTabs.insert(newTab)
             theme.triggerHaptic(.light)
         }
         .onChange(of: theme.visibleTabs) { _, newTabs in
@@ -210,9 +214,7 @@ struct RootTabView: View {
             }
             return
         }
-        let currentIdx = tabs.firstIndex(of: container.selectedTab) ?? 0
-        let targetIdx = tabs.firstIndex(of: tab) ?? 0
-        tabTransitionDirection = targetIdx >= currentIdx ? 1 : -1
+        visitedTabs.insert(tab)
         withAnimation(theme.springAnimation) {
             container.selectedTab = tab
         }

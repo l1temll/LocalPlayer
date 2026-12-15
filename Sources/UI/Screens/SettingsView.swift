@@ -7,6 +7,7 @@ struct SettingsView: View {
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var effects: AudioEffectsEngine
     @EnvironmentObject private var theme: ThemeManager
 
     var path: Binding<NavigationPath>? = nil
@@ -92,7 +93,7 @@ struct SettingsView: View {
                                 Text("Эквалайзер и эффекты")
                                     .font(.system(size: 16, weight: .semibold))
                                     .foregroundStyle(theme.primaryTextColor)
-                                Text(AudioEffectsEngine.shared.config.preset.rawValue)
+                                Text(effects.config.preset.rawValue)
                                     .font(.caption)
                                     .foregroundStyle(theme.secondaryTextColor)
                             }

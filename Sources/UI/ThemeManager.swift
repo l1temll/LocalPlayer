@@ -129,6 +129,7 @@ enum TabBarStyle: String, CaseIterable, Identifiable, Codable {
 enum NowPlayingBackdropStyle: String, CaseIterable, Identifiable, Codable {
     case dynamicCoverMesh = "Цвета обложки (Apple Music)"
     case blurredArtwork = "Размытая обложка"
+    case pulsingEqualizer = "Пульсация цвета (Эквалайзер)"
     case accentGlow = "Свечение акцента"
     case pureOLED = "Чистый чёрный OLED"
 

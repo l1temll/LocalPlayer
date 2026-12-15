@@ -249,9 +249,9 @@ final class AudioEffectsEngine: ObservableObject {
         try ensureEngineRunning()
 
         usingNodeA.toggle()
+        secondaryFile = activeFile
         activeFile = file
         activeFileURL = url
-        secondaryFile = file
         activeSampleRate = max(file.processingFormat.sampleRate, 1)
         activeTotalFrames = file.length
         duration = Double(activeTotalFrames) / activeSampleRate

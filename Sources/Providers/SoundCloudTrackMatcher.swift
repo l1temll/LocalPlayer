@@ -126,24 +126,27 @@ final class SoundCloudTrackMatcher: Sendable {
     }
 
     private func findBestMatchWithRetry(for stub: SpotifyTrackStub) async -> RemoteTrack? {
-        if let first = await searchAndScore(for: stub) {
-            return first
+        do {
+            return try await searchAndScore(for: stub)
+        } catch is CancellationError {
+            return nil
+        } catch {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            return try? await searchAndScore(for: stub)
         }
-        try? await Task.sleep(nanoseconds: 350_000_000)
-        return await searchAndScore(for: stub)
     }
 
-    private func searchAndScore(for stub: SpotifyTrackStub) async -> RemoteTrack? {
+    private func searchAndScore(for stub: SpotifyTrackStub) async throws -> RemoteTrack? {
         let cleanTitle = cleanTitleForMatching(stub.title)
         let primaryArtist = primaryArtistName(from: stub.artist)
         guard !cleanTitle.isEmpty else { return nil }
 
         let primaryQuery = primaryArtist.isEmpty ? cleanTitle : "\(primaryArtist) \(cleanTitle)"
-        var candidates = (try? await ProviderRegistry.shared.soundCloud.searchCandidates(query: primaryQuery, limit: 20)) ?? []
+        var candidates = try await ProviderRegistry.shared.soundCloud.searchCandidates(query: primaryQuery, limit: 20)
 
         if bestCandidateScore(candidates, stub: stub, cleanStubTitle: cleanTitle) < confidenceThreshold,
            !primaryArtist.isEmpty {
-            let fallbackCandidates = (try? await ProviderRegistry.shared.soundCloud.searchCandidates(query: cleanTitle, limit: 15)) ?? []
+            let fallbackCandidates = try await ProviderRegistry.shared.soundCloud.searchCandidates(query: cleanTitle, limit: 15)
             var seen = Set(candidates.map(\.track.remoteID))
             for cand in fallbackCandidates where seen.insert(cand.track.remoteID).inserted {
                 candidates.append(cand)

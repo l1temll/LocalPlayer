@@ -2,14 +2,14 @@ import Foundation
 import SwiftUI
 import Combine
 
-struct ArtistGroup: Identifiable, Hashable {
+struct ArtistGroup: Identifiable, Hashable, Sendable {
     var id: String { name.lowercased() }
     let name: String
     let tracks: [Track]
     var representativeTrack: Track? { tracks.first }
 }
 
-struct AlbumGroup: Identifiable, Hashable {
+struct AlbumGroup: Identifiable, Hashable, Sendable {
     var id: String { "\(artist.lowercased())::\(title.lowercased())" }
     let title: String
     let artist: String
@@ -70,11 +70,12 @@ final class AppContainer: ObservableObject {
     let theme = ThemeManager.shared
 
     private var toastTask: Task<Void, Never>?
+    private var reloadDebounceTask: Task<Void, Never>?
     private var playlistDebounceTask: Task<Void, Never>?
     private var groupingDebounceTask: Task<Void, Never>?
 
     init() {
-        reloadLibrary()
+        reloadLibrary(immediate: true)
 
         downloads.onTrackUpdated = { [weak self] trackID in
             self?.updateSingleTrackInMemory(id: trackID)
@@ -104,7 +105,29 @@ final class AppContainer: ObservableObject {
         }
     }
 
-    private func rebuildDerivedCaches(includeGroups: Bool) {
+    private struct DerivedLibraryCaches: Sendable {
+        let offline: [Track]
+        let liked: [Track]
+        let pending: Int
+        let artists: [ArtistGroup]?
+        let albums: [AlbumGroup]?
+    }
+
+    private struct LibrarySnapshot: Sendable {
+        let tracks: [Track]
+        let playlists: [Playlist]
+        let feedbackMap: [String: TrackFeedbackStatus]
+        let recentlyPlayed: [Track]
+        let topMonthIDs: [String]
+        let playedTrackIDs: Set<String>
+        let derived: DerivedLibraryCaches
+    }
+
+    nonisolated private static func buildDerivedCaches(
+        from tracks: [Track],
+        feedbackMap: [String: TrackFeedbackStatus],
+        includeGroups: Bool
+    ) -> DerivedLibraryCaches {
         var offline: [Track] = []
         var liked: [Track] = []
         var pending = 0
@@ -119,46 +142,89 @@ final class AppContainer: ObservableObject {
                 liked.append(t)
             }
         }
-        downloadedTracks = offline
-        offlineTracksCount = offline.count
-        pendingDownloadsCount = pending
-        likedTracks = liked
 
-        guard includeGroups else { return }
+        guard includeGroups else {
+            return DerivedLibraryCaches(offline: offline, liked: liked, pending: pending, artists: nil, albums: nil)
+        }
 
         let byArtist = Dictionary(grouping: tracks) { track -> String in
             let trimmed = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? "Неизвестный артист" : trimmed
         }
-        groupedArtists = byArtist.map { ArtistGroup(name: $0.key, tracks: $0.value) }
+        let artists = byArtist.map { ArtistGroup(name: $0.key, tracks: $0.value) }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
 
         let withAlbums = tracks.filter { !$0.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let byAlbum = Dictionary(grouping: withAlbums) { "\($0.artist)|||\($0.album)" }
-        groupedAlbums = byAlbum.compactMap { (_, items) -> AlbumGroup? in
+        let albums = byAlbum.compactMap { (_, items) -> AlbumGroup? in
             guard let first = items.first else { return nil }
             return AlbumGroup(title: first.album, artist: first.artist, tracks: items)
         }
         .sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+
+        return DerivedLibraryCaches(offline: offline, liked: liked, pending: pending, artists: artists, albums: albums)
     }
 
-    func reloadLibrary() {
-        tracks = DatabaseManager.shared.fetchAllTracks()
-        playlists = DatabaseManager.shared.fetchPlaylists()
-        feedbackMap = DatabaseManager.shared.fetchAllFeedback()
-        recentlyPlayed = DatabaseManager.shared.fetchRecentlyPlayedTracks(limit: 14)
-        rebuildDerivedCaches(includeGroups: true)
-        refreshSmartPlaylistCachesAsync()
+    private func rebuildDerivedCaches(includeGroups: Bool) {
+        let derived = Self.buildDerivedCaches(from: tracks, feedbackMap: feedbackMap, includeGroups: includeGroups)
+        downloadedTracks = derived.offline
+        offlineTracksCount = derived.offline.count
+        pendingDownloadsCount = derived.pending
+        likedTracks = derived.liked
+        if let artists = derived.artists {
+            groupedArtists = artists
+        }
+        if let albums = derived.albums {
+            groupedAlbums = albums
+        }
     }
 
-    private func refreshSmartPlaylistCachesAsync() {
-        let since = Date().timeIntervalSince1970 - (30.0 * 24.0 * 3600.0)
-        Task.detached(priority: .utility) { [weak self] in
-            let topIDs = DatabaseManager.shared.fetchTopTrackIDs(since: since, limit: 25)
-            let playedIDs = DatabaseManager.shared.fetchPlayedTrackIDs()
-            await MainActor.run { [weak self] in
-                self?.cachedTopMonthIDs = topIDs
-                self?.cachedPlayedTrackIDs = playedIDs
+    func reloadLibrary(immediate: Bool = false) {
+        reloadDebounceTask?.cancel()
+        reloadDebounceTask = Task { [weak self] in
+            if !immediate {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            let since = Date().timeIntervalSince1970 - (30.0 * 24.0 * 3600.0)
+            let snapshot = await Task.detached(priority: .utility) { () -> LibrarySnapshot in
+                let fetchedTracks = DatabaseManager.shared.fetchAllTracks()
+                let fetchedPlaylists = DatabaseManager.shared.fetchPlaylists()
+                let fetchedFeedback = DatabaseManager.shared.fetchAllFeedback()
+                let fetchedRecent = DatabaseManager.shared.fetchRecentlyPlayedTracks(limit: 14)
+                let topIDs = DatabaseManager.shared.fetchTopTrackIDs(since: since, limit: 25)
+                let playedIDs = DatabaseManager.shared.fetchPlayedTrackIDs()
+                let derived = Self.buildDerivedCaches(
+                    from: fetchedTracks,
+                    feedbackMap: fetchedFeedback,
+                    includeGroups: true
+                )
+                return LibrarySnapshot(
+                    tracks: fetchedTracks,
+                    playlists: fetchedPlaylists,
+                    feedbackMap: fetchedFeedback,
+                    recentlyPlayed: fetchedRecent,
+                    topMonthIDs: topIDs,
+                    playedTrackIDs: playedIDs,
+                    derived: derived
+                )
+            }.value
+            guard !Task.isCancelled, let self = self else { return }
+            self.tracks = snapshot.tracks
+            self.playlists = snapshot.playlists
+            self.feedbackMap = snapshot.feedbackMap
+            self.recentlyPlayed = snapshot.recentlyPlayed
+            self.cachedTopMonthIDs = snapshot.topMonthIDs
+            self.cachedPlayedTrackIDs = snapshot.playedTrackIDs
+            self.downloadedTracks = snapshot.derived.offline
+            self.offlineTracksCount = snapshot.derived.offline.count
+            self.pendingDownloadsCount = snapshot.derived.pending
+            self.likedTracks = snapshot.derived.liked
+            if let artists = snapshot.derived.artists {
+                self.groupedArtists = artists
+            }
+            if let albums = snapshot.derived.albums {
+                self.groupedAlbums = albums
             }
         }
     }
@@ -233,21 +299,25 @@ final class AppContainer: ObservableObject {
         theme.triggerHaptic(.light)
         let current = feedback(for: trackID)
         let next: TrackFeedbackStatus = (current == .liked) ? .neutral : .liked
-        DatabaseManager.shared.setFeedback(trackID: trackID, status: next)
         feedbackMap[trackID] = next
         likedTracks = tracks.filter { feedbackMap[$0.id] == .liked }
         showToast(next == .liked ? "Добавлено в избранное" : "Убрано из избранного")
+        Task.detached(priority: .utility) {
+            DatabaseManager.shared.setFeedback(trackID: trackID, status: next)
+        }
     }
 
     func toggleDislike(trackID: String) {
         theme.triggerHaptic(.light)
         let current = feedback(for: trackID)
         let next: TrackFeedbackStatus = (current == .disliked) ? .neutral : .disliked
-        DatabaseManager.shared.setFeedback(trackID: trackID, status: next)
         feedbackMap[trackID] = next
         likedTracks = tracks.filter { feedbackMap[$0.id] == .liked }
         if next == .disliked && player.currentTrack?.id == trackID {
             player.nextTrack(userInitiated: true)
+        }
+        Task.detached(priority: .utility) {
+            DatabaseManager.shared.setFeedback(trackID: trackID, status: next)
         }
     }
 
