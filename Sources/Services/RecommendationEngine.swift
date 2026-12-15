@@ -395,7 +395,7 @@ final class RecommendationEngine: Sendable {
                 }
                 for fk in validFeatured {
                     let prev = artistScores[fk]?.score ?? 0
-                    let disp = artistScores[fk]?.displayName ?? artistProfiles[fk]?.displayName ?? fk
+                    let disp = artistScores[fk]?.display ?? artistProfiles[fk]?.displayName ?? fk
                     artistScores[fk] = (disp, prev - 1.35)
                 }
                 continue
@@ -422,13 +422,13 @@ final class RecommendationEngine: Sendable {
                 if let pk = validPrimary {
                     knownArtistsNormalized.insert(pk)
                     let prev = artistScores[pk]?.score ?? 0
-                    let disp = artistScores[pk]?.displayName ?? artistProfiles[pk]?.displayName ?? t.displayArtist
+                    let disp = artistScores[pk]?.display ?? artistProfiles[pk]?.displayName ?? t.displayArtist
                     artistScores[pk] = (disp, prev + w)
                 }
                 for fk in validFeatured {
                     knownArtistsNormalized.insert(fk)
                     let prev = artistScores[fk]?.score ?? 0
-                    let disp = artistScores[fk]?.displayName ?? artistProfiles[fk]?.displayName ?? fk
+                    let disp = artistScores[fk]?.display ?? artistProfiles[fk]?.displayName ?? fk
                     artistScores[fk] = (disp, prev + (w * 0.45))
                 }
                 for tok in tokens(for: t) {

@@ -127,18 +127,19 @@ final class ArtistAvatarResolver: Sendable {
             }
 
             let storedProfile = DatabaseManager.shared.fetchArtistProfile(artistKey: key)
+            let isOnline = await MainActor.run { NetworkMonitor.shared.isConnected }
 
             // If we already have a persisted SoundCloud avatar URL, fetch & cache it
             if let urlStr = storedProfile?.avatarURL,
                let url = URL(string: highResSoundCloudAvatar(urlStr)),
-               NetworkMonitor.shared.isConnected {
+               isOnline {
                 if let img = await downloadAndCacheAvatar(url: url, artistKey: key) {
                     return img
                 }
             }
 
             // Step 1: Check if any track's uploader matches canonical_artist and already carries an avatar URL
-            if NetworkMonitor.shared.isConnected,
+            if isOnline,
                let directAvatarURL = findDirectUploaderAvatarURL(in: group) {
                 let upgraded = highResSoundCloudAvatar(directAvatarURL.absoluteString)
                 DatabaseManager.shared.upsertArtistProfile(
@@ -159,7 +160,7 @@ final class ArtistAvatarResolver: Sendable {
 
             // Step 2: Query SoundCloud /search/users if not recently checked
             let shouldSearchNetwork: Bool = {
-                guard NetworkMonitor.shared.isConnected else { return false }
+                guard isOnline else { return false }
                 guard let profile = storedProfile else { return true }
                 if let urlStr = profile.avatarURL, !urlStr.isEmpty { return false }
                 let age = Date().timeIntervalSince1970 - profile.updatedAt
@@ -305,12 +306,13 @@ final class ArtistAvatarResolver: Sendable {
             return lhs.dateAdded > rhs.dateAdded
         }
 
+        let isOnline = await MainActor.run { NetworkMonitor.shared.isConnected }
         for track in sortedTracks.prefix(3) {
             if let rel = track.relativeArtworkPath,
                let img = StorageManager.shared.loadArtwork(relativePath: rel) {
                 return img
             }
-            if NetworkMonitor.shared.isConnected,
+            if isOnline,
                let remoteStr = track.artworkRemoteURL,
                let url = URL(string: highResSoundCloudAvatar(remoteStr)) {
                 if let relPath = await ArtworkDownloadCoordinator.shared.fetchAndCache(trackID: track.id, url: url),

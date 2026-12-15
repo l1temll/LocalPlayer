@@ -1051,6 +1051,7 @@ final class AudioPlayerManager: ObservableObject {
         guard NetworkMonitor.shared.isConnected, seed.sourceID == "soundcloud" else { return }
         let generation = queueGeneration
         let existingPairKeys = Set(queueItems.map { "\($0.track.sourceID):\($0.track.remoteID)" })
+        let existingDedupKeys = Set(queueItems.map(\.track.dedupKey))
         let streamTier = ProviderRegistry.shared.audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi)
 
         sessionAdaptTask?.cancel()
@@ -1065,7 +1066,6 @@ final class AudioPlayerManager: ObservableObject {
                     .filter { feedback[$0.id] == .disliked }
                     .map { "\($0.sourceID):\($0.remoteID)" }
             )
-            let existingDedupKeys = Set(queueItems.map(\.track.dedupKey))
             let seedScript = RecommendationEngine.shared.detectScript(for: seed)
 
             var seenDedup = existingDedupKeys
