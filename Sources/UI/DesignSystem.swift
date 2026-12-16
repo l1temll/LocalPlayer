@@ -49,30 +49,18 @@ struct AppAmbientBackdrop: View {
                 endPoint: .bottom
             )
 
-            // Primary upper-right violet-indigo light near the vinyl, keeping left edge near-black
+            // Single focused upper-right violet-indigo light near the vinyl, keeping left side and bottom near-black
             RadialGradient(
                 stops: [
-                    .init(color: LplayPalette.primaryPurple.opacity(0.36 * intensity), location: 0.0),
-                    .init(color: LplayPalette.deepPurple.opacity(0.22 * intensity), location: 0.30),
-                    .init(color: LplayPalette.indigo.opacity(0.10 * intensity), location: 0.58),
-                    .init(color: LplayPalette.indigo.opacity(0.025 * intensity), location: 0.82),
+                    .init(color: LplayPalette.primaryPurple.opacity(0.38 * intensity), location: 0.0),
+                    .init(color: LplayPalette.deepPurple.opacity(0.24 * intensity), location: 0.28),
+                    .init(color: LplayPalette.indigo.opacity(0.11 * intensity), location: 0.54),
+                    .init(color: LplayPalette.indigo.opacity(0.03 * intensity), location: 0.78),
                     .init(color: .clear, location: 1.0)
                 ],
-                center: UnitPoint(x: 0.88, y: 0.14),
+                center: UnitPoint(x: 0.94, y: 0.14),
                 startRadius: 0,
-                endRadius: 270
-            )
-
-            // Soft lower-right indigo veil echoing the diagonal ambient sweep in the reference
-            RadialGradient(
-                stops: [
-                    .init(color: LplayPalette.deepPurple.opacity(0.12 * intensity), location: 0.0),
-                    .init(color: LplayPalette.indigo.opacity(0.055 * intensity), location: 0.45),
-                    .init(color: .clear, location: 1.0)
-                ],
-                center: UnitPoint(x: 0.78, y: 0.38),
-                startRadius: 0,
-                endRadius: 230
+                endRadius: 280
             )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

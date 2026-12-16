@@ -47,10 +47,14 @@ struct HomeView: View {
                             emptyOnboardingCard
                                 .padding(.horizontal, 16)
                         }
+
+                        // Extra clearance above native iOS 26+ .tabViewBottomAccessory & TabBar
+                        Color.clear
+                            .frame(height: bottomScrollClearance > 0 ? 12 : (player.currentTrack != nil ? 76 : 24))
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.top, 6)
-                    .padding(.bottom, 16)
+                    .padding(.bottom, 8)
                 }
                 .contentMargins(.bottom, bottomScrollClearance > 0 ? bottomScrollClearance : nil, for: .scrollContent)
             }
@@ -292,13 +296,13 @@ struct HomeView: View {
             .padding(.top, 10)
         }
         .padding(.horizontal, 16)
-        .padding(.top, 6)
-        .padding(.bottom, 6)
+        .padding(.top, 8)
+        .padding(.bottom, 26)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(alignment: .topTrailing) {
-            VinylDiscView(shouldAnimate: shouldAnimateHeroVinyl, size: 206)
-                // 206pt disc centered 35pt inside right edge -> full label visible, ends right above Recently Played
-                .offset(x: 68, y: -36)
+            VinylDiscView(shouldAnimate: shouldAnimateHeroVinyl, size: 266)
+                // 266pt disc with center just past right edge -> large glossy vinyl arc, clear of text/buttons & next section
+                .offset(x: 138, y: -48)
                 .allowsHitTesting(false)
         }
         .zIndex(1)
@@ -371,10 +375,17 @@ struct HomeView: View {
                 }
                 .padding(.horizontal, 16)
             }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 5).onChanged { v in
+                    if abs(v.translation.width) > abs(v.translation.height) {
+                        container.suppressTabSwipeBriefly()
+                    }
+                }
+            )
         }
     }
 
-    // MARK: - Favorite Artists (Compact 72x72 Borderless Circles)
+    // MARK: - Favorite Artists (Compact 74x74 Borderless Circles)
 
     private var favoriteArtistsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -397,22 +408,29 @@ struct HomeView: View {
                     ForEach(container.favoriteArtists) { artist in
                         NavigationLink(value: AppNavRoute.artistDetail(artist)) {
                             VStack(spacing: 6) {
-                                ArtistAvatarView(group: artist, size: 72, showVerifiedBadge: false, showBorder: false)
+                                ArtistAvatarView(group: artist, size: 74, showVerifiedBadge: false, showBorder: false)
                                 Text(artist.name)
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(LplayPalette.primaryText)
                                     .multilineTextAlignment(.center)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
-                                    .frame(width: 76, alignment: .center)
+                                    .frame(width: 78, alignment: .center)
                             }
-                            .frame(width: 76)
+                            .frame(width: 78)
                         }
                         .buttonStyle(.pressScale)
                     }
                 }
                 .padding(.horizontal, 16)
             }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 5).onChanged { v in
+                    if abs(v.translation.width) > abs(v.translation.height) {
+                        container.suppressTabSwipeBriefly()
+                    }
+                }
+            )
         }
     }
 
@@ -462,6 +480,13 @@ struct HomeView: View {
                 }
                 .padding(.horizontal, 16)
             }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 5).onChanged { v in
+                    if abs(v.translation.width) > abs(v.translation.height) {
+                        container.suppressTabSwipeBriefly()
+                    }
+                }
+            )
         }
     }
 
@@ -621,7 +646,7 @@ struct HomeView: View {
     }
 }
 
-// MARK: - Glossy Partially-Clipped Vinyl Disc + Subtle Static Spectrum Arc
+// MARK: - Glossy Half-Clipped Vinyl Disc (266pt, Center Past Right Edge, Crisp Grooves & Specular Glint)
 
 private struct VinylDiscView: View {
     let shouldAnimate: Bool
@@ -629,28 +654,26 @@ private struct VinylDiscView: View {
 
     @State private var isSpinning = false
 
-    private let spectrumHeights: [CGFloat] = [9, 14, 22, 30, 38, 28, 20, 13, 9]
-
     var body: some View {
         let labelSize = size * 0.25
         let holeSize = max(7, size * 0.042)
 
         ZStack {
-            // Soft focused purple halo right behind the vinyl
+            // Soft focused violet reflection behind the vinyl interacting with upper-right ambient light
             Circle()
                 .fill(
                     RadialGradient(
                         stops: [
-                            .init(color: LplayPalette.primaryPurple.opacity(0.24), location: 0.0),
-                            .init(color: LplayPalette.deepPurple.opacity(0.10), location: 0.52),
+                            .init(color: LplayPalette.primaryPurple.opacity(0.28), location: 0.0),
+                            .init(color: LplayPalette.deepPurple.opacity(0.14), location: 0.50),
                             .init(color: .clear, location: 1.0)
                         ],
                         center: .center,
-                        startRadius: size * 0.15,
+                        startRadius: size * 0.16,
                         endRadius: size * 0.62
                     )
                 )
-                .frame(width: size * 1.24, height: size * 1.24)
+                .frame(width: size * 1.22, height: size * 1.22)
                 .allowsHitTesting(false)
 
             // Rotating vinyl disc body (grooves + dark center label)
@@ -673,12 +696,12 @@ private struct VinylDiscView: View {
                     .frame(width: size, height: size)
 
                 // Detailed concentric vinyl grooves
-                ForEach(0..<20, id: \.self) { idx in
-                    let fraction = 0.30 + CGFloat(idx) * 0.034
+                ForEach(0..<22, id: \.self) { idx in
+                    let fraction = 0.29 + CGFloat(idx) * 0.031
                     Circle()
                         .stroke(
-                            idx % 3 == 0 ? Color.white.opacity(0.11) : Color.white.opacity(0.048),
-                            lineWidth: idx % 4 == 0 ? 0.8 : 0.5
+                            idx % 3 == 0 ? Color.white.opacity(0.12) : Color.white.opacity(0.052),
+                            lineWidth: idx % 4 == 0 ? 0.85 : 0.5
                         )
                         .frame(width: size * fraction, height: size * fraction)
                 }
@@ -771,34 +794,13 @@ private struct VinylDiscView: View {
             Circle()
                 .stroke(
                     LinearGradient(
-                        colors: [Color.white.opacity(0.22), LplayPalette.primaryPurple.opacity(0.18), Color.white.opacity(0.05)],
+                        colors: [Color.white.opacity(0.24), LplayPalette.primaryPurple.opacity(0.20), Color.white.opacity(0.05)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 0.7
+                    lineWidth: 0.75
                 )
                 .frame(width: size, height: size)
-
-            // Subtle static spectrum bars along the lower-left arc of the vinyl (matching reference motif)
-            HStack(alignment: .center, spacing: 4) {
-                ForEach(Array(spectrumHeights.enumerated()), id: \.offset) { idx, barH in
-                    Capsule()
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    LplayPalette.primaryPurple.opacity(0.85),
-                                    LplayPalette.indigo.opacity(0.65)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                        .frame(width: 3, height: barH)
-                        .opacity(idx == 4 ? 0.90 : 0.72)
-                }
-            }
-            .offset(x: -size * 0.24, y: size * 0.20)
-            .allowsHitTesting(false)
         }
         .frame(width: size, height: size)
         .onAppear { syncSpin(shouldAnimate) }

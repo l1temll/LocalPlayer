@@ -143,12 +143,15 @@ struct LibraryView: View {
                         if theme.config.showRecentlyAddedGrid && !container.tracks.isEmpty {
                             recentlyAddedSection
                         }
+
+                        Color.clear
+                            .frame(height: bottomScrollClearance > 0 ? 12 : (player.currentTrack != nil ? 76 : 24))
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
-                    .padding(.bottom, 16)
+                    .padding(.bottom, 8)
                 }
-                .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
+                .contentMargins(.bottom, bottomScrollClearance > 0 ? bottomScrollClearance : nil, for: .scrollContent)
             }
             .toolbar(.hidden, for: .navigationBar)
             .withAppNavDestinations()

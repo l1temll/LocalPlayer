@@ -174,7 +174,7 @@ struct DownloadsView: View {
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
-                .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
+                .contentMargins(.bottom, bottomScrollClearance > 0 ? bottomScrollClearance : 76, for: .scrollContent)
             }
             .navigationTitle("Загрузки")
             .navigationBarTitleDisplayMode(.inline)

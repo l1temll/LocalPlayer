@@ -53,7 +53,7 @@ struct NowPlayingView: View {
     var body: some View {
         GeometryReader { geo in
             let hPad: CGFloat = 24
-            let artworkSize = max(190, min(geo.size.width - 116, geo.size.height * 0.34))
+            let artworkSize = max(210, min(geo.size.width - (hPad * 2) - 24, geo.size.height * 0.38))
 
             Group {
                 if let track = player.currentTrack {
@@ -256,11 +256,18 @@ struct NowPlayingView: View {
     }
 
     private func offlineAndQualityLabel(for track: Track) -> String {
-        let offlineStatus = track.isAvailableOffline ? "Офлайн" : "Поток"
-        if cfg.showQualityBadge, !player.playbackBadge.isEmpty {
-            return "\(offlineStatus) • \(player.playbackBadge)"
+        let badge = player.playbackBadge.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cfg.showQualityBadge, !badge.isEmpty {
+            if badge.hasPrefix("Офлайн") || badge.hasPrefix("Поток") {
+                if badge == "Офлайн", !track.format.isEmpty {
+                    return "Офлайн • \(track.format.uppercased())"
+                }
+                return badge
+            }
+            let prefix = track.isAvailableOffline ? "Офлайн" : "Поток"
+            return "\(prefix) • \(badge)"
         }
-        return offlineStatus
+        return track.isAvailableOffline ? "Офлайн" : "Поток"
     }
 
     // MARK: - 2. Artwork Stage (Clean Rounded Cover, No Constant Blur/Pulse)
@@ -287,43 +294,68 @@ struct NowPlayingView: View {
             let cornerRadius = cfg.artworkPresentation == .vinylDisc
                 ? artworkSize * 0.5
                 : min(max(CGFloat(cfg.nowPlayingArtworkRadius), 16), 22)
+            let haloPrimary = activeGlowColors.first ?? LplayPalette.primaryPurple
+            let haloSecondary = activeGlowColors.count > 1 ? activeGlowColors[1] : haloPrimary.opacity(0.6)
 
-            artworkContent(for: track, size: artworkSize, cornerRadius: cornerRadius)
-                .frame(width: artworkSize, height: artworkSize)
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .stroke(Color.white.opacity(0.08), lineWidth: 0.5)
-                )
-                .scaleEffect(shouldShrink ? 0.90 : 1.0)
-                .shadow(
-                    color: .black.opacity(shouldShrink ? 0.24 : 0.42),
-                    radius: shouldShrink ? 10 : 18,
-                    y: shouldShrink ? 5 : 9
-                )
-                .animation(.spring(response: 0.38, dampingFraction: 0.80), value: player.isPlaying)
-                .offset(x: artworkDragX)
-                .overlay(
-                    HorizontalArtworkSwipeInstaller(
-                        onChanged: { dx in
-                            artworkDragX = dx * 0.45
-                        },
-                        onEnded: { dx, vx in
-                            if dx < -55 || vx < -420 {
-                                withAnimation(theme.springAnimation) { artworkDragX = 0 }
-                                player.nextTrack(userInitiated: true)
-                            } else if dx > 55 || vx > 420 {
-                                withAnimation(theme.springAnimation) { artworkDragX = 0 }
-                                player.previousTrack()
-                            } else {
+            ZStack {
+                if cfg.nowPlayingBackground != .pureOLED {
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                stops: [
+                                    .init(color: haloPrimary.opacity(0.46), location: 0.0),
+                                    .init(color: haloSecondary.opacity(0.22), location: 0.52),
+                                    .init(color: .clear, location: 1.0)
+                                ],
+                                center: .center,
+                                startRadius: artworkSize * 0.22,
+                                endRadius: artworkSize * 0.76
+                            )
+                        )
+                        .frame(width: artworkSize * 1.52, height: artworkSize * 1.52)
+                        .opacity(shouldShrink ? 0.55 : 1.0)
+                        .animation(.easeInOut(duration: 0.50), value: track.id)
+                        .allowsHitTesting(false)
+                }
+
+                artworkContent(for: track, size: artworkSize, cornerRadius: cornerRadius)
+                    .frame(width: artworkSize, height: artworkSize)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .stroke(Color.white.opacity(0.09), lineWidth: 0.5)
+                    )
+                    .scaleEffect(shouldShrink ? 0.90 : 1.0)
+                    .shadow(
+                        color: .black.opacity(shouldShrink ? 0.26 : 0.46),
+                        radius: shouldShrink ? 10 : 20,
+                        y: shouldShrink ? 5 : 10
+                    )
+                    .animation(.spring(response: 0.38, dampingFraction: 0.80), value: player.isPlaying)
+                    .offset(x: artworkDragX)
+                    .overlay(
+                        HorizontalArtworkSwipeInstaller(
+                            onChanged: { dx in
+                                artworkDragX = dx * 0.45
+                            },
+                            onEnded: { dx, vx in
+                                if dx < -55 || vx < -420 {
+                                    withAnimation(theme.springAnimation) { artworkDragX = 0 }
+                                    player.nextTrack(userInitiated: true)
+                                } else if dx > 55 || vx > 420 {
+                                    withAnimation(theme.springAnimation) { artworkDragX = 0 }
+                                    player.previousTrack()
+                                } else {
+                                    withAnimation(theme.springAnimation) { artworkDragX = 0 }
+                                }
+                            },
+                            onCancelled: {
                                 withAnimation(theme.springAnimation) { artworkDragX = 0 }
                             }
-                        },
-                        onCancelled: {
-                            withAnimation(theme.springAnimation) { artworkDragX = 0 }
-                        }
+                        )
                     )
-                )
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            }
+            .frame(width: artworkSize, height: artworkSize)
+            .transition(.opacity.combined(with: .scale(scale: 0.96)))
         }
     }
 
@@ -709,24 +741,37 @@ private struct NowPlayingBackdropView: View {
                 )
 
             case .dynamicCoverMesh, .pulsingEqualizer, .accentGlow:
-                // Soft static cover-color atmosphere fading smoothly into #05050A (no harsh square halo)
+                // Expressive static cover-color halo behind artwork fading smoothly into #05050A
                 RadialGradient(
                     stops: [
-                        .init(color: primary.opacity(0.24), location: 0.0),
-                        .init(color: secondary.opacity(0.13), location: 0.44),
-                        .init(color: tertiary.opacity(0.045), location: 0.74),
+                        .init(color: primary.opacity(0.54), location: 0.0),
+                        .init(color: primary.opacity(0.36), location: 0.26),
+                        .init(color: secondary.opacity(0.22), location: 0.52),
+                        .init(color: tertiary.opacity(0.08), location: 0.78),
                         .init(color: .clear, location: 1.0)
                     ],
-                    center: UnitPoint(x: 0.5, y: 0.31),
-                    startRadius: 28,
+                    center: UnitPoint(x: 0.5, y: 0.32),
+                    startRadius: 20,
                     endRadius: 360
+                )
+
+                // Soft asymmetric secondary color depth behind the cover
+                RadialGradient(
+                    stops: [
+                        .init(color: secondary.opacity(0.24), location: 0.0),
+                        .init(color: tertiary.opacity(0.09), location: 0.48),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    center: UnitPoint(x: 0.36, y: 0.24),
+                    startRadius: 10,
+                    endRadius: 280
                 )
 
                 // Subtle lower ambient reflection under transport controls
                 RadialGradient(
                     stops: [
-                        .init(color: secondary.opacity(0.09), location: 0.0),
-                        .init(color: tertiary.opacity(0.035), location: 0.55),
+                        .init(color: secondary.opacity(0.16), location: 0.0),
+                        .init(color: tertiary.opacity(0.06), location: 0.55),
                         .init(color: .clear, location: 1.0)
                     ],
                     center: UnitPoint(x: 0.5, y: 0.80),

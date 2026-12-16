@@ -282,8 +282,11 @@ struct SearchView: View {
             .padding(.horizontal, 16)
             .padding(.top, 6)
             .padding(.bottom, 12)
+
+            Color.clear
+                .frame(height: bottomScrollClearance > 0 ? 12 : (player.currentTrack != nil ? 76 : 24))
         }
-        .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
+        .contentMargins(.bottom, bottomScrollClearance > 0 ? bottomScrollClearance : nil, for: .scrollContent)
     }
 
     private func browseCard(title: String, subtitle: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
@@ -359,7 +362,7 @@ struct SearchView: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
+        .contentMargins(.bottom, bottomScrollClearance > 0 ? bottomScrollClearance : 76, for: .scrollContent)
     }
 
     private var remoteResultsList: some View {
@@ -479,7 +482,7 @@ struct SearchView: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
+        .contentMargins(.bottom, bottomScrollClearance > 0 ? bottomScrollClearance : 76, for: .scrollContent)
     }
 
     @ViewBuilder

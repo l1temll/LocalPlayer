@@ -142,7 +142,9 @@ struct SettingsView: View {
                                             .foregroundStyle(LplayPalette.primaryPurple)
                                             .monospacedDigit()
                                     }
-                                    CrossfadeSlider(value: $player.crossfadeSeconds, range: 1...10)
+                                    CrossfadeSlider(value: $player.crossfadeSeconds, range: 1...10) {
+                                        container.suppressTabSwipeBriefly(duration: 0.6)
+                                    }
                                 }
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 12)
@@ -589,12 +591,17 @@ struct SettingsView: View {
                             settingsDivider
                             settingsLabeledRow("Bundle ID", value: bundleID)
                         }
+
+                        if !isPresentedAsSheet {
+                            Color.clear
+                                .frame(height: bottomScrollClearance > 0 ? 12 : (player.currentTrack != nil ? 76 : 24))
+                        }
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 12)
-                    .padding(.bottom, 20)
+                    .padding(.bottom, 12)
                 }
-                .contentMargins(.bottom, isPresentedAsSheet ? 20 : bottomScrollClearance, for: .scrollContent)
+                .contentMargins(.bottom, isPresentedAsSheet ? 20 : (bottomScrollClearance > 0 ? bottomScrollClearance : nil), for: .scrollContent)
             }
             .navigationTitle("Настройки")
             .navigationBarTitleDisplayMode(.inline)
@@ -811,6 +818,7 @@ struct SettingsView: View {
 private struct CrossfadeSlider: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
+    var onDragBegan: (() -> Void)? = nil
 
     var body: some View {
         let span = max(range.upperBound - range.lowerBound, 1)
@@ -845,6 +853,7 @@ private struct CrossfadeSlider: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { drag in
+                        onDragBegan?()
                         let ratio = min(max((drag.location.x - knobSize * 0.5) / trackWidth, 0), 1)
                         let stepped = (range.lowerBound + ratio * span).rounded()
                         value = min(max(stepped, range.lowerBound), range.upperBound)

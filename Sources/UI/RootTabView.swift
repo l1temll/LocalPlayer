@@ -127,6 +127,7 @@ struct RootTabView: View {
     @StateObject private var navRouter = AppNavigationRouter()
     @State private var tabPaths: [AppTabID: NavigationPath] = [:]
     @State private var visitedTabs: Set<AppTabID> = [.listen]
+    @State private var tabSwipeOffsetX: CGFloat = 0
 
     private var pendingDownloadsCount: Int {
         container.pendingDownloadsCount
@@ -149,6 +150,17 @@ struct RootTabView: View {
 
     private var activePathCount: Int {
         (tabPaths[container.selectedTab] ?? NavigationPath()).count
+    }
+
+    private var canSwipeTabs: Bool {
+        theme.config.tabSwipeEnabled
+            && activePathCount == 0
+            && !container.isShowingPushedDetail
+            && !container.isShowingNowPlaying
+            && !container.isShowingCustomization
+            && !container.isShowingImportSheet
+            && container.inspectingTrack == nil
+            && container.addToPlaylistTrack == nil
     }
 
     var body: some View {
@@ -214,6 +226,7 @@ struct RootTabView: View {
                 ForEach(tabs) { tab in
                     Tab(tab.rawValue, systemImage: tab.systemImage, value: tab) {
                         tabDestination(for: tab)
+                            .offset(x: container.selectedTab == tab ? tabSwipeOffsetX : 0)
                     }
                     .badge(tab == .downloads ? pendingDownloadsCount : 0)
                 }
@@ -224,6 +237,7 @@ struct RootTabView: View {
                 }
             }
             .environment(\.bottomScrollClearance, 0)
+            .background(tabSwipeInstaller(tabs: tabs))
 
             if let toast = container.toastMessage {
                 toastPill(toast)
@@ -255,7 +269,10 @@ struct RootTabView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .offset(x: tabSwipeOffsetX)
+            .clipped()
             .environment(\.bottomScrollClearance, legacyBottomScrollClearance)
+            .background(tabSwipeInstaller(tabs: tabs))
 
             VStack(spacing: isFloatingBar ? 8 : 0) {
                 if hasCurrentTrack {
@@ -425,5 +442,270 @@ struct RootTabView: View {
         .lplayGlassCapsule()
         .shadow(color: .black.opacity(0.42), radius: 14, y: 5)
         .padding(.horizontal, 12)
+    }
+
+    private func tabSwipeInstaller(tabs: [AppTabID]) -> some View {
+        TabSwipeGestureInstaller(
+            isEnabled: canSwipeTabs,
+            hasCurrentTrack: hasCurrentTrack,
+            container: container,
+            onChanged: { dx in
+                let currentIdx = tabs.firstIndex(of: container.selectedTab) ?? 0
+                let pushingLeft = (currentIdx == 0 && dx > 0)
+                let pushingRight = (currentIdx >= tabs.count - 1 && dx < 0)
+                tabSwipeOffsetX = (pushingLeft || pushingRight) ? dx * 0.14 : max(min(dx * 0.34, 120), -120)
+            },
+            onEnded: { dx, vx in
+                let currentIdx = tabs.firstIndex(of: container.selectedTab) ?? 0
+                let shouldAdvance = abs(dx) > 60 || abs(vx) > 340
+                let step = dx < 0 ? 1 : -1
+                let targetIdx = currentIdx + step
+
+                if shouldAdvance && tabs.indices.contains(targetIdx) {
+                    let targetTab = tabs[targetIdx]
+                    visitedTabs.insert(targetTab)
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                        tabSwipeOffsetX = 0
+                        container.selectedTab = targetTab
+                    }
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        tabSwipeOffsetX = 0
+                    }
+                }
+            },
+            onCancelled: {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    tabSwipeOffsetX = 0
+                }
+            }
+        )
+    }
+}
+
+// MARK: - Conflict-Free UIPanGestureRecognizer Tab Swipe Installer
+
+private struct TabSwipeGestureInstaller: UIViewRepresentable {
+    let isEnabled: Bool
+    let hasCurrentTrack: Bool
+    let container: AppContainer
+    let onChanged: (CGFloat) -> Void
+    let onEnded: (CGFloat, CGFloat) -> Void
+    let onCancelled: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            isEnabled: isEnabled,
+            hasCurrentTrack: hasCurrentTrack,
+            container: container,
+            onChanged: onChanged,
+            onEnded: onEnded,
+            onCancelled: onCancelled
+        )
+    }
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateUIView(_ uiView: AnchorView, context: Context) {
+        context.coordinator.isEnabled = isEnabled
+        context.coordinator.hasCurrentTrack = hasCurrentTrack
+        context.coordinator.container = container
+        context.coordinator.onChanged = onChanged
+        context.coordinator.onEnded = onEnded
+        context.coordinator.onCancelled = onCancelled
+        uiView.coordinator = context.coordinator
+        uiView.attachGestureIfNeeded()
+    }
+
+    static func dismantleUIView(_ uiView: AnchorView, coordinator: Coordinator) {
+        uiView.detachGesture()
+    }
+
+    final class AnchorView: UIView {
+        weak var coordinator: Coordinator?
+        private weak var attachedHostView: UIView?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                attachGestureIfNeeded()
+            } else {
+                detachGesture()
+            }
+        }
+
+        func attachGestureIfNeeded() {
+            guard let coordinator else { return }
+            guard let host = resolveTargetHostView() else { return }
+            if attachedHostView === host, coordinator.panRecognizer.view === host {
+                return
+            }
+            detachGesture()
+            coordinator.anchorView = self
+            host.addGestureRecognizer(coordinator.panRecognizer)
+            attachedHostView = host
+        }
+
+        private func resolveTargetHostView() -> UIView? {
+            let minWidth = max((window?.bounds.width ?? 320) * 0.9, 200)
+            let minHeight = max((window?.bounds.height ?? 480) * 0.6, 200)
+            var candidate = superview
+            while let current = candidate {
+                if current is UIWindow { break }
+                if current.bounds.width >= minWidth && current.bounds.height >= minHeight {
+                    return current
+                }
+                candidate = current.superview
+            }
+            return superview
+        }
+
+        func detachGesture() {
+            if let host = attachedHostView, let pan = coordinator?.panRecognizer, pan.view === host {
+                host.removeGestureRecognizer(pan)
+            }
+            attachedHostView = nil
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var isEnabled: Bool
+        var hasCurrentTrack: Bool
+        var container: AppContainer
+        var onChanged: (CGFloat) -> Void
+        var onEnded: (CGFloat, CGFloat) -> Void
+        var onCancelled: () -> Void
+        weak var anchorView: UIView?
+
+        lazy var panRecognizer: UIPanGestureRecognizer = {
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            pan.cancelsTouchesInView = false
+            pan.delaysTouchesBegan = false
+            pan.delaysTouchesEnded = false
+            pan.delegate = self
+            return pan
+        }()
+
+        init(
+            isEnabled: Bool,
+            hasCurrentTrack: Bool,
+            container: AppContainer,
+            onChanged: @escaping (CGFloat) -> Void,
+            onEnded: @escaping (CGFloat, CGFloat) -> Void,
+            onCancelled: @escaping () -> Void
+        ) {
+            self.isEnabled = isEnabled
+            self.hasCurrentTrack = hasCurrentTrack
+            self.container = container
+            self.onChanged = onChanged
+            self.onEnded = onEnded
+            self.onCancelled = onCancelled
+            super.init()
+        }
+
+        @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
+            guard let view = pan.view else { return }
+            let translation = pan.translation(in: view)
+            let velocity = pan.velocity(in: view)
+
+            switch pan.state {
+            case .changed:
+                onChanged(translation.x)
+            case .ended:
+                onEnded(translation.x, velocity.x)
+            case .cancelled, .failed:
+                onCancelled()
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let hostView = pan.view else { return false }
+
+            guard isEnabled, Date() >= container.suppressTabSwipeUntil else {
+                return false
+            }
+
+            let referenceView = anchorView ?? hostView
+            let location = pan.location(in: referenceView)
+            guard location.x >= 28 else { return false }
+
+            let bottomExclusion: CGFloat = (hasCurrentTrack ? 150 : 88) + referenceView.safeAreaInsets.bottom
+            guard location.y < referenceView.bounds.height - bottomExclusion else {
+                return false
+            }
+
+            let velocity = pan.velocity(in: hostView)
+            guard abs(velocity.x) > abs(velocity.y) * 1.85, abs(velocity.x) > 20 else {
+                return false
+            }
+
+            let hitRoot = referenceView.window ?? hostView
+            let hitPoint = pan.location(in: hitRoot)
+            if let hitView = hitRoot.hitTest(hitPoint, with: nil) {
+                var current: UIView? = hitView
+                while let view = current {
+                    if view is UISlider || view is UITextField || view is UITextView || view is UISwitch {
+                        return false
+                    }
+                    let typeName = String(describing: type(of: view))
+                    if typeName.contains("SwipeAction") {
+                        return false
+                    }
+                    if let scrollView = view as? UIScrollView, scrollView.isScrollEnabled {
+                        let isHorizontal = scrollView.contentSize.width > scrollView.bounds.width + 1
+                            || (scrollView.alwaysBounceHorizontal && !scrollView.alwaysBounceVertical)
+                        if isHorizontal {
+                            return false
+                        }
+                        if hasOpenSwipeAction(in: scrollView, depth: 0) {
+                            return false
+                        }
+                    }
+                    if view === hitRoot { break }
+                    current = view.superview
+                }
+            }
+
+            return true
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            if otherGestureRecognizer.view is UISlider { return false }
+            let otherName = String(describing: type(of: otherGestureRecognizer))
+            if otherName.contains("SwipeAction") { return false }
+            return false
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            if otherGestureRecognizer.view is UISlider { return true }
+            let otherName = String(describing: type(of: otherGestureRecognizer))
+            if otherName.contains("SwipeAction") { return true }
+            return false
+        }
+
+        private func hasOpenSwipeAction(in view: UIView, depth: Int) -> Bool {
+            guard depth <= 4 else { return false }
+            for subview in view.subviews {
+                guard !subview.isHidden, subview.alpha > 0.01, subview.bounds.width > 1 else { continue }
+                let typeName = String(describing: type(of: subview))
+                if typeName.contains("SwipeAction") {
+                    return true
+                }
+                if hasOpenSwipeAction(in: subview, depth: depth + 1) {
+                    return true
+                }
+            }
+            return false
+        }
     }
 }
