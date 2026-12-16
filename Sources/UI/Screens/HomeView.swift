@@ -3,7 +3,6 @@ import UniformTypeIdentifiers
 
 struct HomeView: View {
     @Environment(\.bottomScrollClearance) private var bottomScrollClearance
-    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var network: NetworkMonitor
@@ -16,7 +15,6 @@ struct HomeView: View {
     @State private var showFolderImporter = false
     @State private var showSettingsSheet = false
     @State private var moreDiscovery: Bool = AudioPlayerManager.shared.waveMoreDiscovery
-    @State private var isHomeVisible = true
 
     private var audioOnlyTypes: [UTType] {
         var types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff, .mpeg4Movie]
@@ -50,7 +48,7 @@ struct HomeView: View {
 
                         // Extra clearance above native iOS 26+ .tabViewBottomAccessory & TabBar
                         Color.clear
-                            .frame(height: bottomScrollClearance > 0 ? 12 : (player.currentTrack != nil ? 76 : 24))
+                            .frame(height: bottomScrollClearance > 0 ? 12 : (player.currentTrack != nil ? 96 : 28))
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.top, 4)
@@ -61,8 +59,6 @@ struct HomeView: View {
             .clipped()
             .toolbar(.hidden, for: .navigationBar)
             .withAppNavDestinations()
-            .onAppear { isHomeVisible = true }
-            .onDisappear { isHomeVisible = false }
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsView(isPresentedAsSheet: true)
                     .environmentObject(container)
@@ -218,18 +214,10 @@ struct HomeView: View {
         .lplayCalmSurface(cornerRadius: 12)
     }
 
-    // MARK: - Open Hero "Моя волна" (Matching Reference 1:1)
+    // MARK: - Open Hero "Моя волна" (Abstract Glowing Sound Wave, No Vinyl)
 
     private var isMyWavePlaying: Bool {
         player.activeWaveMode == .myWave && player.isPlaying
-    }
-
-    private var shouldAnimateHeroVinyl: Bool {
-        player.isPlaying
-            && isHomeVisible
-            && container.selectedTab == .listen
-            && !container.isShowingNowPlaying
-            && scenePhase == .active
     }
 
     private var openWaveHero: some View {
@@ -240,7 +228,7 @@ struct HomeView: View {
                 .foregroundStyle(LplayPalette.secondaryText)
 
             Text("Моя волна")
-                .font(.system(size: 31, weight: .bold))
+                .font(.system(size: 32, weight: .bold))
                 .tracking(-0.5)
                 .foregroundStyle(LplayPalette.primaryText)
 
@@ -250,7 +238,7 @@ struct HomeView: View {
                 .foregroundStyle(LplayPalette.secondaryText)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 192, alignment: .leading)
+                .frame(maxWidth: 204, alignment: .leading)
 
             HStack(spacing: 10) {
                 Button {
@@ -261,41 +249,16 @@ struct HomeView: View {
                         container.startWave(mode: .myWave, moreDiscovery: moreDiscovery)
                     }
                 } label: {
-                    HStack(spacing: 7) {
+                    HStack(spacing: 6) {
                         Image(systemName: isMyWavePlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 13, weight: .bold))
+                            .font(.system(size: 12, weight: .bold))
                         Text(isMyWavePlaying ? "Пауза" : "Слушать")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: 14, weight: .semibold))
                     }
-                    .foregroundStyle(LplayPalette.primaryText)
-                    .padding(.horizontal, 26)
-                    .frame(height: 44)
-                    .background(
-                        LinearGradient(
-                            colors: [
-                                Color(red: 0.22, green: 0.18, blue: 0.34).opacity(isMyWavePlaying ? 0.95 : 0.78),
-                                Color(red: 0.10, green: 0.09, blue: 0.18).opacity(0.92)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        in: Capsule()
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(0.28),
-                                        LplayPalette.primaryPurple.opacity(isMyWavePlaying ? 0.55 : 0.22),
-                                        Color.white.opacity(0.05)
-                                    ],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                lineWidth: 0.65
-                            )
-                    )
+                    .foregroundStyle(LplayPalette.background)
+                    .padding(.horizontal, 20)
+                    .frame(height: 40)
+                    .background(LplayPalette.primaryText, in: Capsule())
                 }
                 .buttonStyle(.pressScale)
 
@@ -305,43 +268,41 @@ struct HomeView: View {
                     player.waveMoreDiscovery = moreDiscovery
                     container.startWave(mode: .myWave, moreDiscovery: moreDiscovery)
                 } label: {
-                    Image(systemName: "arrow.right")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(moreDiscovery ? LplayPalette.primaryPurple : LplayPalette.primaryText)
-                        .frame(width: 44, height: 44)
-                        .lplayGlassCircle(
-                            tint: moreDiscovery ? LplayPalette.primaryPurple.opacity(0.24) : LplayPalette.iconGlassFill,
+                    Text("Больше нового")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(LplayPalette.primaryText)
+                        .lineLimit(1)
+                        .padding(.horizontal, 18)
+                        .frame(height: 40)
+                        .lplayGlassCapsule(
+                            tint: moreDiscovery ? LplayPalette.primaryPurple.opacity(0.28) : LplayPalette.iconGlassFill,
                             interactive: true
                         )
                 }
-                .accessibilityLabel("Больше нового")
                 .buttonStyle(.pressScale)
             }
             .padding(.top, 12)
         }
         .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 22)
+        .padding(.top, 10)
+        .padding(.bottom, 18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(alignment: .topTrailing) {
-            VinylDiscView(shouldAnimate: shouldAnimateHeroVinyl, size: 256)
-                // 256pt vinyl with center ~36pt inside right edge -> purple label & waveform arc clearly visible, clear of buttons
-                .offset(x: 92, y: -24)
+        .background {
+            AbstractSoundWaveHeroView()
                 .allowsHitTesting(false)
         }
         .zIndex(1)
     }
 
-    // MARK: - Recently Played (112x136 Glass Cards with Title & Artist Inside Bottom Scrim)
+    // MARK: - Recently Played (114x114 Square Covers + Clean Title & Artist Below)
 
     private var recentlyPlayedSection: some View {
-        let cardWidth: CGFloat = 112
-        let cardHeight: CGFloat = 136
+        let cardSize: CGFloat = 114
         return VStack(alignment: .leading, spacing: 10) {
             NavigationLink(value: AppNavRoute.recentTracks) {
                 HStack(spacing: 5) {
                     Text("Вы недавно слушали")
-                        .font(.system(size: 18, weight: .semibold))
+                        .font(.system(size: 18.5, weight: .semibold))
                         .foregroundStyle(LplayPalette.primaryText)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 12.5, weight: .semibold))
@@ -353,51 +314,31 @@ struct HomeView: View {
             .buttonStyle(.pressScale)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 10) {
+                LazyHStack(spacing: 11) {
                     ForEach(Array(container.recentlyPlayed.enumerated()), id: \.element.id) { idx, track in
                         Button {
                             player.playQueue(container.recentlyPlayed, startIndex: idx)
                         } label: {
-                            ZStack(alignment: .bottomLeading) {
+                            VStack(alignment: .leading, spacing: 6) {
                                 ArtworkView(
                                     track: track,
-                                    cornerRadius: 14,
-                                    size: cardWidth,
-                                    height: cardHeight,
-                                    showBorder: false
+                                    cornerRadius: 12,
+                                    size: cardSize
                                 )
-
-                                LinearGradient(
-                                    stops: [
-                                        .init(color: .clear, location: 0.35),
-                                        .init(color: Color.black.opacity(0.68), location: 0.68),
-                                        .init(color: Color(red: 0.02, green: 0.02, blue: 0.05).opacity(0.94), location: 1.0)
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-
                                 VStack(alignment: .leading, spacing: 1.5) {
                                     Text(track.displayTitle)
-                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .font(.system(size: 13.5, weight: .medium))
                                         .foregroundStyle(LplayPalette.primaryText)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
                                     Text(track.displayArtist)
-                                        .font(.system(size: 11, weight: .regular))
+                                        .font(.system(size: 12, weight: .regular))
                                         .foregroundStyle(LplayPalette.secondaryText)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
                                 }
-                                .padding(.horizontal, 9)
-                                .padding(.bottom, 8)
                             }
-                            .frame(width: cardWidth, height: cardHeight)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.11), lineWidth: 0.6)
-                            )
+                            .frame(width: cardSize, alignment: .leading)
                         }
                         .buttonStyle(.pressScale)
                         .contextMenu {
@@ -454,17 +395,17 @@ struct HomeView: View {
                 LazyHStack(spacing: 14) {
                     ForEach(container.favoriteArtists) { artist in
                         NavigationLink(value: AppNavRoute.artistDetail(artist)) {
-                            VStack(spacing: 7) {
-                                ArtistAvatarView(group: artist, size: 74, showVerifiedBadge: false, showBorder: true)
+                            VStack(spacing: 6) {
+                                ArtistAvatarView(group: artist, size: 76, showVerifiedBadge: false, showBorder: false)
                                 Text(artist.name)
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(LplayPalette.primaryText)
                                     .multilineTextAlignment(.center)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
-                                    .frame(width: 76, alignment: .center)
+                                    .frame(width: 78, alignment: .center)
                             }
-                            .frame(width: 76)
+                            .frame(width: 78)
                         }
                         .buttonStyle(.pressScale)
                     }
@@ -518,9 +459,10 @@ struct HomeView: View {
                                     .foregroundStyle(LplayPalette.secondaryText)
                                     .lineLimit(1)
                             }
-                            .padding(11)
-                            .frame(width: 152, height: 94, alignment: .leading)
-                            .lplayCalmSurface(cornerRadius: 13)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .frame(width: 152, height: 86, alignment: .leading)
+                            .lplayCalmSurface(cornerRadius: 14)
                         }
                         .buttonStyle(.pressScale)
                     }
@@ -693,192 +635,205 @@ struct HomeView: View {
     }
 }
 
-// MARK: - Glossy Vinyl Disc with Purple Label & Reference Waveform Arc
+// MARK: - Abstract Luminous Purple Sound Wave Hero (Pure SwiftUI Paths, Zero Blur, 60 FPS)
 
-private struct VinylDiscView: View {
-    let shouldAnimate: Bool
-    let size: CGFloat
-
-    @State private var isSpinning = false
-
-    private let waveformHeights: [CGFloat] = [10, 18, 28, 38, 48, 56, 44, 34, 24, 16, 10]
-
+private struct AbstractSoundWaveHeroView: View {
     var body: some View {
-        let labelSize = size * 0.34
-        let holeSize = max(7, size * 0.042)
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
 
-        ZStack {
-            // Soft focused violet reflection behind the vinyl interacting with upper-right ambient light
-            Circle()
+            ZStack {
+                // Soft localized radial violet illumination behind the right wave crests
+                RadialGradient(
+                    stops: [
+                        .init(color: LplayPalette.primaryPurple.opacity(0.32), location: 0.0),
+                        .init(color: LplayPalette.deepPurple.opacity(0.16), location: 0.48),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    center: UnitPoint(x: 0.80, y: 0.44),
+                    startRadius: 6,
+                    endRadius: max(w * 0.48, 170)
+                )
+
+                // Ribbon 1 (Lower flowing translucent veil)
+                waveRibbonPath(
+                    width: w,
+                    height: h,
+                    y0: 0.72, cp1x: 0.48, cp1y: 0.50, cp2x: 0.68, cp2y: 0.86, y1: 0.46,
+                    endCp1x: 0.88, endCp1y: 0.30, endX: 1.04, endY: 0.48
+                )
                 .fill(
-                    RadialGradient(
+                    LinearGradient(
                         stops: [
-                            .init(color: LplayPalette.primaryPurple.opacity(0.32), location: 0.0),
-                            .init(color: LplayPalette.deepPurple.opacity(0.16), location: 0.50),
+                            .init(color: LplayPalette.primaryPurple.opacity(0.24), location: 0.0),
+                            .init(color: LplayPalette.indigo.opacity(0.08), location: 0.65),
                             .init(color: .clear, location: 1.0)
                         ],
-                        center: .center,
-                        startRadius: size * 0.16,
-                        endRadius: size * 0.64
+                        startPoint: .top,
+                        endPoint: .bottom
                     )
                 )
-                .frame(width: size * 1.24, height: size * 1.24)
-                .allowsHitTesting(false)
 
-            // Rotating vinyl disc body (grooves + vibrant purple center label)
-            ZStack {
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            stops: [
-                                .init(color: Color(red: 0.018, green: 0.018, blue: 0.030), location: 0.0),
-                                .init(color: Color(red: 0.075, green: 0.072, blue: 0.115), location: 0.36),
-                                .init(color: Color(red: 0.025, green: 0.025, blue: 0.042), location: 0.65),
-                                .init(color: Color(red: 0.068, green: 0.065, blue: 0.105), location: 0.89),
-                                .init(color: Color(red: 0.024, green: 0.024, blue: 0.038), location: 1.0)
-                            ],
-                            center: .center,
-                            startRadius: 14,
-                            endRadius: size * 0.5
-                        )
-                    )
-                    .frame(width: size, height: size)
-
-                // Detailed concentric vinyl grooves
-                ForEach(0..<20, id: \.self) { idx in
-                    let fraction = 0.38 + CGFloat(idx) * 0.030
-                    Circle()
-                        .stroke(
-                            idx % 3 == 0 ? Color.white.opacity(0.13) : Color.white.opacity(0.055),
-                            lineWidth: idx % 4 == 0 ? 0.85 : 0.5
-                        )
-                        .frame(width: size * fraction, height: size * fraction)
-                }
-
-                // Subtle rotating groove sheen so spin is visibly perceptible
-                Circle()
-                    .fill(
-                        AngularGradient(
-                            stops: [
-                                .init(color: .clear, location: 0.0),
-                                .init(color: Color.white.opacity(0.05), location: 0.12),
-                                .init(color: .clear, location: 0.25),
-                                .init(color: Color.white.opacity(0.05), location: 0.62),
-                                .init(color: .clear, location: 0.75),
-                                .init(color: .clear, location: 1.0)
-                            ],
-                            center: .center
-                        )
-                    )
-                    .frame(width: size, height: size)
-
-                // Vibrant purple glossy center label matching reference
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [
-                                LplayPalette.primaryPurple.opacity(0.82),
-                                LplayPalette.deepPurple.opacity(0.92),
-                                Color(red: 0.12, green: 0.07, blue: 0.24)
-                            ],
-                            center: UnitPoint(x: 0.38, y: 0.35),
-                            startRadius: 2,
-                            endRadius: labelSize * 0.56
-                        )
-                    )
-                    .frame(width: labelSize, height: labelSize)
-                    .overlay(
-                        Circle()
-                            .stroke(LplayPalette.primaryPurple.opacity(0.55), lineWidth: 1.0)
-                            .padding(3)
-                    )
-                    .overlay(
-                        Circle()
-                            .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
-                    )
-
-                // Spindle hole
-                Circle()
-                    .fill(Color.black)
-                    .frame(width: holeSize, height: holeSize)
-                    .overlay(Circle().stroke(Color.white.opacity(0.28), lineWidth: 0.5))
-            }
-            .rotationEffect(.degrees(isSpinning ? 360 : 0))
-
-            // Stationary diagonal specular light glare across the glossy vinyl
-            Circle()
+                // Ribbon 2 (Upper glowing crest veil)
+                waveRibbonPath(
+                    width: w,
+                    height: h,
+                    y0: 0.44, cp1x: 0.44, cp1y: 0.24, cp2x: 0.62, cp2y: 0.56, y1: 0.28,
+                    endCp1x: 0.86, endCp1y: 0.14, endX: 1.04, endY: 0.32
+                )
                 .fill(
-                    AngularGradient(
+                    LinearGradient(
                         stops: [
-                            .init(color: .clear, location: 0.00),
-                            .init(color: .clear, location: 0.08),
-                            .init(color: LplayPalette.primaryPurple.opacity(0.26), location: 0.13),
-                            .init(color: Color.white.opacity(0.34), location: 0.17),
-                            .init(color: LplayPalette.primaryPurple.opacity(0.20), location: 0.21),
-                            .init(color: .clear, location: 0.28),
-                            .init(color: .clear, location: 0.56),
-                            .init(color: LplayPalette.primaryPurple.opacity(0.28), location: 0.61),
-                            .init(color: Color.white.opacity(0.36), location: 0.65),
-                            .init(color: LplayPalette.primaryPurple.opacity(0.20), location: 0.70),
-                            .init(color: .clear, location: 0.78),
-                            .init(color: .clear, location: 1.00)
+                            .init(color: Color(red: 0.65, green: 0.44, blue: 1.0).opacity(0.28), location: 0.0),
+                            .init(color: LplayPalette.deepPurple.opacity(0.10), location: 0.62),
+                            .init(color: .clear, location: 1.0)
                         ],
-                        center: .center
+                        startPoint: .top,
+                        endPoint: .bottom
                     )
                 )
-                .frame(width: size, height: size)
-                .allowsHitTesting(false)
 
-            // Crisp outer edge rim
-            Circle()
-                .stroke(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.28), LplayPalette.primaryPurple.opacity(0.24), Color.white.opacity(0.05)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
+                // Luminous Curve 1 (Primary high crest)
+                waveStrokeLayer(
+                    path: waveCurvePath(
+                        width: w,
+                        height: h,
+                        y0: 0.44, cp1x: 0.44, cp1y: 0.24, cp2x: 0.62, cp2y: 0.56, y1: 0.28,
+                        endCp1x: 0.86, endCp1y: 0.14, endX: 1.04, endY: 0.32
                     ),
-                    lineWidth: 0.8
+                    peakOpacity: 0.88
                 )
-                .frame(width: size, height: size)
 
-            // Purple waveform arc overlaid cleanly on lower-left quadrant of the vinyl (matching reference)
-            HStack(alignment: .center, spacing: 4.5) {
-                ForEach(Array(waveformHeights.enumerated()), id: \.offset) { idx, barH in
-                    Capsule()
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    Color(red: 0.76, green: 0.62, blue: 1.0).opacity(0.95),
-                                    LplayPalette.primaryPurple.opacity(0.90),
-                                    LplayPalette.deepPurple.opacity(0.75)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                        .frame(width: 3.2, height: barH)
-                        .opacity(idx == 5 ? 0.96 : 0.80)
+                // Luminous Curve 2 (Intersecting mid crest)
+                waveStrokeLayer(
+                    path: waveCurvePath(
+                        width: w,
+                        height: h,
+                        y0: 0.60, cp1x: 0.46, cp1y: 0.72, cp2x: 0.66, cp2y: 0.18, y1: 0.38,
+                        endCp1x: 0.88, endCp1y: 0.52, endX: 1.04, endY: 0.22
+                    ),
+                    peakOpacity: 0.72
+                )
+
+                // Luminous Curve 3 (Subtle lower wave line)
+                waveStrokeLayer(
+                    path: waveCurvePath(
+                        width: w,
+                        height: h,
+                        y0: 0.72, cp1x: 0.48, cp1y: 0.50, cp2x: 0.68, cp2y: 0.86, y1: 0.46,
+                        endCp1x: 0.88, endCp1y: 0.30, endX: 1.04, endY: 0.48
+                    ),
+                    peakOpacity: 0.56
+                )
+            }
+            // Soft left-side & vertical fade so wave emerges organically without any hard bounding edges
+            .mask {
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: .white.opacity(0.22), location: 0.34),
+                        .init(color: .white, location: 0.62),
+                        .init(color: .white, location: 1.0)
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .mask {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: .white, location: 0.16),
+                            .init(color: .white, location: 0.82),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
                 }
             }
-            .offset(x: -size * 0.21, y: size * 0.16)
-            .allowsHitTesting(false)
         }
-        .frame(width: size, height: size)
-        .onAppear { syncSpin(shouldAnimate) }
-        .onChange(of: shouldAnimate) { _, active in syncSpin(active) }
+        .frame(height: 224)
+        .offset(y: -14)
     }
 
-    private func syncSpin(_ active: Bool) {
-        if active {
-            isSpinning = false
-            withAnimation(.linear(duration: 14).repeatForever(autoreverses: false)) {
-                isSpinning = true
-            }
-        } else {
-            withAnimation(.easeOut(duration: 0.25)) {
-                isSpinning = false
-            }
+    @ViewBuilder
+    private func waveStrokeLayer(path: Path, peakOpacity: Double) -> some View {
+        // Soft wide glow stroke (zero offscreen blur pass)
+        path.stroke(
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0.0),
+                    .init(color: LplayPalette.primaryPurple.opacity(0.24 * peakOpacity), location: 0.42),
+                    .init(color: Color(red: 0.76, green: 0.56, blue: 1.0).opacity(0.32 * peakOpacity), location: 0.76),
+                    .init(color: LplayPalette.deepPurple.opacity(0.18 * peakOpacity), location: 1.0)
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            ),
+            style: StrokeStyle(lineWidth: 7, lineCap: .round)
+        )
+
+        // Crisp luminous core line
+        path.stroke(
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0.0),
+                    .init(color: LplayPalette.primaryPurple.opacity(0.58 * peakOpacity), location: 0.40),
+                    .init(color: Color(red: 0.88, green: 0.76, blue: 1.0).opacity(peakOpacity), location: 0.76),
+                    .init(color: LplayPalette.primaryPurple.opacity(0.60 * peakOpacity), location: 1.0)
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            ),
+            style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
+        )
+    }
+
+    private func waveCurvePath(
+        width w: CGFloat,
+        height h: CGFloat,
+        y0: CGFloat,
+        cp1x: CGFloat, cp1y: CGFloat,
+        cp2x: CGFloat, cp2y: CGFloat,
+        y1: CGFloat,
+        endCp1x: CGFloat, endCp1y: CGFloat,
+        endX: CGFloat, endY: CGFloat
+    ) -> Path {
+        Path { p in
+            p.move(to: CGPoint(x: w * 0.14, y: h * y0))
+            p.addCurve(
+                to: CGPoint(x: w * 0.74, y: h * y1),
+                control1: CGPoint(x: w * cp1x, y: h * cp1y),
+                control2: CGPoint(x: w * cp2x, y: h * cp2y)
+            )
+            p.addQuadCurve(
+                to: CGPoint(x: w * endX, y: h * endY),
+                control: CGPoint(x: w * endCp1x, y: h * endCp1y)
+            )
         }
+    }
+
+    private func waveRibbonPath(
+        width w: CGFloat,
+        height h: CGFloat,
+        y0: CGFloat,
+        cp1x: CGFloat, cp1y: CGFloat,
+        cp2x: CGFloat, cp2y: CGFloat,
+        y1: CGFloat,
+        endCp1x: CGFloat, endCp1y: CGFloat,
+        endX: CGFloat, endY: CGFloat
+    ) -> Path {
+        var p = waveCurvePath(
+            width: w,
+            height: h,
+            y0: y0, cp1x: cp1x, cp1y: cp1y, cp2x: cp2x, cp2y: cp2y, y1: y1,
+            endCp1x: endCp1x, endCp1y: endCp1y, endX: endX, endY: endY
+        )
+        p.addLine(to: CGPoint(x: w * endX, y: h * 0.96))
+        p.addLine(to: CGPoint(x: w * 0.14, y: h * 0.96))
+        p.closeSubpath()
+        return p
     }
 }
 

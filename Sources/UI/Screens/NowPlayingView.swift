@@ -14,7 +14,6 @@ struct NowPlayingView: View {
     // Local sheet states so nested sheets open reliably on iOS
     @State private var showQueue = false
     @State private var showEqualizer = false
-    @State private var showCustomization = false
     @State private var inspectingTrack: Track?
     @State private var addToPlaylistTrack: Track?
     @State private var manualReplaceMode: ManualPlaylistTrackSearchSheet.Mode?
@@ -29,9 +28,14 @@ struct NowPlayingView: View {
     @State private var preferredLyricsSource: LyricsSource? = nil
     @State private var lyricsPickerTrack: Track?
     @State private var artworkDragX: CGFloat = 0
-    @State private var isViewVisible = false
 
     private var cfg: ThemeConfig { theme.config }
+
+    private static let staticVioletLavenderGlow: [Color] = [
+        Color(red: 139.0 / 255.0, green: 92.0 / 255.0, blue: 246.0 / 255.0),
+        Color(red: 167.0 / 255.0, green: 139.0 / 255.0, blue: 250.0 / 255.0),
+        Color(red: 76.0 / 255.0, green: 29.0 / 255.0, blue: 149.0 / 255.0)
+    ]
 
     private var activeGlowColors: [Color] {
         if !cfg.nowPlayingShowGlow || cfg.nowPlayingBackground == .pureOLED {
@@ -44,15 +48,7 @@ struct NowPlayingView: View {
         if cfg.nowPlayingGlowMode == .themeAccent || cfg.nowPlayingBackground == .accentGlow {
             return [theme.accentColor, theme.accentColor.opacity(0.62), theme.accentColor.opacity(0.28)]
         }
-        let defaultCoolLavender = [
-            Color(red: 0.54, green: 0.44, blue: 0.86),
-            Color(red: 0.34, green: 0.24, blue: 0.66),
-            Color(red: 0.16, green: 0.12, blue: 0.34)
-        ]
-        if player.artworkColors.isEmpty {
-            return defaultCoolLavender
-        }
-        return player.artworkColors
+        return Self.staticVioletLavenderGlow
     }
 
     private var effectiveGlowIntensity: Double {
@@ -118,15 +114,9 @@ struct NowPlayingView: View {
                     backdropStyle: cfg.nowPlayingBackground,
                     glowIntensity: effectiveGlowIntensity,
                     glowSpread: effectiveGlowSpread,
-                    artworkImage: player.currentArtworkImage,
-                    trackID: player.currentTrack?.id ?? ""
+                    artworkImage: player.currentArtworkImage
                 )
             }
-        }
-        .sheet(isPresented: $showCustomization) {
-            CustomizationView()
-                .environmentObject(container)
-                .environmentObject(theme)
         }
         .sheet(isPresented: $showQueue) {
             QueueSheetView()
@@ -186,16 +176,12 @@ struct NowPlayingView: View {
             .environmentObject(theme)
         }
         .onAppear {
-            isViewVisible = true
             AudioBeatStore.shared.updateState(
                 isPlaying: false,
                 isNowPlayingVisible: false,
                 isSceneActive: scenePhase == .active,
                 usesEngineTap: false
             )
-        }
-        .onDisappear {
-            isViewVisible = false
         }
         .onChange(of: player.currentTrack?.id) { _, _ in
             if showLyrics, let t = player.currentTrack {
@@ -206,7 +192,7 @@ struct NowPlayingView: View {
         }
     }
 
-    // MARK: - 1. Top Bar (Close, Source + Status Capsule, Glow/Appearance Brush)
+    // MARK: - 1. Top Bar (Close, Centered Source & Offline Status, Menu)
 
     private func topBar(for track: Track) -> some View {
         HStack {
@@ -224,64 +210,54 @@ struct NowPlayingView: View {
 
             Spacer(minLength: 8)
 
-            VStack(spacing: 5) {
+            VStack(spacing: 2) {
                 Text(sourceHeaderLabel(for: track))
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .tracking(1.2)
-                    .foregroundStyle(LplayPalette.secondaryText)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(LplayPalette.primaryText)
                     .lineLimit(1)
 
-                HStack(spacing: 6) {
-                    Image(systemName: track.isAvailableOffline ? "arrow.down.circle.fill" : "dot.radiowaves.left.and.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(track.isAvailableOffline ? theme.offlineGreen : LplayPalette.primaryPurple)
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(track.isAvailableOffline ? theme.offlineGreen : LplayPalette.primaryPurple)
+                        .frame(width: 6, height: 6)
 
                     Text(offlineAndQualityLabel(for: track))
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(LplayPalette.primaryText.opacity(0.84))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(LplayPalette.secondaryText)
                         .lineLimit(1)
                         .minimumScaleFactor(0.82)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(Color.white.opacity(0.08), in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
-                )
             }
 
             Spacer(minLength: 8)
 
-            Button {
-                theme.triggerHaptic(.light)
-                showCustomization = true
+            Menu {
+                trackContextMenu(for: track)
             } label: {
-                Image(systemName: "paintbrush.pointed")
-                    .font(.system(size: 17, weight: .medium))
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(LplayPalette.primaryText.opacity(0.92))
                     .frame(width: 36, height: 36)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.pressScale)
         }
     }
 
     private func sourceHeaderLabel(for track: Track) -> String {
         if player.currentQueueItem?.isSmartRecommendation == true {
-            return "SMART SHUFFLE"
+            return "Smart Shuffle"
         }
         if player.discoveredTrackIDs.contains(track.id) {
-            return "МОЯ ВОЛНА • НОВОЕ"
+            return "Моя волна • Новое"
         }
         if player.activeWaveMode == .myWave {
-            return "МОЯ ВОЛНА"
+            return "Моя волна"
         }
         switch track.sourceID {
-        case "local": return "ЛОКАЛЬНЫЙ ФАЙЛ"
-        case "soundcloud": return "SOUNDCLOUD"
-        case "youtube": return "YOUTUBE MUSIC"
-        default: return track.sourceBadge.uppercased()
+        case "local": return "Локальный файл"
+        case "soundcloud": return "SoundCloud"
+        case "youtube": return "YouTube Music"
+        default: return track.sourceBadge
         }
     }
 
@@ -326,7 +302,7 @@ struct NowPlayingView: View {
                 : min(max(CGFloat(cfg.nowPlayingArtworkRadius), 14), 26)
             let haloPrimary = activeGlowColors.first ?? LplayPalette.primaryPurple
             let haloSecondary = activeGlowColors.count > 1 ? activeGlowColors[1] : haloPrimary.opacity(0.6)
-            let haloScale = 1.48 + 0.44 * effectiveGlowSpread
+            let haloScale = 1.44 + 0.40 * effectiveGlowSpread
 
             ZStack {
                 if effectiveGlowIntensity > 0.01 {
@@ -334,19 +310,18 @@ struct NowPlayingView: View {
                         .fill(
                             RadialGradient(
                                 stops: [
-                                    .init(color: haloPrimary.opacity(min(0.68 * effectiveGlowIntensity, 0.92)), location: 0.0),
-                                    .init(color: haloPrimary.opacity(min(0.46 * effectiveGlowIntensity, 0.72)), location: 0.38),
-                                    .init(color: haloSecondary.opacity(min(0.24 * effectiveGlowIntensity, 0.44)), location: 0.68),
+                                    .init(color: haloPrimary.opacity(min(0.46 * effectiveGlowIntensity, 0.72)), location: 0.0),
+                                    .init(color: haloSecondary.opacity(min(0.30 * effectiveGlowIntensity, 0.50)), location: 0.42),
+                                    .init(color: haloPrimary.opacity(min(0.14 * effectiveGlowIntensity, 0.28)), location: 0.70),
                                     .init(color: .clear, location: 1.0)
                                 ],
                                 center: .center,
-                                startRadius: artworkSize * 0.32,
-                                endRadius: artworkSize * (0.68 + 0.26 * effectiveGlowSpread)
+                                startRadius: artworkSize * 0.30,
+                                endRadius: artworkSize * (0.66 + 0.24 * effectiveGlowSpread)
                             )
                         )
                         .frame(width: artworkSize * haloScale, height: artworkSize * haloScale)
                         .opacity(shouldShrink ? 0.52 : 1.0)
-                        .animation(.easeInOut(duration: 0.45), value: track.id)
                         .allowsHitTesting(false)
                 }
 
@@ -446,6 +421,7 @@ struct NowPlayingView: View {
                         .foregroundStyle(liked ? theme.accentColor : LplayPalette.primaryText.opacity(0.88))
                         .frame(width: 34, height: 34)
                         .background(Color.white.opacity(0.08), in: Circle())
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5))
                 }
                 .buttonStyle(.pressScale)
 
@@ -457,6 +433,7 @@ struct NowPlayingView: View {
                         .foregroundStyle(LplayPalette.primaryText.opacity(0.88))
                         .frame(width: 34, height: 34)
                         .background(Color.white.opacity(0.08), in: Circle())
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5))
                 }
             }
         }
@@ -609,7 +586,7 @@ struct NowPlayingView: View {
         }
     }
 
-    // MARK: - 7. Bottom Row of 5 Icons in Sleek Glass Capsule
+    // MARK: - 7. Bottom Row of 5 Open Icons (Evenly Spaced, Clean Obsidian Surface)
 
     private func bottomActionsBar(for track: Track) -> some View {
         HStack(spacing: 0) {
@@ -617,8 +594,8 @@ struct NowPlayingView: View {
                 inspectingTrack = track
             } label: {
                 Image(systemName: "info.circle")
-                    .font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.80))
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.78))
                     .frame(width: 40, height: 34)
                     .contentShape(Rectangle())
             }
@@ -630,8 +607,8 @@ struct NowPlayingView: View {
                 showEqualizer = true
             } label: {
                 Image(systemName: "slider.vertical.3")
-                    .font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(effects.config.isEffectActive ? theme.accentColor : Color.white.opacity(0.80))
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(effects.config.isEffectActive ? theme.accentColor : Color.white.opacity(0.78))
                     .frame(width: 40, height: 34)
                     .contentShape(Rectangle())
             }
@@ -648,8 +625,8 @@ struct NowPlayingView: View {
                 }
             } label: {
                 Image(systemName: "quote.bubble")
-                    .font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(showLyrics ? theme.accentColor : Color.white.opacity(0.80))
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(showLyrics ? theme.accentColor : Color.white.opacity(0.78))
                     .frame(width: 40, height: 34)
                     .contentShape(Rectangle())
             }
@@ -657,7 +634,7 @@ struct NowPlayingView: View {
             if cfg.showAirPlayButton {
                 Spacer()
                 AirPlayRouteButton(
-                    tintColor: UIColor.white.withAlphaComponent(0.80),
+                    tintColor: UIColor.white.withAlphaComponent(0.78),
                     activeTintColor: UIColor(theme.accentColor)
                 )
                 .frame(width: 40, height: 34)
@@ -670,8 +647,8 @@ struct NowPlayingView: View {
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "list.bullet")
-                        .font(.system(size: 19, weight: .medium))
-                        .foregroundStyle(player.isAutoplayEnabled ? theme.accentColor : Color.white.opacity(0.80))
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(player.isAutoplayEnabled ? theme.accentColor : Color.white.opacity(0.78))
                     if player.isAutoplayEnabled {
                         Image(systemName: "infinity")
                             .font(.system(size: 9, weight: .bold))
@@ -683,9 +660,6 @@ struct NowPlayingView: View {
                 .contentShape(Rectangle())
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .lplayGlassCapsule(tint: LplayPalette.iconGlassFill, useNativeIOS26Glass: true)
     }
 
     // MARK: - Helpers
@@ -731,7 +705,7 @@ struct NowPlayingView: View {
     }
 }
 
-// MARK: - Static Cover-Color Atmospheric Backdrop (Zero Constant Blurs or Beat Pulses)
+// MARK: - Static Purple-Lavender Atmospheric Backdrop (Zero Blur Loops, 60 FPS)
 
 private struct NowPlayingBackdropView: View {
     let glowColors: [Color]
@@ -739,12 +713,11 @@ private struct NowPlayingBackdropView: View {
     let glowIntensity: Double
     let glowSpread: Double
     let artworkImage: UIImage?
-    let trackID: String
 
     var body: some View {
-        let primary = glowColors.first ?? Color(red: 0.54, green: 0.44, blue: 0.86)
-        let secondary = glowColors.count > 1 ? glowColors[1] : primary.opacity(0.65)
-        let tertiary = glowColors.count > 2 ? glowColors[2] : secondary.opacity(0.45)
+        let primary = glowColors.first ?? LplayPalette.primaryPurple
+        let secondary = glowColors.count > 1 ? glowColors[1] : Color(red: 167.0 / 255.0, green: 139.0 / 255.0, blue: 250.0 / 255.0)
+        let tertiary = glowColors.count > 2 ? glowColors[2] : LplayPalette.deepPurple
         let intensity = min(max(glowIntensity, 0), 1.5)
         let spread = min(max(glowSpread, 0.5), 1.6)
 
@@ -771,61 +744,48 @@ private struct NowPlayingBackdropView: View {
                 if intensity > 0.01 {
                     RadialGradient(
                         stops: [
-                            .init(color: primary.opacity(min(0.42 * intensity, 0.72)), location: 0.0),
-                            .init(color: secondary.opacity(min(0.20 * intensity, 0.40)), location: 0.50),
+                            .init(color: primary.opacity(min(0.36 * intensity, 0.64)), location: 0.0),
+                            .init(color: secondary.opacity(min(0.18 * intensity, 0.36)), location: 0.50),
                             .init(color: .clear, location: 1.0)
                         ],
                         center: UnitPoint(x: 0.5, y: 0.32),
                         startRadius: 20,
-                        endRadius: 360 * spread
+                        endRadius: 340 * spread
                     )
                 }
 
             case .dynamicCoverMesh, .pulsingEqualizer, .accentGlow:
                 if intensity > 0.01 {
-                    // Expressive static cover-color halo behind artwork fading smoothly into #05050A
+                    // Moderate, smooth purple-lavender radial glow behind artwork fading cleanly into #05050A
                     RadialGradient(
                         stops: [
-                            .init(color: primary.opacity(min(0.56 * intensity, 0.86)), location: 0.0),
-                            .init(color: primary.opacity(min(0.38 * intensity, 0.62)), location: 0.26),
-                            .init(color: secondary.opacity(min(0.24 * intensity, 0.44)), location: 0.52),
-                            .init(color: tertiary.opacity(min(0.09 * intensity, 0.20)), location: 0.78),
+                            .init(color: primary.opacity(min(0.40 * intensity, 0.70)), location: 0.0),
+                            .init(color: secondary.opacity(min(0.24 * intensity, 0.45)), location: 0.30),
+                            .init(color: tertiary.opacity(min(0.14 * intensity, 0.28)), location: 0.56),
+                            .init(color: tertiary.opacity(min(0.05 * intensity, 0.12)), location: 0.80),
                             .init(color: .clear, location: 1.0)
                         ],
-                        center: UnitPoint(x: 0.5, y: 0.33),
-                        startRadius: 20,
-                        endRadius: 360 * spread
+                        center: UnitPoint(x: 0.5, y: 0.34),
+                        startRadius: 16,
+                        endRadius: 340 * spread
                     )
 
-                    // Diagonal ambient light ray echoing the reference player glow
+                    // Subtle upper-right lavender sheen
                     RadialGradient(
                         stops: [
-                            .init(color: secondary.opacity(min(0.26 * intensity, 0.46)), location: 0.0),
-                            .init(color: tertiary.opacity(min(0.10 * intensity, 0.22)), location: 0.50),
+                            .init(color: primary.opacity(min(0.20 * intensity, 0.36)), location: 0.0),
+                            .init(color: tertiary.opacity(min(0.07 * intensity, 0.16)), location: 0.50),
                             .init(color: .clear, location: 1.0)
                         ],
-                        center: UnitPoint(x: 0.82, y: 0.12),
-                        startRadius: 10,
-                        endRadius: 290 * spread
-                    )
-
-                    // Subtle lower ambient reflection under transport controls
-                    RadialGradient(
-                        stops: [
-                            .init(color: secondary.opacity(min(0.16 * intensity, 0.30)), location: 0.0),
-                            .init(color: tertiary.opacity(min(0.06 * intensity, 0.14)), location: 0.55),
-                            .init(color: .clear, location: 1.0)
-                        ],
-                        center: UnitPoint(x: 0.5, y: 0.80),
-                        startRadius: 12,
-                        endRadius: 290 * spread
+                        center: UnitPoint(x: 0.80, y: 0.12),
+                        startRadius: 8,
+                        endRadius: 250 * spread
                     )
                 }
             }
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
-        .animation(.easeInOut(duration: 0.55), value: trackID)
     }
 }
 
