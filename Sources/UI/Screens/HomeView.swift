@@ -34,7 +34,7 @@ struct HomeView: View {
                 AppAmbientBackdrop(intensity: 1.0)
 
                 ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 16) {
                         topHeaderBar
                             .padding(.horizontal, 16)
 
@@ -48,11 +48,12 @@ struct HomeView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, 4)
+                    .padding(.top, 2)
                     .padding(.bottom, 16)
                 }
                 .contentMargins(.bottom, bottomScrollClearance > 0 ? bottomScrollClearance : nil, for: .scrollContent)
             }
+            .clipped()
             .toolbar(.hidden, for: .navigationBar)
             .withAppNavDestinations()
             .onAppear { isHomeVisible = true }
@@ -227,24 +228,24 @@ struct HomeView: View {
     }
 
     private var openWaveHero: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 5) {
             Text("ПЕРСОНАЛЬНЫЙ ПОТОК")
                 .font(.system(size: 11, weight: .semibold))
-                .tracking(1.2)
+                .tracking(1.1)
                 .foregroundStyle(LplayPalette.secondaryText)
 
             Text("Моя волна")
-                .font(.system(size: 30, weight: .bold))
+                .font(.system(size: 28, weight: .bold))
                 .tracking(-0.3)
                 .foregroundStyle(LplayPalette.primaryText)
 
             Text("Новая музыка на основе вашего вкуса")
                 .font(.system(size: 13.5, weight: .regular))
-                .lineSpacing(2)
+                .lineSpacing(1.5)
                 .foregroundStyle(LplayPalette.secondaryText)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 205, alignment: .leading)
+                .frame(maxWidth: 196, alignment: .leading)
 
             HStack(spacing: 8) {
                 Button {
@@ -255,15 +256,15 @@ struct HomeView: View {
                         container.startWave(mode: .myWave, moreDiscovery: moreDiscovery)
                     }
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Image(systemName: isMyWavePlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 12.5, weight: .bold))
+                            .font(.system(size: 12, weight: .bold))
                         Text(isMyWavePlaying ? "Пауза" : "Слушать")
                             .font(.system(size: 13.5, weight: .semibold))
                     }
                     .foregroundStyle(LplayPalette.background)
-                    .padding(.horizontal, 16)
-                    .frame(height: 38)
+                    .padding(.horizontal, 14)
+                    .frame(height: 36)
                     .background(LplayPalette.primaryText, in: Capsule())
                 }
                 .buttonStyle(.pressScale)
@@ -278,8 +279,8 @@ struct HomeView: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(LplayPalette.primaryText)
                         .lineLimit(1)
-                        .padding(.horizontal, 14)
-                        .frame(height: 38)
+                        .padding(.horizontal, 13)
+                        .frame(height: 36)
                         .lplayGlassCapsule(
                             tint: moreDiscovery ? LplayPalette.primaryPurple.opacity(0.24) : nil,
                             interactive: true
@@ -290,28 +291,29 @@ struct HomeView: View {
             .padding(.top, 8)
         }
         .padding(.horizontal, 16)
-        .frame(maxWidth: .infinity, minHeight: 180, alignment: .leading)
-        .background(alignment: .trailing) {
-            VinylDiscView(shouldAnimate: shouldAnimateHeroVinyl, size: 180)
-                // 180pt disc shifted +86pt -> ~94pt visible at right edge, never overlapping text/buttons
-                .offset(x: 86)
+        .padding(.top, 4)
+        .padding(.bottom, 20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(alignment: .topTrailing) {
+            VinylDiscView(shouldAnimate: shouldAnimateHeroVinyl, size: 262)
+                // 262pt vinyl centered just past right edge -> prominent left half without overlapping text/buttons
+                .offset(x: 130, y: -16)
                 .allowsHitTesting(false)
         }
-        .clipped()
     }
 
-    // MARK: - Recently Played (Compact 108x108 Covers, Clean Leading Inset)
+    // MARK: - Recently Played (Compact 110x110 Covers, Clean Leading Inset)
 
     private var recentlyPlayedSection: some View {
-        let cardSize: CGFloat = 108
-        return VStack(alignment: .leading, spacing: 10) {
+        let cardSize: CGFloat = 110
+        return VStack(alignment: .leading, spacing: 9) {
             NavigationLink(value: AppNavRoute.recentTracks) {
                 HStack(spacing: 5) {
                     Text("Вы недавно слушали")
-                        .font(.system(size: 19, weight: .semibold))
+                        .font(.system(size: 18.5, weight: .semibold))
                         .foregroundStyle(LplayPalette.primaryText)
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(LplayPalette.secondaryText)
                     Spacer()
                 }
@@ -320,19 +322,19 @@ struct HomeView: View {
             .buttonStyle(.pressScale)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 12) {
+                LazyHStack(spacing: 11) {
                     ForEach(Array(container.recentlyPlayed.enumerated()), id: \.element.id) { idx, track in
                         Button {
                             player.playQueue(container.recentlyPlayed, startIndex: idx)
                         } label: {
-                            VStack(alignment: .leading, spacing: 5) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 ArtworkView(
                                     track: track,
-                                    cornerRadius: 10,
+                                    cornerRadius: 11,
                                     size: cardSize
                                 )
                                 Text(track.displayTitle)
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(LplayPalette.primaryText)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
@@ -370,17 +372,17 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - Favorite Artists (Harmonious 68x68 Circles, Generous Label Width)
+    // MARK: - Favorite Artists (Compact 72x72 Borderless Circles)
 
     private var favoriteArtistsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 9) {
             NavigationLink(value: AppNavRoute.artistsList) {
                 HStack(spacing: 5) {
                     Text("Любимые артисты")
-                        .font(.system(size: 19, weight: .semibold))
+                        .font(.system(size: 18.5, weight: .semibold))
                         .foregroundStyle(LplayPalette.primaryText)
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(LplayPalette.secondaryText)
                     Spacer()
                 }
@@ -393,16 +395,16 @@ struct HomeView: View {
                     ForEach(container.favoriteArtists) { artist in
                         NavigationLink(value: AppNavRoute.artistDetail(artist)) {
                             VStack(spacing: 6) {
-                                ArtistAvatarView(group: artist, size: 68, showVerifiedBadge: false)
+                                ArtistAvatarView(group: artist, size: 72, showVerifiedBadge: false, showBorder: false)
                                 Text(artist.name)
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(LplayPalette.primaryText)
                                     .multilineTextAlignment(.center)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
-                                    .frame(width: 76, alignment: .center)
+                                    .frame(width: 78, alignment: .center)
                             }
-                            .frame(width: 76)
+                            .frame(width: 78)
                         }
                         .buttonStyle(.pressScale)
                     }
@@ -412,45 +414,46 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - Smart Playlists (Calm Dark Tiles)
+    // MARK: - Smart Playlists (Compact Dark Tiles)
 
     private var smartPlaylistsSection: some View {
         let featured: [SmartPlaylistKind] = [.topMonth, .neverPlayed, .recentlyAdded, .liked, .soundCloud, .youtubeMusic, .localFiles]
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 9) {
             Text("Умные плейлисты")
-                .font(.system(size: 19, weight: .semibold))
+                .font(.system(size: 18.5, weight: .semibold))
                 .foregroundStyle(LplayPalette.primaryText)
                 .padding(.horizontal, 16)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 12) {
+                LazyHStack(spacing: 10) {
                     ForEach(featured) { kind in
                         let items = container.tracks(for: kind)
                         NavigationLink(value: AppNavRoute.smartPlaylist(kind)) {
-                            VStack(alignment: .leading, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 6) {
                                 HStack {
                                     Image(systemName: kind.systemImage)
-                                        .font(.system(size: 14.5, weight: .semibold))
+                                        .font(.system(size: 14, weight: .semibold))
                                         .foregroundStyle(LplayPalette.primaryPurple)
-                                        .lplayIconGlassTile(cornerRadius: 8, size: 30, glowTint: LplayPalette.primaryPurple)
+                                        .frame(width: 28, height: 28)
+                                        .background(LplayPalette.primaryPurple.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                     Spacer()
                                     Text("\(items.count)")
                                         .font(.caption.weight(.medium).monospacedDigit())
                                         .foregroundStyle(LplayPalette.secondaryText)
                                 }
-                                Spacer(minLength: 4)
+                                Spacer(minLength: 2)
                                 Text(kind.rawValue)
-                                    .font(.system(size: 14, weight: .semibold))
+                                    .font(.system(size: 13.5, weight: .semibold))
                                     .foregroundStyle(LplayPalette.primaryText)
                                     .lineLimit(1)
                                 Text(kind.subtitle)
-                                    .font(.system(size: 11.5))
+                                    .font(.system(size: 11))
                                     .foregroundStyle(LplayPalette.secondaryText)
-                                    .lineLimit(2)
+                                    .lineLimit(1)
                             }
-                            .padding(13)
-                            .frame(width: 160, height: 118, alignment: .leading)
-                            .lplayCalmSurface(cornerRadius: 14)
+                            .padding(11)
+                            .frame(width: 152, height: 94, alignment: .leading)
+                            .lplayCalmSurface(cornerRadius: 13)
                         }
                         .buttonStyle(.pressScale)
                     }
@@ -649,12 +652,12 @@ private struct VinylDiscView: View {
                     .frame(width: size, height: size)
 
                 // Detailed concentric vinyl grooves
-                ForEach(0..<16, id: \.self) { idx in
-                    let fraction = 0.31 + CGFloat(idx) * 0.042
+                ForEach(0..<20, id: \.self) { idx in
+                    let fraction = 0.30 + CGFloat(idx) * 0.034
                     Circle()
                         .stroke(
-                            idx % 3 == 0 ? Color.white.opacity(0.085) : Color.white.opacity(0.040),
-                            lineWidth: idx % 4 == 0 ? 0.7 : 0.45
+                            idx % 3 == 0 ? Color.white.opacity(0.11) : Color.white.opacity(0.048),
+                            lineWidth: idx % 4 == 0 ? 0.8 : 0.5
                         )
                         .frame(width: size * fraction, height: size * fraction)
                 }
@@ -726,14 +729,14 @@ private struct VinylDiscView: View {
                         stops: [
                             .init(color: .clear, location: 0.00),
                             .init(color: .clear, location: 0.08),
-                            .init(color: LplayPalette.primaryPurple.opacity(0.20), location: 0.13),
-                            .init(color: Color.white.opacity(0.26), location: 0.17),
-                            .init(color: LplayPalette.primaryPurple.opacity(0.16), location: 0.21),
+                            .init(color: LplayPalette.primaryPurple.opacity(0.26), location: 0.13),
+                            .init(color: Color.white.opacity(0.32), location: 0.17),
+                            .init(color: LplayPalette.primaryPurple.opacity(0.20), location: 0.21),
                             .init(color: .clear, location: 0.28),
                             .init(color: .clear, location: 0.56),
-                            .init(color: LplayPalette.primaryPurple.opacity(0.22), location: 0.61),
-                            .init(color: Color.white.opacity(0.28), location: 0.65),
-                            .init(color: LplayPalette.primaryPurple.opacity(0.16), location: 0.70),
+                            .init(color: LplayPalette.primaryPurple.opacity(0.28), location: 0.61),
+                            .init(color: Color.white.opacity(0.34), location: 0.65),
+                            .init(color: LplayPalette.primaryPurple.opacity(0.20), location: 0.70),
                             .init(color: .clear, location: 0.78),
                             .init(color: .clear, location: 1.00)
                         ],

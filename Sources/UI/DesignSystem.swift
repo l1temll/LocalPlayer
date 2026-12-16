@@ -49,30 +49,18 @@ struct AppAmbientBackdrop: View {
                 endPoint: .bottom
             )
 
-            // Seamless upper-right violet-indigo light source fading imperceptibly into #05050A
+            // Focused upper-right violet-indigo light near the vinyl, keeping the left side near-black
             RadialGradient(
                 stops: [
-                    .init(color: LplayPalette.primaryPurple.opacity(0.26 * intensity), location: 0.0),
-                    .init(color: LplayPalette.deepPurple.opacity(0.17 * intensity), location: 0.26),
-                    .init(color: LplayPalette.indigo.opacity(0.08 * intensity), location: 0.52),
-                    .init(color: LplayPalette.indigo.opacity(0.025 * intensity), location: 0.76),
+                    .init(color: LplayPalette.primaryPurple.opacity(0.30 * intensity), location: 0.0),
+                    .init(color: LplayPalette.deepPurple.opacity(0.20 * intensity), location: 0.28),
+                    .init(color: LplayPalette.indigo.opacity(0.09 * intensity), location: 0.56),
+                    .init(color: LplayPalette.indigo.opacity(0.02 * intensity), location: 0.80),
                     .init(color: .clear, location: 1.0)
                 ],
-                center: UnitPoint(x: 0.86, y: 0.05),
+                center: UnitPoint(x: 0.90, y: 0.16),
                 startRadius: 0,
-                endRadius: 480
-            )
-
-            // Very soft upper-left indigo atmospheric fill
-            RadialGradient(
-                stops: [
-                    .init(color: LplayPalette.indigo.opacity(0.12 * intensity), location: 0.0),
-                    .init(color: LplayPalette.deepPurple.opacity(0.04 * intensity), location: 0.48),
-                    .init(color: .clear, location: 1.0)
-                ],
-                center: UnitPoint(x: 0.16, y: 0.02),
-                startRadius: 0,
-                endRadius: 340
+                endRadius: 280
             )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

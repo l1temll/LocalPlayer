@@ -7,6 +7,7 @@ struct ArtistAvatarView: View {
     let group: ArtistGroup
     var size: CGFloat = 54
     var showVerifiedBadge: Bool = false
+    var showBorder: Bool = true
 
     @State private var loadedImage: UIImage?
 
@@ -40,7 +41,7 @@ struct ArtistAvatarView: View {
             .clipShape(Circle())
             .overlay(
                 Circle()
-                    .stroke(Color.white.opacity(0.14), lineWidth: 0.7)
+                    .stroke(Color.white.opacity(showBorder ? 0.14 : 0), lineWidth: 0.7)
             )
 
             if showVerifiedBadge && group.isVerified {
