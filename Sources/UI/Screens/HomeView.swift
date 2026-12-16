@@ -117,9 +117,9 @@ struct HomeView: View {
                 } label: {
                     Image(systemName: "paintbrush.pointed")
                         .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.92))
+                        .foregroundStyle(.white.opacity(0.94))
                         .frame(width: 38, height: 38)
-                        .lplayGlassCircle()
+                        .lplayGlassCircle(glowColor: LplayPalette.ambientVioletBright.opacity(0.30), glowRadius: 10)
                 }
                 .buttonStyle(.pressScale)
 
@@ -135,9 +135,9 @@ struct HomeView: View {
                 } label: {
                     Image(systemName: "person.fill")
                         .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.92))
+                        .foregroundStyle(.white.opacity(0.94))
                         .frame(width: 38, height: 38)
-                        .lplayGlassCircle()
+                        .lplayGlassCircle(glowColor: LplayPalette.ambientVioletBright.opacity(0.30), glowRadius: 10)
                 }
                 .buttonStyle(.pressScale)
             }
@@ -210,7 +210,7 @@ struct HomeView: View {
         .lplayGlassSurface(cornerRadius: 12)
     }
 
-    // MARK: - Open Hero "Моя волна" (No Box, Fixed Height ~195 pt, Vinyl + Centered Equalizer in .background)
+    // MARK: - Open Hero "Моя волна" (No Box, Pure Half-Clipped Glossy Vinyl in .background)
 
     private var isMyWavePlaying: Bool {
         player.activeWaveMode == .myWave && player.isPlaying
@@ -229,7 +229,7 @@ struct HomeView: View {
             Text("ПЕРСОНАЛЬНЫЙ ПОТОК")
                 .font(.system(size: 11, weight: .semibold))
                 .tracking(1.2)
-                .foregroundStyle(Color.white.opacity(0.55))
+                .foregroundStyle(Color.white.opacity(0.58))
 
             Text("Моя волна")
                 .font(.system(size: 32, weight: .bold))
@@ -237,10 +237,10 @@ struct HomeView: View {
 
             Text("Новая музыка на основе вашего вкуса")
                 .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(Color.white.opacity(0.65))
+                .foregroundStyle(Color.white.opacity(0.68))
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 230, alignment: .leading)
+                .frame(maxWidth: 224, alignment: .leading)
 
             HStack(spacing: 10) {
                 Button {
@@ -261,7 +261,15 @@ struct HomeView: View {
                     .foregroundStyle(.black)
                     .padding(.horizontal, 18)
                     .frame(height: 42)
-                    .background(Color.white, in: Capsule())
+                    .background(
+                        LinearGradient(
+                            colors: [Color.white, Color(red: 0.94, green: 0.92, blue: 1.0)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        in: Capsule()
+                    )
+                    .shadow(color: Color.white.opacity(0.24), radius: 12, y: 3)
                 }
                 .buttonStyle(.pressScale)
 
@@ -280,27 +288,36 @@ struct HomeView: View {
                         .frame(height: 42)
                         .lplayGlassCapsule(
                             tint: moreDiscovery
-                                ? Color(red: 0.35, green: 0.18, blue: 1.0).opacity(0.24)
-                                : LplayPalette.glassFill
+                                ? LplayPalette.ambientVioletBright.opacity(0.32)
+                                : LplayPalette.glassFill,
+                            glowColor: moreDiscovery
+                                ? LplayPalette.ambientVioletBright.opacity(0.45)
+                                : LplayPalette.ambientVioletCore.opacity(0.18),
+                            glowRadius: 12
                         )
                 }
                 .buttonStyle(.pressScale)
             }
-            .padding(.top, 6)
+            .padding(.top, 8)
         }
         .padding(.leading, 16)
         .padding(.trailing, 16)
-        .frame(maxWidth: .infinity, minHeight: 195, maxHeight: 195, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 224, alignment: .leading)
         .background(alignment: .trailing) {
-            VinylDiscHeroOverlay(
-                accent: theme.accentColor,
-                shouldAnimate: shouldAnimateHeroVinyl,
-                burstTrigger: vinylBurstTrigger
-            )
-            .offset(x: 68)
-            .allowsHitTesting(false)
+            Color.clear
+                .frame(height: 320)
+                .overlay(alignment: .trailing) {
+                    VinylDiscHeroOverlay(
+                        accent: theme.accentColor,
+                        shouldAnimate: shouldAnimateHeroVinyl,
+                        burstTrigger: vinylBurstTrigger
+                    )
+                    // 270pt vinyl shifted by +135pt -> strictly left half visible from right edge
+                    .offset(x: 135, y: -6)
+                }
+                .clipped()
+                .allowsHitTesting(false)
         }
-        .clipped()
     }
 
     // MARK: - Recently Played (112x112, cornerRadius 14, canonicalArtist)
@@ -334,6 +351,11 @@ struct HomeView: View {
                                     cornerRadius: 14,
                                     size: cardSize
                                 )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .stroke(Color.white.opacity(0.14), lineWidth: 0.75)
+                                )
+                                .shadow(color: Color.black.opacity(0.45), radius: 10, y: 4)
                                 Text(track.displayTitle)
                                     .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(.white)
@@ -397,8 +419,16 @@ struct HomeView: View {
                                 ArtistAvatarView(group: artist, size: 74, showVerifiedBadge: false)
                                     .overlay(
                                         Circle()
-                                            .stroke(Color.white.opacity(0.12), lineWidth: 0.75)
+                                            .stroke(
+                                                LinearGradient(
+                                                    colors: [Color.white.opacity(0.24), Color.white.opacity(0.06)],
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                ),
+                                                lineWidth: 0.85
+                                            )
                                     )
+                                    .shadow(color: Color.black.opacity(0.42), radius: 8, y: 4)
                                 Text(artist.name)
                                     .font(.system(size: 12.5, weight: .medium))
                                     .foregroundStyle(.white.opacity(0.92))
@@ -581,7 +611,7 @@ struct HomeView: View {
     }
 }
 
-// MARK: - Glossy Vinyl Disc + Center-Aligned Equalizer Bars (Pure GPU, Zero Blur, Zero Timers)
+// MARK: - Glossy Half-Clipped Vinyl Disc (Pure Vinyl, Diagonal Specular Glint, Soft Violet Halo)
 
 private struct VinylDiscHeroOverlay: View {
     let accent: Color
@@ -590,37 +620,35 @@ private struct VinylDiscHeroOverlay: View {
 
     @State private var burstActive = false
 
-    private let vinylSize: CGFloat = 215
+    private let vinylSize: CGFloat = 270
 
     var body: some View {
-        ZStack(alignment: .center) {
-            RadialGradient(
-                stops: [
-                    .init(color: Color(red: 0.55, green: 0.36, blue: 0.96).opacity(burstActive ? 0.52 : 0.28), location: 0.0),
-                    .init(color: Color(red: 0.25, green: 0.11, blue: 0.58).opacity(0.14), location: 0.52),
-                    .init(color: .clear, location: 1.0)
-                ],
-                center: .center,
-                startRadius: 18,
-                endRadius: 138
-            )
-            .frame(width: 256, height: 256)
-            .scaleEffect(burstActive ? 1.08 : 1.0)
-            .animation(.easeOut(duration: 0.42), value: burstActive)
-
-            VinylDiscView(shouldAnimate: shouldAnimate, size: vinylSize)
-
-            // 11 thin vertical equalizer bars aligned strictly along the horizontal center of the vinyl
-            VinylEqualizerBarsView(isAnimating: shouldAnimate)
-                .offset(x: -24)
-        }
-        .onChange(of: burstTrigger) { _, _ in
-            burstActive = true
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 360_000_000)
-                burstActive = false
+        VinylDiscView(shouldAnimate: shouldAnimate, size: vinylSize)
+            .frame(width: vinylSize, height: vinylSize)
+            .background {
+                RadialGradient(
+                    stops: [
+                        .init(color: LplayPalette.ambientVioletBright.opacity(burstActive ? 0.72 : 0.48), location: 0.0),
+                        .init(color: LplayPalette.ambientVioletCore.opacity(burstActive ? 0.50 : 0.34), location: 0.46),
+                        .init(color: LplayPalette.ambientVioletMid.opacity(0.18), location: 0.74),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    center: .center,
+                    startRadius: 24,
+                    endRadius: 190
+                )
+                .frame(width: 360, height: 360)
+                .blur(radius: 26)
+                .scaleEffect(burstActive ? 1.10 : 1.0)
+                .animation(.easeOut(duration: 0.42), value: burstActive)
             }
-        }
+            .onChange(of: burstTrigger) { _, _ in
+                burstActive = true
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 360_000_000)
+                    burstActive = false
+                }
+            }
     }
 }
 
@@ -632,87 +660,150 @@ private struct VinylDiscView: View {
 
     var body: some View {
         ZStack {
-            // Radial dark graphite vinyl base (#1A1A24 -> #07070B)
-            Circle()
-                .fill(
-                    RadialGradient(
-                        stops: [
-                            .init(color: Color(red: 0.027, green: 0.027, blue: 0.043), location: 0.0),  // #07070B
-                            .init(color: Color(red: 0.102, green: 0.102, blue: 0.141), location: 0.46), // #1A1A24
-                            .init(color: Color(red: 0.047, green: 0.047, blue: 0.071), location: 0.78),
-                            .init(color: Color(red: 0.095, green: 0.095, blue: 0.135), location: 1.0)
-                        ],
-                        center: .center,
-                        startRadius: 16,
-                        endRadius: size * 0.5
-                    )
-                )
-                .frame(width: size, height: size)
-
-            // 14 thin concentric vinyl grooves
-            ForEach(0..<14, id: \.self) { idx in
-                let fraction = 0.34 + CGFloat(idx) * 0.044
+            // Rotating vinyl disc body (grooves + center label)
+            ZStack {
                 Circle()
-                    .stroke(Color.white.opacity(0.065), lineWidth: 0.6)
-                    .frame(width: size * fraction, height: size * fraction)
-            }
+                    .fill(
+                        RadialGradient(
+                            stops: [
+                                .init(color: Color(red: 0.020, green: 0.020, blue: 0.035), location: 0.0),
+                                .init(color: Color(red: 0.085, green: 0.082, blue: 0.125), location: 0.38),
+                                .init(color: Color(red: 0.032, green: 0.032, blue: 0.052), location: 0.66),
+                                .init(color: Color(red: 0.075, green: 0.072, blue: 0.115), location: 0.90),
+                                .init(color: Color(red: 0.030, green: 0.030, blue: 0.048), location: 1.0)
+                            ],
+                            center: .center,
+                            startRadius: 20,
+                            endRadius: size * 0.5
+                        )
+                    )
+                    .frame(width: size, height: size)
 
-            // Glossy conical specular highlight at ~5 o'clock (0.16) and ~11 o'clock (0.66)
+                // 20 crisp concentric vinyl grooves
+                ForEach(0..<20, id: \.self) { idx in
+                    let fraction = 0.30 + CGFloat(idx) * 0.034
+                    Circle()
+                        .stroke(
+                            idx % 3 == 0 ? Color.white.opacity(0.085) : Color.white.opacity(0.045),
+                            lineWidth: idx % 4 == 0 ? 0.8 : 0.5
+                        )
+                        .frame(width: size * fraction, height: size * fraction)
+                }
+
+                // Subtle rotating sheen on the grooves so rotation is perceptible
+                Circle()
+                    .fill(
+                        AngularGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: Color.white.opacity(0.05), location: 0.12),
+                                .init(color: .clear, location: 0.25),
+                                .init(color: Color.white.opacity(0.05), location: 0.62),
+                                .init(color: .clear, location: 0.75),
+                                .init(color: .clear, location: 1.0)
+                            ],
+                            center: .center
+                        )
+                    )
+                    .frame(width: size, height: size)
+
+                // Dark glossy center label with violet reflection ring
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                Color(red: 0.15, green: 0.12, blue: 0.25),
+                                Color(red: 0.05, green: 0.05, blue: 0.09)
+                            ],
+                            center: .center,
+                            startRadius: 4,
+                            endRadius: 34
+                        )
+                    )
+                    .frame(width: 64, height: 64)
+                    .overlay(
+                        Circle()
+                            .stroke(
+                                AngularGradient(
+                                    colors: [
+                                        LplayPalette.ambientVioletBright.opacity(0.75),
+                                        Color.white.opacity(0.25),
+                                        LplayPalette.ambientVioletCore.opacity(0.35),
+                                        LplayPalette.ambientVioletBright.opacity(0.75)
+                                    ],
+                                    center: .center
+                                ),
+                                lineWidth: 1.8
+                            )
+                            .padding(5)
+                    )
+                    .overlay(
+                        Circle()
+                            .stroke(Color.white.opacity(0.18), lineWidth: 0.7)
+                    )
+
+                // 10 pt spindle hole
+                Circle()
+                    .fill(Color.black)
+                    .frame(width: 10, height: 10)
+                    .overlay(Circle().stroke(Color.white.opacity(0.28), lineWidth: 0.6))
+            }
+            .rotationEffect(.degrees(isSpinning ? 360 : 0))
+
+            // Stationary diagonal lamp specular glare across the glossy vinyl
             Circle()
                 .fill(
                     AngularGradient(
                         stops: [
                             .init(color: .clear, location: 0.00),
-                            .init(color: .clear, location: 0.09),
-                            .init(color: Color(red: 139/255, green: 92/255, blue: 246/255).opacity(0.25), location: 0.14),
-                            .init(color: Color.white.opacity(0.22), location: 0.18),
-                            .init(color: Color(red: 139/255, green: 92/255, blue: 246/255).opacity(0.18), location: 0.22),
-                            .init(color: .clear, location: 0.29),
+                            .init(color: .clear, location: 0.08),
+                            .init(color: LplayPalette.ambientVioletBright.opacity(0.26), location: 0.13),
+                            .init(color: Color.white.opacity(0.30), location: 0.17),
+                            .init(color: LplayPalette.ambientVioletBright.opacity(0.22), location: 0.21),
+                            .init(color: .clear, location: 0.28),
                             .init(color: .clear, location: 0.56),
-                            .init(color: Color(red: 139/255, green: 92/255, blue: 246/255).opacity(0.25), location: 0.62),
-                            .init(color: Color.white.opacity(0.22), location: 0.67),
-                            .init(color: Color(red: 139/255, green: 92/255, blue: 246/255).opacity(0.20), location: 0.72),
-                            .init(color: .clear, location: 0.79),
+                            .init(color: LplayPalette.ambientVioletBright.opacity(0.28), location: 0.61),
+                            .init(color: Color.white.opacity(0.34), location: 0.65),
+                            .init(color: LplayPalette.ambientVioletBright.opacity(0.22), location: 0.70),
+                            .init(color: .clear, location: 0.78),
                             .init(color: .clear, location: 1.00)
                         ],
                         center: .center
                     )
                 )
                 .frame(width: size, height: size)
+                .allowsHitTesting(false)
 
-            // Outer light rim
-            Circle()
-                .stroke(Color.white.opacity(0.18), lineWidth: 0.8)
-                .frame(width: size, height: size)
-
-            // Dark center label with soft violet label ring
+            // Broad diagonal lamp reflection streak
             Circle()
                 .fill(
-                    RadialGradient(
-                        colors: [Color(red: 0.12, green: 0.11, blue: 0.18), Color(red: 0.04, green: 0.04, blue: 0.06)],
-                        center: .center,
-                        startRadius: 2,
-                        endRadius: 26
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: Color.white.opacity(0.14), location: 0.28),
+                            .init(color: Color(red: 0.85, green: 0.78, blue: 1.0).opacity(0.18), location: 0.36),
+                            .init(color: .clear, location: 0.52),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
                     )
                 )
-                .frame(width: 52, height: 52)
-                .overlay(
-                    Circle()
-                        .stroke(Color(red: 139/255, green: 92/255, blue: 246/255).opacity(0.45), lineWidth: 1.5)
-                        .padding(4)
-                )
-                .overlay(
-                    Circle()
-                        .stroke(Color.white.opacity(0.16), lineWidth: 0.6)
-                )
+                .frame(width: size, height: size)
+                .allowsHitTesting(false)
 
-            // 8 pt spindle hole
+            // Crisp luminous outer rim
             Circle()
-                .fill(Color.black)
-                .frame(width: 8, height: 8)
-                .overlay(Circle().stroke(Color.white.opacity(0.24), lineWidth: 0.5))
+                .stroke(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.28), LplayPalette.ambientVioletBright.opacity(0.24), Color.white.opacity(0.08)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.9
+                )
+                .frame(width: size, height: size)
         }
-        .rotationEffect(.degrees(isSpinning ? 360 : 0))
         .onAppear { syncSpin(shouldAnimate) }
         .onChange(of: shouldAnimate) { _, active in syncSpin(active) }
     }
@@ -728,67 +819,6 @@ private struct VinylDiscView: View {
                 isSpinning = false
             }
         }
-    }
-}
-
-private struct VinylEqualizerBarsView: View {
-    let isAnimating: Bool
-
-    private let specs: [(low: CGFloat, high: CGFloat, dur: Double)] = [
-        (0.22, 0.48, 0.46),
-        (0.30, 0.72, 0.38),
-        (0.38, 0.90, 0.52),
-        (0.26, 0.64, 0.41),
-        (0.44, 0.98, 0.35),
-        (0.34, 0.84, 0.49),
-        (0.30, 0.76, 0.43),
-        (0.42, 0.94, 0.37),
-        (0.28, 0.68, 0.54),
-        (0.32, 0.80, 0.40),
-        (0.22, 0.52, 0.47)
-    ]
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 5) {
-            ForEach(Array(specs.enumerated()), id: \.offset) { _, spec in
-                VinylGPUBar(
-                    lowScale: spec.low,
-                    highScale: spec.high,
-                    duration: spec.dur,
-                    isAnimating: isAnimating
-                )
-            }
-        }
-        .frame(height: 54, alignment: .center)
-    }
-}
-
-private struct VinylGPUBar: View {
-    let lowScale: CGFloat
-    let highScale: CGFloat
-    let duration: Double
-    let isAnimating: Bool
-
-    var body: some View {
-        Capsule()
-            .fill(
-                LinearGradient(
-                    colors: [
-                        Color(red: 0.86, green: 0.80, blue: 1.0).opacity(0.95),
-                        Color(red: 0.48, green: 0.25, blue: 0.96).opacity(0.65)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-            .frame(width: 3, height: 50)
-            .scaleEffect(y: isAnimating ? highScale : lowScale, anchor: .center)
-            .animation(
-                isAnimating
-                    ? .easeInOut(duration: duration).repeatForever(autoreverses: true)
-                    : .easeOut(duration: 0.24),
-                value: isAnimating
-            )
     }
 }
 

@@ -28,7 +28,7 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack(path: $path) {
             ZStack {
-                AmbientTopGlowBackground(topGlowOpacity: 0.18)
+                AppAmbientBackdrop(intensity: 1.0)
 
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 22) {
@@ -78,7 +78,7 @@ struct LibraryView: View {
                                     .font(.system(size: 16, weight: .semibold))
                                     .foregroundStyle(theme.primaryTextColor)
                                     .frame(width: 36, height: 36)
-                                    .liquidGlassCircle()
+                                    .lplayGlassCircle(glowColor: LplayPalette.ambientVioletBright.opacity(0.28), glowRadius: 10)
                             }
                         }
 
@@ -113,13 +113,14 @@ struct LibraryView: View {
                                 .buttonStyle(.plain)
 
                                 if idx < theme.config.enabledLibraryCategories.count - 1 {
-                                    Divider()
-                                        .background(Color.white.opacity(0.08))
+                                    Rectangle()
+                                        .fill(Color.white.opacity(0.08))
+                                        .frame(height: 0.5)
                                         .padding(.leading, 54)
                                 }
                             }
                         }
-                        .liquidGlass(cornerRadius: 18)
+                        .lplayGlassSurface(cornerRadius: 18)
 
                         if !container.playlists.isEmpty {
                             playlistsSection
@@ -238,12 +239,12 @@ struct LibraryView: View {
                                 .font(.system(size: 13, weight: .bold))
                                 .foregroundStyle(theme.primaryTextColor)
                                 .frame(width: 34, height: 34)
-                                .liquidGlassCircle()
+                                .lplayGlassCircle()
                         }
                         .buttonStyle(.pressScale)
                     }
                     .padding(10)
-                    .liquidGlass(cornerRadius: 16)
+                    .lplayGlassSurface(cornerRadius: 16)
                 }
             }
         }
@@ -274,10 +275,9 @@ struct LibraryView: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
                                     Image(systemName: kind.systemImage)
-                                        .font(.system(size: 16, weight: .semibold))
-                                        .foregroundStyle(theme.accentColor)
-                                        .frame(width: 30, height: 30)
-                                        .background(theme.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.95))
+                                        .lplayIconGlassTile(cornerRadius: 10, size: 32, glowTint: theme.accentColor)
                                     Spacer()
                                     Text("\(count)")
                                         .font(.caption.weight(.bold).monospacedDigit())
@@ -294,7 +294,7 @@ struct LibraryView: View {
                             }
                             .frame(width: 170, alignment: .leading)
                             .padding(12)
-                            .adaptiveCard(radius: 14)
+                            .lplayGlassSurface(cornerRadius: 16)
                         }
                         .buttonStyle(.pressScale)
                     }

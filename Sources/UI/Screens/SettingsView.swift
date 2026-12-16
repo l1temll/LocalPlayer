@@ -52,294 +52,556 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack(path: path ?? $sheetPath) {
             ZStack {
-                AmbientTopGlowBackground(topGlowOpacity: 0.18)
+                AppAmbientBackdrop(intensity: 1.0)
 
-                Form {
-                // Prominent Customization Entry
-                Section("Внешний вид и интерфейс") {
-                    Button {
-                        showCustomizationSheet = true
-                    } label: {
-                        HStack(spacing: 14) {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(theme.accentColor)
-                                .frame(width: 38, height: 38)
-                                .overlay(Image(systemName: "paintbrush.pointed.fill").foregroundStyle(theme.onAccentColor))
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 22) {
+                        // 1. Внешний вид и интерфейс
+                        settingsSection(title: "Внешний вид и интерфейс") {
+                            Button {
+                                showCustomizationSheet = true
+                            } label: {
+                                HStack(spacing: 14) {
+                                    Image(systemName: "paintbrush.pointed.fill")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(Color(red: 0.93, green: 0.89, blue: 1.0))
+                                        .lplayIconGlassTile(cornerRadius: 11, size: 40, glowTint: LplayPalette.ambientVioletBright)
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Конструктор интерфейса")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(theme.primaryTextColor)
-                                Text("Цвета, Apple Music стиль, вкладки, плеер, обложки")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Конструктор интерфейса")
+                                            .font(.system(size: 16, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                        Text("Цвета, Apple Music стиль, вкладки, плеер, обложки")
+                                            .font(.caption)
+                                            .foregroundStyle(Color.white.opacity(0.58))
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.white.opacity(0.45))
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 13)
+                                .contentShape(Rectangle())
                             }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
+                            .buttonStyle(.pressScale)
                         }
-                        .padding(.vertical, 4)
-                    }
-                }
 
-                Section {
-                    Button {
-                        showEqualizerSheet = true
-                    } label: {
-                        HStack(spacing: 14) {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(theme.accentColor.opacity(0.18))
-                                .frame(width: 38, height: 38)
-                                .overlay(Image(systemName: "slider.vertical.3").foregroundStyle(theme.accentColor))
+                        // 2. Звук и эффекты
+                        settingsSection(title: "Звук и эффекты") {
+                            Button {
+                                showEqualizerSheet = true
+                            } label: {
+                                HStack(spacing: 14) {
+                                    Image(systemName: "slider.vertical.3")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(Color(red: 0.93, green: 0.89, blue: 1.0))
+                                        .lplayIconGlassTile(cornerRadius: 11, size: 40, glowTint: LplayPalette.accentGlowPurple)
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Эквалайзер и эффекты")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(theme.primaryTextColor)
-                                Text(effects.config.preset.rawValue)
-                                    .font(.caption)
-                                    .foregroundStyle(theme.secondaryTextColor)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Эквалайзер и эффекты")
+                                            .font(.system(size: 16, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                        Text(effects.config.preset.rawValue)
+                                            .font(.caption)
+                                            .foregroundStyle(Color.white.opacity(0.58))
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.white.opacity(0.45))
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 13)
+                                .contentShape(Rectangle())
                             }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
+                            .buttonStyle(.pressScale)
+
+                            settingsDivider
+
+                            Toggle("Плавные переходы (Crossfade)", isOn: $player.crossfadeEnabled)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(.white)
+                                .tint(LplayPalette.accentGlowPurple)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 11)
+                                .lplayToggleGlow(isOn: player.crossfadeEnabled)
+
+                            if player.crossfadeEnabled {
+                                settingsDivider
+
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack {
+                                        Text("Длительность перехода")
+                                            .font(.system(size: 15, weight: .medium))
+                                            .foregroundStyle(.white)
+                                        Spacer()
+                                        Text("\(Int(player.crossfadeSeconds)) сек")
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(Color(red: 0.85, green: 0.78, blue: 1.0))
+                                            .monospacedDigit()
+                                    }
+                                    GlowingCrossfadeSlider(value: $player.crossfadeSeconds, range: 1...10)
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+                            }
                         }
-                        .padding(.vertical, 4)
-                    }
 
-                    Toggle("Плавные переходы (Crossfade)", isOn: $player.crossfadeEnabled)
-
-                    if player.crossfadeEnabled {
-                        VStack(alignment: .leading, spacing: 6) {
+                        // 3. Качество аудио
+                        settingsSection(
+                            title: "Качество аудио",
+                            footer: player.audioQualitySettings.dependStreamQualityOnSettings
+                                ? "Онлайн-поток использует выбранный режим независимо от качества скачивания в офлайн."
+                                : "Онлайн-поток всегда играет в максимальном доступном качестве независимо от типа сети."
+                        ) {
                             HStack {
-                                Text("Длительность перехода")
+                                Text("Качество скачивания")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(.white)
                                 Spacer()
-                                Text("\(Int(player.crossfadeSeconds)) сек")
-                                    .foregroundStyle(theme.accentColor)
-                                    .monospacedDigit()
+                                Picker("Качество скачивания", selection: $player.audioQualitySettings.downloadQuality) {
+                                    ForEach(AudioQualityTier.allCases) { tier in
+                                        Text(tier.rawValue).tag(tier)
+                                    }
+                                }
+                                .labelsHidden()
+                                .tint(Color.white.opacity(0.75))
                             }
-                            Slider(value: $player.crossfadeSeconds, in: 1...10, step: 1)
-                                .tint(theme.accentColor)
-                        }
-                    }
-                } header: {
-                    Text("Звук и эффекты")
-                }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
 
-                Section {
-                    Picker("Качество скачивания", selection: $player.audioQualitySettings.downloadQuality) {
-                        ForEach(AudioQualityTier.allCases) { tier in
-                            Text(tier.rawValue).tag(tier)
-                        }
-                    }
+                            settingsDivider
 
-                    Toggle("Отдельное качество для потока (без скачивания)", isOn: $player.audioQualitySettings.dependStreamQualityOnSettings)
+                            Toggle("Отдельное качество для потока (без скачивания)", isOn: $player.audioQualitySettings.dependStreamQualityOnSettings)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(.white)
+                                .tint(LplayPalette.accentGlowPurple)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 11)
+                                .lplayToggleGlow(isOn: player.audioQualitySettings.dependStreamQualityOnSettings)
 
-                    if player.audioQualitySettings.dependStreamQualityOnSettings {
-                        Picker("Качество онлайн-потока", selection: $player.audioQualitySettings.streamingMode) {
-                            ForEach(StreamingQualityMode.allCases) { mode in
-                                Text(mode.rawValue).tag(mode)
+                            if player.audioQualitySettings.dependStreamQualityOnSettings {
+                                settingsDivider
+
+                                HStack {
+                                    Text("Качество онлайн-потока")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(.white)
+                                    Spacer()
+                                    Picker("Качество онлайн-потока", selection: $player.audioQualitySettings.streamingMode) {
+                                        ForEach(StreamingQualityMode.allCases) { mode in
+                                            Text(mode.rawValue).tag(mode)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .tint(Color.white.opacity(0.75))
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
                             }
                         }
-                    }
-                } header: {
-                    Text("Качество аудио")
-                } footer: {
-                    Text(player.audioQualitySettings.dependStreamQualityOnSettings
-                         ? "Онлайн-поток использует выбранный режим независимо от качества скачивания в офлайн."
-                         : "Онлайн-поток всегда играет в максимальном доступном качестве независимо от типа сети.")
-                }
 
-                Section("Загрузки и «Моя волна»") {
-                    Toggle("Скачивать только по Wi-Fi", isOn: $downloads.wifiOnly)
+                        // 4. Загрузки и «Моя волна»
+                        settingsSection(title: "Загрузки и «Моя волна»") {
+                            Toggle("Скачивать только по Wi-Fi", isOn: $downloads.wifiOnly)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(.white)
+                                .tint(LplayPalette.accentGlowPurple)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 11)
+                                .lplayToggleGlow(isOn: downloads.wifiOnly)
 
-                    Toggle("Качать при выключенном экране", isOn: $downloads.backgroundDownloadKeepAlive)
+                            settingsDivider
 
-                    Stepper(value: $downloads.maxConcurrentDownloads, in: 1...4) {
-                        HStack {
-                            Text("Параллельных загрузок")
-                            Spacer()
-                            Text("\(downloads.maxConcurrentDownloads)")
-                                .foregroundStyle(.secondary)
+                            Toggle("Качать при выключенном экране", isOn: $downloads.backgroundDownloadKeepAlive)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(.white)
+                                .tint(LplayPalette.accentGlowPurple)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 11)
+                                .lplayToggleGlow(isOn: downloads.backgroundDownloadKeepAlive)
+
+                            settingsDivider
+
+                            Stepper(value: $downloads.maxConcurrentDownloads, in: 1...4) {
+                                HStack {
+                                    Text("Параллельных загрузок")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(.white)
+                                    Spacer()
+                                    Text("\(downloads.maxConcurrentDownloads)")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(Color.white.opacity(0.65))
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+
+                            settingsDivider
+
+                            Toggle("Автоматически скачивать избранное", isOn: $autoDownloadLiked)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(.white)
+                                .tint(LplayPalette.accentGlowPurple)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 11)
+                                .lplayToggleGlow(isOn: autoDownloadLiked)
+
+                            settingsDivider
+
+                            Toggle("Подмешивать похожие треки из сети в волну", isOn: $player.mixOnlineRecommendations)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(.white)
+                                .tint(LplayPalette.accentGlowPurple)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 11)
+                                .lplayToggleGlow(isOn: player.mixOnlineRecommendations)
                         }
-                    }
 
-                    Toggle("Автоматически скачивать избранное", isOn: $autoDownloadLiked)
+                        // 5. Хранилище и целостность
+                        settingsSection(title: "Хранилище и целостность") {
+                            NavigationLink(value: AppNavRoute.manageOffline) {
+                                HStack {
+                                    Text("Музыка офлайн")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(.white)
+                                    Spacer()
+                                    Text(StorageManager.formatBytes(usedMusicBytes))
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(Color.white.opacity(0.58))
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.white.opacity(0.45))
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 13)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
 
-                    Toggle("Подмешивать похожие треки из сети в волну", isOn: $player.mixOnlineRecommendations)
-                }
+                            settingsDivider
 
-                Section("Хранилище и целостность") {
-                    NavigationLink(value: AppNavRoute.manageOffline) {
-                        LabeledContent("Музыка офлайн", value: StorageManager.formatBytes(usedMusicBytes))
-                    }
-                    LabeledContent("Кэш обложек", value: StorageManager.formatBytes(usedArtworkBytes))
-                    LabeledContent("Свободно на iPhone", value: StorageManager.formatBytes(freeDeviceBytes))
+                            settingsLabeledRow("Кэш обложек", value: StorageManager.formatBytes(usedArtworkBytes))
 
-                    Button("Проверить целостность файлов") {
-                        Task {
-                            let liveIDs = await downloads.reconcileActiveBackgroundTasks()
-                            let result = await Task.detached(priority: .utility) {
-                                let fixedMissing = DatabaseManager.shared.verifyOfflineIntegrity(activeDownloadTrackIDs: liveIDs)
-                                let fixedBroken = await DatabaseManager.shared.verifyOfflineAudioDecodability()
-                                let cleaned = DatabaseManager.shared.cleanupOrphanedDiskFiles()
-                                return (fixedMissing + fixedBroken, cleaned)
-                            }.value
-                            container.reloadLibrary()
-                            if result.0 == 0 && result.1 == 0 {
-                                container.showToast("Все файлы на месте и декодируются")
+                            settingsDivider
+
+                            settingsLabeledRow("Свободно на iPhone", value: StorageManager.formatBytes(freeDeviceBytes))
+
+                            settingsDivider
+
+                            Button {
+                                Task {
+                                    let liveIDs = await downloads.reconcileActiveBackgroundTasks()
+                                    let result = await Task.detached(priority: .utility) {
+                                        let fixedMissing = DatabaseManager.shared.verifyOfflineIntegrity(activeDownloadTrackIDs: liveIDs)
+                                        let fixedBroken = await DatabaseManager.shared.verifyOfflineAudioDecodability()
+                                        let cleaned = DatabaseManager.shared.cleanupOrphanedDiskFiles()
+                                        return (fixedMissing + fixedBroken, cleaned)
+                                    }.value
+                                    container.reloadLibrary()
+                                    if result.0 == 0 && result.1 == 0 {
+                                        container.showToast("Все файлы на месте и декодируются")
+                                    } else {
+                                        container.showToast("Исправлено: \(result.0), удалено лишних файлов: \(result.1)")
+                                    }
+                                    await refreshStorageMetrics()
+                                }
+                            } label: {
+                                Text("Проверить целостность файлов")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(Color(red: 0.78, green: 0.66, blue: 1.0))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 13)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            settingsDivider
+
+                            Button {
+                                StorageManager.shared.clearArtworkCache()
+                                DatabaseManager.shared.clearAllArtworkPaths()
+                                container.reloadLibrary()
+                                container.showToast("Кэш обложек очищен")
+                                Task { await refreshStorageMetrics() }
+                            } label: {
+                                Text("Очистить кэш обложек")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 13)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if container.tracks.contains(where: { $0.isAvailableOffline && $0.sourceID != "local" }) {
+                                settingsDivider
+
+                                Button(role: .destructive) {
+                                    showDeleteAllOfflineConfirm = true
+                                } label: {
+                                    Text("Удалить всю загруженную музыку (\(StorageManager.formatBytes(removableOfflineBytes)))")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(Color(red: 1.0, green: 0.38, blue: 0.44))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 13)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        // 6. Настройки парсеров без пересборки
+                        settingsSection(
+                            title: "Настройки парсеров без пересборки",
+                            footer: "Регион US рекомендуется для стабильного поиска в YouTube Music. По ссылке GitHub Raw можно обновлять версии клиентов в JSON без пересборки .ipa."
+                        ) {
+                            HStack {
+                                Text("Регион YouTube (gl)")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(.white)
+                                Spacer()
+                                TextField("US", text: $ytRegion)
+                                    .multilineTextAlignment(.trailing)
+                                    .textInputAutocapitalization(.characters)
+                                    .autocorrectionDisabled()
+                                    .frame(width: 70)
+                                    .foregroundStyle(.white)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+
+                            settingsDivider
+
+                            SecureField("YouTube Cookie (опционально, хранится в Keychain)", text: $ytCookie)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.system(size: 15))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+
+                            settingsDivider
+
+                            SecureField("YouTube PO Token (опционально, хранится в Keychain)", text: $ytPoToken)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.system(size: 15))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+
+                            settingsDivider
+
+                            Button {
+                                ProviderRegistry.shared.updateLocalYouTubeOverrides(
+                                    region: ytRegion,
+                                    cookie: ytCookie,
+                                    poToken: ytPoToken
+                                )
+                                container.showToast("Параметры YouTube сохранены")
+                            } label: {
+                                Text("Сохранить параметры YouTube")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(Color(red: 0.78, green: 0.66, blue: 1.0))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 13)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            settingsDivider
+
+                            TextField("URL JSON-конфига (GitHub Raw)", text: $remoteConfigURL)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .keyboardType(.URL)
+                                .font(.system(size: 15))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+
+                            settingsDivider
+
+                            Button {
+                                refreshConfig()
+                            } label: {
+                                HStack {
+                                    Text("Обновить версии клиентов с GitHub")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(.white)
+                                    Spacer()
+                                    if isUpdatingConfig { ProgressView().tint(.white) }
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 13)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(remoteConfigURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isUpdatingConfig)
+                        }
+
+                        // 7. Импорт Spotify 400+ треков
+                        settingsSection(
+                            title: "Импорт Spotify 400+ треков",
+                            footer: "Опционально: публичные плейлисты до 2000 треков теперь загружаются автоматически и без ключей. Client ID + Secret (из developer.spotify.com) нужны только как резерв."
+                        ) {
+                            SecureField("Spotify Client ID (опционально, Keychain)", text: $spClientID)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.system(size: 15))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+
+                            settingsDivider
+
+                            SecureField("Spotify Client Secret (опционально, Keychain)", text: $spClientSecret)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.system(size: 15))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+
+                            settingsDivider
+
+                            SecureField("Spotify sp_dc Cookie (опционально, Keychain)", text: $spDc)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(.system(size: 15))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+
+                            settingsDivider
+
+                            Button {
+                                ProviderRegistry.shared.updateLocalSpotifyOverrides(
+                                    clientID: spClientID,
+                                    clientSecret: spClientSecret,
+                                    spDc: spDc
+                                )
+                                container.showToast("Параметры Spotify сохранены в Keychain")
+                            } label: {
+                                Text("Сохранить ключи Spotify")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(Color(red: 0.78, green: 0.66, blue: 1.0))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 13)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        // 8. Рекомендации и резервная копия
+                        settingsSection(
+                            title: "Рекомендации и резервная копия",
+                            footer: "JSON-копия сохраняет список треков, плейлисты и оценки, но не включает сами аудиофайлы и историю прослушиваний. Стриминговые треки (SC/YT) можно будет скачать заново, а локальные файлы необходимо хранить отдельно и при необходимости повторно импортировать."
+                        ) {
+                            if let url = backupFileURL {
+                                ShareLink(item: url) {
+                                    Label("Поделиться резервной копией (JSON)", systemImage: "square.and.arrow.up")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(Color(red: 0.78, green: 0.66, blue: 1.0))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 13)
+                                        .contentShape(Rectangle())
+                                }
+
+                                settingsDivider
+
+                                Button {
+                                    prepareBackup()
+                                } label: {
+                                    Text("Обновить файл резервной копии")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(.white)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 13)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isProcessingBackup)
                             } else {
-                                container.showToast("Исправлено: \(result.0), удалено лишних файлов: \(result.1)")
+                                Button {
+                                    prepareBackup()
+                                } label: {
+                                    HStack {
+                                        Text("Подготовить экспорт медиатеки (JSON)")
+                                            .font(.system(size: 15, weight: .medium))
+                                            .foregroundStyle(.white)
+                                        Spacer()
+                                        if isProcessingBackup { ProgressView().tint(.white) }
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 13)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isProcessingBackup)
                             }
-                            await refreshStorageMetrics()
-                        }
-                    }
 
-                    Button("Очистить кэш обложек") {
-                        StorageManager.shared.clearArtworkCache()
-                        DatabaseManager.shared.clearAllArtworkPaths()
-                        container.reloadLibrary()
-                        container.showToast("Кэш обложек очищен")
-                        Task { await refreshStorageMetrics() }
-                    }
+                            settingsDivider
 
-                    if container.tracks.contains(where: { $0.isAvailableOffline && $0.sourceID != "local" }) {
-                        Button("Удалить всю загруженную музыку (\(StorageManager.formatBytes(removableOfflineBytes)))", role: .destructive) {
-                            showDeleteAllOfflineConfirm = true
-                        }
-                    }
-                }
-
-                Section {
-                    HStack {
-                        Text("Регион YouTube (gl)")
-                        Spacer()
-                        TextField("US", text: $ytRegion)
-                            .multilineTextAlignment(.trailing)
-                            .textInputAutocapitalization(.characters)
-                            .autocorrectionDisabled()
-                            .frame(width: 70)
-                    }
-
-                    SecureField("YouTube Cookie (опционально, хранится в Keychain)", text: $ytCookie)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    SecureField("YouTube PO Token (опционально, хранится в Keychain)", text: $ytPoToken)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    Button("Сохранить параметры YouTube") {
-                        ProviderRegistry.shared.updateLocalYouTubeOverrides(
-                            region: ytRegion,
-                            cookie: ytCookie,
-                            poToken: ytPoToken
-                        )
-                        container.showToast("Параметры YouTube сохранены")
-                    }
-                    .foregroundStyle(theme.accentColor)
-
-                    TextField("URL JSON-конфига (GitHub Raw)", text: $remoteConfigURL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-
-                    Button {
-                        refreshConfig()
-                    } label: {
-                        HStack {
-                            Text("Обновить версии клиентов с GitHub")
-                            Spacer()
-                            if isUpdatingConfig { ProgressView() }
-                        }
-                    }
-                    .disabled(remoteConfigURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isUpdatingConfig)
-                } header: {
-                    Text("Настройки парсеров без пересборки")
-                } footer: {
-                    Text("Регион US рекомендуется для стабильного поиска в YouTube Music. По ссылке GitHub Raw можно обновлять версии клиентов в JSON без пересборки .ipa.")
-                }
-
-                Section {
-                    SecureField("Spotify Client ID (опционально, Keychain)", text: $spClientID)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    SecureField("Spotify Client Secret (опционально, Keychain)", text: $spClientSecret)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    SecureField("Spotify sp_dc Cookie (опционально, Keychain)", text: $spDc)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    Button("Сохранить ключи Spotify") {
-                        ProviderRegistry.shared.updateLocalSpotifyOverrides(
-                            clientID: spClientID,
-                            clientSecret: spClientSecret,
-                            spDc: spDc
-                        )
-                        container.showToast("Параметры Spotify сохранены в Keychain")
-                    }
-                    .foregroundStyle(theme.accentColor)
-                } header: {
-                    Text("Импорт Spotify 400+ треков")
-                } footer: {
-                    Text("Опционально: публичные плейлисты до 2000 треков теперь загружаются автоматически и без ключей. Client ID + Secret (из developer.spotify.com) нужны только как резерв.")
-                }
-
-                Section {
-                    if let url = backupFileURL {
-                        ShareLink(item: url) {
-                            Label("Поделиться резервной копией (JSON)", systemImage: "square.and.arrow.up")
-                        }
-                        Button("Обновить файл резервной копии") {
-                            prepareBackup()
-                        }
-                        .disabled(isProcessingBackup)
-                    } else {
-                        Button {
-                            prepareBackup()
-                        } label: {
-                            HStack {
-                                Text("Подготовить экспорт медиатеки (JSON)")
-                                Spacer()
-                                if isProcessingBackup { ProgressView() }
+                            Button {
+                                showRestoreImporter = true
+                            } label: {
+                                Text("Восстановить медиатеку из JSON")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 13)
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .disabled(isProcessingBackup)
+
+                            settingsDivider
+
+                            Button(role: .destructive) {
+                                showResetConfirm = true
+                            } label: {
+                                Text("Сбросить историю и «Мою волну»")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(Color(red: 1.0, green: 0.38, blue: 0.44))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 13)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .disabled(isProcessingBackup)
-                    }
 
-                    Button("Восстановить медиатеку из JSON") {
-                        showRestoreImporter = true
+                        // 9. Приложение и обновления
+                        settingsSection(
+                            title: "Приложение и обновления",
+                            footer: "Устанавливайте новый .ipa поверх установленного приложения (не удаляя его), чтобы вся скачанная музыка, база и история сохранились."
+                        ) {
+                            settingsLabeledRow("Приложение", value: "lplay")
+                            settingsDivider
+                            settingsLabeledRow("Версия", value: appVersion)
+                            settingsDivider
+                            settingsLabeledRow("Bundle ID", value: bundleID)
+                        }
                     }
-                    .disabled(isProcessingBackup)
-
-                    Button("Сбросить историю и «Мою волну»", role: .destructive) {
-                        showResetConfirm = true
-                    }
-                } header: {
-                    Text("Рекомендации и резервная копия")
-                } footer: {
-                    Text("JSON-копия сохраняет список треков, плейлисты и оценки, но не включает сами аудиофайлы и историю прослушиваний. Стриминговые треки (SC/YT) можно будет скачать заново, а локальные файлы необходимо хранить отдельно и при необходимости повторно импортировать.")
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 20)
                 }
-
-                Section {
-                    LabeledContent("Приложение", value: "lplay")
-                    LabeledContent("Версия", value: appVersion)
-                    LabeledContent("Bundle ID", value: bundleID)
-                } header: {
-                    Text("Приложение и обновления")
-                } footer: {
-                    Text("Устанавливайте новый .ipa поверх установленного приложения (не удаляя его), чтобы вся скачанная музыка, база и история сохранились.")
-                }
-            }
-            .scrollContentBackground(.hidden)
-            .contentMargins(.bottom, isPresentedAsSheet ? 20 : bottomScrollClearance, for: .scrollContent)
+                .contentMargins(.bottom, isPresentedAsSheet ? 20 : bottomScrollClearance, for: .scrollContent)
             }
             .navigationTitle("Настройки")
+            .navigationBarTitleDisplayMode(.inline)
             .withAppNavDestinations()
             .toolbar {
                 if isPresentedAsSheet {
@@ -404,6 +666,54 @@ struct SettingsView: View {
                 Text("Освободится \(StorageManager.formatBytes(removableOfflineBytes)). Треки останутся в плейлистах и избранном; локально импортированные файлы не будут удалены.")
             }
         }
+    }
+
+    private func settingsSection<Content: View>(
+        title: String,
+        footer: String? = nil,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title.uppercased())
+                .font(.system(size: 11.5, weight: .semibold))
+                .tracking(0.8)
+                .foregroundStyle(Color.white.opacity(0.48))
+                .padding(.horizontal, 6)
+
+            VStack(spacing: 0) {
+                content()
+            }
+            .lplayGlassSurface(cornerRadius: 18)
+
+            if let footer {
+                Text(footer)
+                    .font(.caption)
+                    .foregroundStyle(Color.white.opacity(0.46))
+                    .padding(.horizontal, 6)
+            }
+        }
+    }
+
+    private var settingsDivider: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.08))
+            .frame(height: 0.5)
+            .padding(.leading, 16)
+    }
+
+    private func settingsLabeledRow(_ title: String, value: String) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.white)
+            Spacer()
+            Text(value)
+                .font(.system(size: 14))
+                .foregroundStyle(Color.white.opacity(0.58))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 13)
     }
 
     @MainActor
@@ -499,5 +809,59 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+}
+
+private struct GlowingCrossfadeSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+
+    var body: some View {
+        let span = max(range.upperBound - range.lowerBound, 1)
+        let progress = min(max((value - range.lowerBound) / span, 0), 1)
+
+        GeometryReader { geo in
+            let w = max(geo.size.width, 1)
+            let knobSize: CGFloat = 20
+            let trackWidth = max(w - knobSize, 1)
+            let knobX = trackWidth * progress
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.16))
+                    .frame(height: 4.5)
+
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color.white,
+                                LplayPalette.accentGlowPurple
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .frame(width: max(4.5, knobX + knobSize * 0.5), height: 4.5)
+                    .shadow(color: LplayPalette.accentGlowPurple.opacity(0.65), radius: 7)
+
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: knobSize, height: knobSize)
+                    .shadow(color: LplayPalette.accentGlowPurple.opacity(0.82), radius: 8)
+                    .offset(x: knobX)
+            }
+            .frame(maxHeight: .infinity, alignment: .center)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { drag in
+                        let ratio = min(max((drag.location.x - knobSize * 0.5) / trackWidth, 0), 1)
+                        let stepped = (range.lowerBound + ratio * span).rounded()
+                        value = min(max(stepped, range.lowerBound), range.upperBound)
+                    }
+            )
+        }
+        .frame(height: 26)
     }
 }

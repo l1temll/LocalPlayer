@@ -40,7 +40,7 @@ struct SearchView: View {
     var body: some View {
         NavigationStack(path: $path) {
             ZStack {
-                AmbientTopGlowBackground(topGlowOpacity: 0.18)
+                AppAmbientBackdrop(intensity: 1.0)
 
                 VStack(spacing: 0) {
                     VStack(spacing: 12) {
@@ -73,9 +73,9 @@ struct SearchView: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .liquidGlass(cornerRadius: 15)
+                        .lplayGlassSurface(cornerRadius: 15)
 
-                        // Sliding Liquid Glass Segmented Control
+                        // Sliding Luminous Liquid Glass Segmented Control
                         HStack(spacing: 4) {
                             ForEach(SearchScope.allCases, id: \.self) { scopeItem in
                                 let active = (session.scope == scopeItem)
@@ -90,7 +90,7 @@ struct SearchView: View {
                                 } label: {
                                     Text(scopeItem.rawValue)
                                         .font(.system(size: 12.5, weight: active ? .bold : .medium))
-                                        .foregroundStyle(active ? theme.primaryTextColor : theme.secondaryTextColor)
+                                        .foregroundStyle(active ? Color.white : theme.secondaryTextColor)
                                         .lineLimit(1)
                                         .minimumScaleFactor(0.85)
                                         .frame(maxWidth: .infinity)
@@ -98,10 +98,30 @@ struct SearchView: View {
                                         .background {
                                             if active {
                                                 Capsule()
-                                                    .fill(Color.white.opacity(0.13))
-                                                    .overlay(
-                                                        Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.5)
+                                                    .fill(
+                                                        LinearGradient(
+                                                            colors: [
+                                                                LplayPalette.ambientVioletBright.opacity(0.55),
+                                                                LplayPalette.ambientVioletCore.opacity(0.42)
+                                                            ],
+                                                            startPoint: .topLeading,
+                                                            endPoint: .bottomTrailing
+                                                        )
                                                     )
+                                                    .overlay(
+                                                        Capsule().strokeBorder(
+                                                            LinearGradient(
+                                                                colors: [
+                                                                    Color(red: 0.94, green: 0.90, blue: 1.0).opacity(0.45),
+                                                                    Color.white.opacity(0.10)
+                                                                ],
+                                                                startPoint: .topLeading,
+                                                                endPoint: .bottomTrailing
+                                                            ),
+                                                            lineWidth: 0.9
+                                                        )
+                                                    )
+                                                    .shadow(color: LplayPalette.ambientVioletBright.opacity(0.48), radius: 10, y: 2)
                                                     .matchedGeometryEffect(id: "searchScopePill", in: scopePillNamespace)
                                             }
                                         }
@@ -111,7 +131,7 @@ struct SearchView: View {
                             }
                         }
                         .padding(4)
-                        .liquidGlassCapsule()
+                        .lplayGlassCapsule()
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 6)
@@ -272,18 +292,17 @@ struct SearchView: View {
 
     private func browseCard(title: String, subtitle: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 9) {
                 HStack {
                     Image(systemName: icon)
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(tint)
-                        .frame(width: 32, height: 32)
-                        .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .lplayIconGlassTile(cornerRadius: 10, size: 32, glowTint: tint)
                     Spacer()
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(theme.primaryTextColor)
                         .lineLimit(1)
                     Text(subtitle)
@@ -292,9 +311,23 @@ struct SearchView: View {
                         .lineLimit(1)
                 }
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, minHeight: 96, alignment: .leading)
-            .liquidGlass(cornerRadius: 18, tint: tint.opacity(0.14))
+            .padding(13)
+            .frame(maxWidth: .infinity, minHeight: 92, alignment: .leading)
+            .background(alignment: .topLeading) {
+                RadialGradient(
+                    stops: [
+                        .init(color: tint.opacity(0.28), location: 0.0),
+                        .init(color: tint.opacity(0.08), location: 0.48),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    center: UnitPoint(x: 0.16, y: 0.24),
+                    startRadius: 2,
+                    endRadius: 68
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .allowsHitTesting(false)
+            }
+            .lplayGlassSurface(cornerRadius: 18)
         }
         .buttonStyle(.pressScale)
     }

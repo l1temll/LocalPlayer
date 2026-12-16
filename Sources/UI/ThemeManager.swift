@@ -474,8 +474,8 @@ struct AdaptiveCardModifier: ViewModifier {
                         shape: shape,
                         tintColor: LplayPalette.glassFill,
                         useNativeIOS26Glass: false,
-                        rimTopOpacity: max(0.24, theme.config.borderOpacity),
-                        rimBottomOpacity: 0.05
+                        rimTopOpacity: max(0.32, theme.config.borderOpacity),
+                        rimBottomOpacity: 0.04
                     )
                 )
         case .bordered:
@@ -562,15 +562,15 @@ enum ArtworkColorExtractor {
             return cached
         }
 
-        // Delicate cool silvery-violet halo for bright/white/grayscale covers
+        // Noble cool lavender-silvery-violet halo for bright/white/grayscale covers
         let neutralSlate = [
-            Color(red: 0.25, green: 0.22, blue: 0.36),
-            Color(red: 0.14, green: 0.13, blue: 0.23),
-            Color(red: 0.08, green: 0.08, blue: 0.13)
+            Color(red: 0.48, green: 0.42, blue: 0.72),
+            Color(red: 0.30, green: 0.24, blue: 0.56),
+            Color(red: 0.16, green: 0.14, blue: 0.32)
         ]
 
         guard let cgImage = image?.cgImage else {
-            return [fallbackAccent.opacity(0.45), Color(red: 0.12, green: 0.10, blue: 0.16)]
+            return [fallbackAccent.opacity(0.68), LplayPalette.ambientVioletCore.opacity(0.45), LplayPalette.ambientVioletMid.opacity(0.28)]
         }
 
         let width = 12
@@ -616,22 +616,22 @@ enum ArtworkColorExtractor {
         let result: [Color]
         if colorfulSamples.count >= 3 {
             let sorted = colorfulSamples.sorted { ($0.sat * (0.4 + 0.6 * $0.lum)) > ($1.sat * (0.4 + 0.6 * $1.lum)) }
-            let primary = normalizeGlowRGB(sorted[0], targetMin: 0.28, targetMax: 0.72)
+            let primary = normalizeGlowRGB(sorted[0], targetMin: 0.38, targetMax: 0.88)
             let secondaryRaw = sorted[min(sorted.count / 3, sorted.count - 1)]
-            let secondary = normalizeGlowRGB(secondaryRaw, targetMin: 0.20, targetMax: 0.58)
+            let secondary = normalizeGlowRGB(secondaryRaw, targetMin: 0.28, targetMax: 0.72)
             let tertiaryRaw = sorted[min((sorted.count * 2) / 3, sorted.count - 1)]
-            let tertiary = normalizeGlowRGB(tertiaryRaw, targetMin: 0.14, targetMax: 0.44)
+            let tertiary = normalizeGlowRGB(tertiaryRaw, targetMin: 0.18, targetMax: 0.54)
             result = [primary, secondary, tertiary]
         } else {
-            // Bright/white/grayscale cover art -> calm, refined neutral slate glow without glare
+            // Bright/white/grayscale cover art -> luminous cool lavender-silvery / deep violet halo
             let avgLum = pixelCount > 0 ? totalLum / Double(pixelCount) : 0.5
-            if avgLum > 0.68 {
+            if avgLum > 0.62 {
                 result = neutralSlate
             } else {
                 result = [
-                    Color(red: 0.20, green: 0.20, blue: 0.26),
-                    Color(red: 0.12, green: 0.12, blue: 0.16),
-                    Color(red: 0.07, green: 0.07, blue: 0.10)
+                    Color(red: 0.36, green: 0.32, blue: 0.58),
+                    Color(red: 0.22, green: 0.19, blue: 0.42),
+                    Color(red: 0.12, green: 0.11, blue: 0.24)
                 ]
             }
         }

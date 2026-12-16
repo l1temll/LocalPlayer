@@ -57,7 +57,7 @@ struct DownloadsView: View {
     var body: some View {
         NavigationStack(path: $path) {
             ZStack {
-                AmbientTopGlowBackground(topGlowOpacity: 0.18)
+                AppAmbientBackdrop(intensity: 1.0)
 
                 List {
                     summaryCard
@@ -175,6 +175,7 @@ struct DownloadsView: View {
                 .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
             }
             .navigationTitle("Загрузки")
+            .navigationBarTitleDisplayMode(.inline)
             .withAppNavDestinations()
             .confirmationDialog(
                 "Удалить всю загруженную музыку?",
@@ -222,36 +223,62 @@ struct DownloadsView: View {
 
     private var summaryCard: some View {
         let total = max(container.tracks.count, 1)
-        let ratio = Double(downloadedTracks.count) / Double(total)
+        let ratio = min(max(Double(downloadedTracks.count) / Double(total), 0), 1)
+        let cardShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
 
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 15) {
             Button {
                 path.append(AppNavRoute.manageOffline)
             } label: {
                 HStack {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("\(downloadedTracks.count) из \(container.tracks.count) треков офлайн")
                             .font(.system(size: 17, weight: .bold))
-                            .foregroundStyle(theme.primaryTextColor)
+                            .foregroundStyle(.white)
                         Text("Занято: \(StorageManager.formatBytes(usedBytes)) • Свободно: \(StorageManager.formatBytes(freeBytes))")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.white.opacity(0.60))
                     }
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.white.opacity(0.55))
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
-            ProgressView(value: ratio)
-                .tint(theme.offlineGreen)
+            // Thin glowing green-to-violet offline progress bar
+            GeometryReader { geo in
+                let fillWidth = max(6, geo.size.width * ratio)
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.12))
+                        .frame(height: 5.5)
+
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.19, green: 0.86, blue: 0.48),
+                                    Color(red: 0.56, green: 0.36, blue: 0.98)
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: ratio > 0 ? fillWidth : 0, height: 5.5)
+                        .shadow(color: Color(red: 0.25, green: 0.84, blue: 0.56).opacity(0.58), radius: 6)
+                }
+                .frame(maxHeight: .infinity, alignment: .center)
+            }
+            .frame(height: 10)
 
             Toggle("Качать при выключенном экране", isOn: $downloads.backgroundDownloadKeepAlive)
                 .font(.subheadline.weight(.medium))
-                .tint(theme.accentColor)
+                .foregroundStyle(.white)
+                .tint(LplayPalette.accentGlowPurple)
+                .lplayToggleGlow(isOn: downloads.backgroundDownloadKeepAlive)
 
             HStack(spacing: 10) {
                 Button {
@@ -263,10 +290,40 @@ struct DownloadsView: View {
                 } label: {
                     Label(downloads.isPaused ? "Продолжить" : "Пауза", systemImage: downloads.isPaused ? "play.fill" : "pause.fill")
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
-                        .liquidGlass(cornerRadius: 14, tint: theme.accentColor.opacity(0.22))
-                        .foregroundStyle(theme.primaryTextColor)
+                        .padding(.vertical, 12)
+                        .background {
+                            ZStack {
+                                Capsule().fill(.ultraThinMaterial)
+                                Capsule().fill(
+                                    LinearGradient(
+                                        colors: [
+                                            LplayPalette.ambientVioletBright.opacity(0.46),
+                                            LplayPalette.ambientVioletCore.opacity(0.38),
+                                            Color(red: 0.16, green: 0.10, blue: 0.32).opacity(0.45)
+                                        ],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                )
+                            }
+                        }
+                        .overlay(
+                            Capsule().strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color(red: 0.93, green: 0.89, blue: 1.0).opacity(0.42),
+                                        Color.white.opacity(0.14),
+                                        Color.white.opacity(0.05)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 0.9
+                            )
+                        )
+                        .shadow(color: LplayPalette.ambientVioletBright.opacity(0.42), radius: 14, y: 4)
                 }
                 .buttonStyle(.pressScale)
 
@@ -277,12 +334,11 @@ struct DownloadsView: View {
                         Label("Повторить (\(failedTracks.count))", systemImage: "arrow.clockwise")
                             .font(.caption.weight(.semibold))
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(theme.elevatedColor)
-                            .foregroundStyle(theme.primaryTextColor)
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .padding(.vertical, 11)
+                            .lplayGlassCapsule()
+                            .foregroundStyle(.white)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pressScale)
                 }
 
                 if !queuedTracks.isEmpty || !activeTracks.isEmpty {
@@ -292,12 +348,12 @@ struct DownloadsView: View {
                         Image(systemName: "xmark")
                             .font(.caption.weight(.bold))
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .background(theme.dangerColor.opacity(0.2))
+                            .padding(.vertical, 11)
+                            .background(theme.dangerColor.opacity(0.22), in: Capsule())
+                            .overlay(Capsule().strokeBorder(theme.dangerColor.opacity(0.42), lineWidth: 0.85))
                             .foregroundStyle(theme.dangerColor)
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pressScale)
                 }
             }
 
@@ -310,29 +366,72 @@ struct DownloadsView: View {
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 9)
-                        .background(theme.accentColor.opacity(0.16))
-                        .foregroundStyle(theme.accentColor)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .background(LplayPalette.ambientVioletBright.opacity(0.18), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(LplayPalette.ambientVioletBright.opacity(0.35), lineWidth: 0.8)
+                        )
+                        .foregroundStyle(.white)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.pressScale)
             }
             if hasRemovableOffline {
+                let crimsonShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
                 Button(role: .destructive) {
                     showDeleteAllConfirm = true
                 } label: {
-                    Label("Удалить всю загруженную музыку (\(StorageManager.formatBytes(removableBytes)))", systemImage: "trash")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(theme.dangerColor.opacity(0.16))
-                        .foregroundStyle(theme.dangerColor)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    HStack(spacing: 8) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("Удалить всю загруженную музыку (\(StorageManager.formatBytes(removableBytes)))")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .foregroundStyle(Color(red: 1.0, green: 0.38, blue: 0.44))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .padding(.horizontal, 12)
+                    .background {
+                        ZStack {
+                            crimsonShape.fill(.ultraThinMaterial)
+                            crimsonShape.fill(Color(red: 0.42, green: 0.06, blue: 0.12).opacity(0.38))
+                        }
+                    }
+                    .overlay(
+                        crimsonShape.strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 1.0, green: 0.32, blue: 0.38).opacity(0.50),
+                                    Color(red: 0.85, green: 0.15, blue: 0.22).opacity(0.16)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.9
+                        )
+                    )
+                    .shadow(color: Color(red: 0.85, green: 0.12, blue: 0.20).opacity(0.22), radius: 10, y: 2)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.pressScale)
             }
         }
         .padding(16)
-        .liquidGlass(cornerRadius: 18)
+        .background(alignment: .topTrailing) {
+            RadialGradient(
+                stops: [
+                    .init(color: LplayPalette.ambientVioletBright.opacity(0.28), location: 0.0),
+                    .init(color: LplayPalette.ambientVioletCore.opacity(0.12), location: 0.45),
+                    .init(color: .clear, location: 1.0)
+                ],
+                center: UnitPoint(x: 0.88, y: 0.08),
+                startRadius: 4,
+                endRadius: 210
+            )
+            .clipShape(cardShape)
+            .allowsHitTesting(false)
+        }
+        .lplayGlassSurface(cornerRadius: 20)
     }
 }
 
