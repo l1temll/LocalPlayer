@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct HomeView: View {
     @Environment(\.bottomScrollClearance) private var bottomScrollClearance
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var network: NetworkMonitor
@@ -15,6 +16,7 @@ struct HomeView: View {
     @State private var showFolderImporter = false
     @State private var showSettingsSheet = false
     @State private var moreDiscovery: Bool = AudioPlayerManager.shared.waveMoreDiscovery
+    @State private var isHomeVisible = true
 
     private var audioOnlyTypes: [UTType] {
         var types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff, .mpeg4Movie]
@@ -59,6 +61,8 @@ struct HomeView: View {
             .clipped()
             .toolbar(.hidden, for: .navigationBar)
             .withAppNavDestinations()
+            .onAppear { isHomeVisible = true }
+            .onDisappear { isHomeVisible = false }
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsView(isPresentedAsSheet: true)
                     .environmentObject(container)
@@ -137,12 +141,13 @@ struct HomeView: View {
                         showSettingsSheet = true
                     }
                 } label: {
-                    Image(systemName: "person.fill")
+                    Image(systemName: "gearshape")
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(LplayPalette.primaryText.opacity(0.92))
                         .frame(width: 38, height: 38)
                         .lplayGlassCircle(interactive: true)
                 }
+                .accessibilityLabel("Настройки")
                 .buttonStyle(.pressScale)
             }
         }
@@ -186,7 +191,7 @@ struct HomeView: View {
     private var statusPill: some View {
         HStack(spacing: 8) {
             Circle()
-                .fill(network.isConnected ? LplayPalette.primaryPurple : .orange)
+                .fill(network.isConnected ? theme.accentColor : .orange)
                 .frame(width: 6.5, height: 6.5)
 
             Text(network.isConnected
@@ -205,7 +210,7 @@ struct HomeView: View {
                 } label: {
                     Text("Открыть")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(LplayPalette.primaryPurple)
+                        .foregroundStyle(theme.accentColor)
                 }
             }
         }
@@ -218,6 +223,14 @@ struct HomeView: View {
 
     private var isMyWavePlaying: Bool {
         player.activeWaveMode == .myWave && player.isPlaying
+    }
+
+    private var shouldAnimateWave: Bool {
+        isMyWavePlaying
+            && isHomeVisible
+            && container.selectedTab == .listen
+            && !container.isShowingNowPlaying
+            && scenePhase == .active
     }
 
     private var openWaveHero: some View {
@@ -275,7 +288,7 @@ struct HomeView: View {
                         .padding(.horizontal, 18)
                         .frame(height: 40)
                         .lplayGlassCapsule(
-                            tint: moreDiscovery ? LplayPalette.primaryPurple.opacity(0.28) : LplayPalette.iconGlassFill,
+                            tint: moreDiscovery ? theme.accentColor.opacity(0.28) : LplayPalette.iconGlassFill,
                             interactive: true
                         )
                 }
@@ -288,8 +301,13 @@ struct HomeView: View {
         .padding(.bottom, 18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
-            AbstractSoundWaveHeroView()
-                .allowsHitTesting(false)
+            AbstractSoundWaveHeroView(
+                isAnimating: shouldAnimateWave,
+                accentColor: theme.accentColor,
+                accentDeep: theme.accentDeepColor,
+                accentHighlight: theme.accentHighlightColor
+            )
+            .allowsHitTesting(false)
         }
         .zIndex(1)
     }
@@ -441,9 +459,9 @@ struct HomeView: View {
                                 HStack {
                                     Image(systemName: kind.systemImage)
                                         .font(.system(size: 14, weight: .semibold))
-                                        .foregroundStyle(LplayPalette.primaryPurple)
+                                        .foregroundStyle(theme.accentColor)
                                         .frame(width: 28, height: 28)
-                                        .background(LplayPalette.primaryPurple.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                        .background(theme.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                     Spacer()
                                     Text("\(items.count)")
                                         .font(.caption.weight(.medium).monospacedDigit())
@@ -489,7 +507,7 @@ struct HomeView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "link.badge.plus")
                         .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(LplayPalette.primaryPurple)
+                        .foregroundStyle(theme.accentColor)
                     Text("Плейлист по ссылке")
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(LplayPalette.primaryText)
@@ -519,7 +537,7 @@ struct HomeView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "folder.badge.plus")
                         .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(LplayPalette.primaryPurple)
+                        .foregroundStyle(theme.accentColor)
                     Text("Импорт файлов")
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(LplayPalette.primaryText)
@@ -635,20 +653,25 @@ struct HomeView: View {
     }
 }
 
-// MARK: - Abstract Luminous Purple Sound Wave Hero (Pure SwiftUI Paths, Zero Blur, 60 FPS)
+// MARK: - Abstract Luminous Accent Sound Wave Hero (GPU-Cached Periodic Layers, Zero Blur, 60 FPS)
 
 private struct AbstractSoundWaveHeroView: View {
+    let isAnimating: Bool
+    let accentColor: Color
+    let accentDeep: Color
+    let accentHighlight: Color
+
     var body: some View {
         GeometryReader { geo in
-            let w = geo.size.width
+            let w = max(geo.size.width, 320)
             let h = geo.size.height
 
-            ZStack {
-                // Soft localized radial violet illumination behind the right wave crests
+            ZStack(alignment: .leading) {
+                // Soft localized radial accent glow behind the right wave crests
                 RadialGradient(
                     stops: [
-                        .init(color: LplayPalette.primaryPurple.opacity(0.32), location: 0.0),
-                        .init(color: LplayPalette.deepPurple.opacity(0.16), location: 0.48),
+                        .init(color: accentColor.opacity(0.32), location: 0.0),
+                        .init(color: accentDeep.opacity(0.16), location: 0.48),
                         .init(color: .clear, location: 1.0)
                     ],
                     center: UnitPoint(x: 0.80, y: 0.44),
@@ -656,83 +679,65 @@ private struct AbstractSoundWaveHeroView: View {
                     endRadius: max(w * 0.48, 170)
                 )
 
-                // Ribbon 1 (Lower flowing translucent veil)
-                waveRibbonPath(
+                // Wave 3 (Lower gentle harmonic, moves right-to-left)
+                PeriodicWaveLayer(
                     width: w,
                     height: h,
-                    y0: 0.72, cp1x: 0.48, cp1y: 0.50, cp2x: 0.68, cp2y: 0.86, y1: 0.46,
-                    endCp1x: 0.88, endCp1y: 0.30, endX: 1.04, endY: 0.48
-                )
-                .fill(
-                    LinearGradient(
-                        stops: [
-                            .init(color: LplayPalette.primaryPurple.opacity(0.24), location: 0.0),
-                            .init(color: LplayPalette.indigo.opacity(0.08), location: 0.65),
-                            .init(color: .clear, location: 1.0)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
+                    period: 256,
+                    baselineRatio: 0.62,
+                    amplitude: 16,
+                    direction: -1,
+                    duration: 5.2,
+                    peakOpacity: 0.56,
+                    includeRibbonFill: true,
+                    accentColor: accentColor,
+                    accentDeep: accentDeep,
+                    accentHighlight: accentHighlight,
+                    isAnimating: isAnimating
                 )
 
-                // Ribbon 2 (Upper glowing crest veil)
-                waveRibbonPath(
+                // Wave 2 (Intersecting mid crest, moves left-to-right for real wave interference)
+                PeriodicWaveLayer(
                     width: w,
                     height: h,
-                    y0: 0.44, cp1x: 0.44, cp1y: 0.24, cp2x: 0.62, cp2y: 0.56, y1: 0.28,
-                    endCp1x: 0.86, endCp1y: 0.14, endX: 1.04, endY: 0.32
-                )
-                .fill(
-                    LinearGradient(
-                        stops: [
-                            .init(color: Color(red: 0.65, green: 0.44, blue: 1.0).opacity(0.28), location: 0.0),
-                            .init(color: LplayPalette.deepPurple.opacity(0.10), location: 0.62),
-                            .init(color: .clear, location: 1.0)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
+                    period: 184,
+                    baselineRatio: 0.46,
+                    amplitude: 20,
+                    direction: 1,
+                    duration: 3.4,
+                    peakOpacity: 0.74,
+                    includeRibbonFill: false,
+                    accentColor: accentColor,
+                    accentDeep: accentDeep,
+                    accentHighlight: accentHighlight,
+                    isAnimating: isAnimating
                 )
 
-                // Luminous Curve 1 (Primary high crest)
-                waveStrokeLayer(
-                    path: waveCurvePath(
-                        width: w,
-                        height: h,
-                        y0: 0.44, cp1x: 0.44, cp1y: 0.24, cp2x: 0.62, cp2y: 0.56, y1: 0.28,
-                        endCp1x: 0.86, endCp1y: 0.14, endX: 1.04, endY: 0.32
-                    ),
-                    peakOpacity: 0.88
-                )
-
-                // Luminous Curve 2 (Intersecting mid crest)
-                waveStrokeLayer(
-                    path: waveCurvePath(
-                        width: w,
-                        height: h,
-                        y0: 0.60, cp1x: 0.46, cp1y: 0.72, cp2x: 0.66, cp2y: 0.18, y1: 0.38,
-                        endCp1x: 0.88, endCp1y: 0.52, endX: 1.04, endY: 0.22
-                    ),
-                    peakOpacity: 0.72
-                )
-
-                // Luminous Curve 3 (Subtle lower wave line)
-                waveStrokeLayer(
-                    path: waveCurvePath(
-                        width: w,
-                        height: h,
-                        y0: 0.72, cp1x: 0.48, cp1y: 0.50, cp2x: 0.68, cp2y: 0.86, y1: 0.46,
-                        endCp1x: 0.88, endCp1y: 0.30, endX: 1.04, endY: 0.48
-                    ),
-                    peakOpacity: 0.56
+                // Wave 1 (Primary bright upper crest + luminous ribbon fill, moves right-to-left)
+                PeriodicWaveLayer(
+                    width: w,
+                    height: h,
+                    period: 224,
+                    baselineRatio: 0.36,
+                    amplitude: 23,
+                    direction: -1,
+                    duration: 4.1,
+                    peakOpacity: 0.90,
+                    includeRibbonFill: true,
+                    accentColor: accentColor,
+                    accentDeep: accentDeep,
+                    accentHighlight: accentHighlight,
+                    isAnimating: isAnimating
                 )
             }
+            .frame(width: w, height: h, alignment: .leading)
+            .clipped()
             // Soft left-side & vertical fade so wave emerges organically without any hard bounding edges
             .mask {
                 LinearGradient(
                     stops: [
                         .init(color: .clear, location: 0.0),
-                        .init(color: .white.opacity(0.22), location: 0.34),
+                        .init(color: .white.opacity(0.24), location: 0.34),
                         .init(color: .white, location: 0.62),
                         .init(color: .white, location: 1.0)
                     ],
@@ -743,8 +748,8 @@ private struct AbstractSoundWaveHeroView: View {
                     LinearGradient(
                         stops: [
                             .init(color: .clear, location: 0.0),
-                            .init(color: .white, location: 0.16),
-                            .init(color: .white, location: 0.82),
+                            .init(color: .white, location: 0.14),
+                            .init(color: .white, location: 0.84),
                             .init(color: .clear, location: 1.0)
                         ],
                         startPoint: .top,
@@ -756,84 +761,156 @@ private struct AbstractSoundWaveHeroView: View {
         .frame(height: 224)
         .offset(y: -14)
     }
+}
 
-    @ViewBuilder
-    private func waveStrokeLayer(path: Path, peakOpacity: Double) -> some View {
-        // Soft wide glow stroke (zero offscreen blur pass)
-        path.stroke(
-            LinearGradient(
-                stops: [
-                    .init(color: .clear, location: 0.0),
-                    .init(color: LplayPalette.primaryPurple.opacity(0.24 * peakOpacity), location: 0.42),
-                    .init(color: Color(red: 0.76, green: 0.56, blue: 1.0).opacity(0.32 * peakOpacity), location: 0.76),
-                    .init(color: LplayPalette.deepPurple.opacity(0.18 * peakOpacity), location: 1.0)
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            ),
-            style: StrokeStyle(lineWidth: 7, lineCap: .round)
-        )
+/// Renders a C1-smooth periodic wave once onto a GPU Metal layer (.drawingGroup) and translates it cleanly via offset(x:).
+private struct PeriodicWaveLayer: View {
+    let width: CGFloat
+    let height: CGFloat
+    let period: CGFloat
+    let baselineRatio: CGFloat
+    let amplitude: CGFloat
+    let direction: CGFloat
+    let duration: Double
+    let peakOpacity: Double
+    let includeRibbonFill: Bool
+    let accentColor: Color
+    let accentDeep: Color
+    let accentHighlight: Color
+    let isAnimating: Bool
 
-        // Crisp luminous core line
-        path.stroke(
-            LinearGradient(
-                stops: [
-                    .init(color: .clear, location: 0.0),
-                    .init(color: LplayPalette.primaryPurple.opacity(0.58 * peakOpacity), location: 0.40),
-                    .init(color: Color(red: 0.88, green: 0.76, blue: 1.0).opacity(peakOpacity), location: 0.76),
-                    .init(color: LplayPalette.primaryPurple.opacity(0.60 * peakOpacity), location: 1.0)
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            ),
-            style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
-        )
+    @State private var phaseActive = false
+
+    private var periodCount: Int {
+        max(2, Int(ceil((width + period) / period)))
     }
 
-    private func waveCurvePath(
-        width w: CGFloat,
-        height h: CGFloat,
-        y0: CGFloat,
-        cp1x: CGFloat, cp1y: CGFloat,
-        cp2x: CGFloat, cp2y: CGFloat,
-        y1: CGFloat,
-        endCp1x: CGFloat, endCp1y: CGFloat,
-        endX: CGFloat, endY: CGFloat
-    ) -> Path {
-        Path { p in
-            p.move(to: CGPoint(x: w * 0.14, y: h * y0))
-            p.addCurve(
-                to: CGPoint(x: w * 0.74, y: h * y1),
-                control1: CGPoint(x: w * cp1x, y: h * cp1y),
-                control2: CGPoint(x: w * cp2x, y: h * cp2y)
+    private var totalWidth: CGFloat {
+        CGFloat(periodCount) * period
+    }
+
+    private var restOffset: CGFloat {
+        direction < 0 ? 0 : -period
+    }
+
+    private var targetOffset: CGFloat {
+        direction < 0 ? -period : 0
+    }
+
+    var body: some View {
+        let curve = PeriodicSineWavePath(
+            periodCount: periodCount,
+            period: period,
+            baselineY: height * baselineRatio,
+            amplitude: amplitude,
+            closedToBottom: false
+        )
+
+        ZStack(alignment: .topLeading) {
+            if includeRibbonFill {
+                PeriodicSineWavePath(
+                    periodCount: periodCount,
+                    period: period,
+                    baselineY: height * baselineRatio,
+                    amplitude: amplitude,
+                    closedToBottom: true
+                )
+                .fill(
+                    LinearGradient(
+                        stops: [
+                            .init(color: accentColor.opacity(0.28 * peakOpacity), location: 0.0),
+                            .init(color: accentDeep.opacity(0.11 * peakOpacity), location: 0.60),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            }
+
+            // Soft wide halo stroke (replaces offscreen blur)
+            curve.stroke(
+                accentColor.opacity(0.26 * peakOpacity),
+                style: StrokeStyle(lineWidth: 7.5, lineCap: .round, lineJoin: .round)
             )
-            p.addQuadCurve(
-                to: CGPoint(x: w * endX, y: h * endY),
-                control: CGPoint(x: w * endCp1x, y: h * endCp1y)
+
+            // Crisp luminous crest stroke
+            curve.stroke(
+                LinearGradient(
+                    colors: [
+                        accentColor.opacity(0.68 * peakOpacity),
+                        accentHighlight.opacity(peakOpacity),
+                        accentColor.opacity(0.70 * peakOpacity)
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                ),
+                style: StrokeStyle(lineWidth: 1.7, lineCap: .round, lineJoin: .round)
             )
+        }
+        .frame(width: totalWidth, height: height, alignment: .topLeading)
+        .drawingGroup()
+        .offset(x: phaseActive ? targetOffset : restOffset)
+        .onAppear {
+            syncAnimation(isAnimating)
+        }
+        .onChange(of: isAnimating) { _, active in
+            syncAnimation(active)
         }
     }
 
-    private func waveRibbonPath(
-        width w: CGFloat,
-        height h: CGFloat,
-        y0: CGFloat,
-        cp1x: CGFloat, cp1y: CGFloat,
-        cp2x: CGFloat, cp2y: CGFloat,
-        y1: CGFloat,
-        endCp1x: CGFloat, endCp1y: CGFloat,
-        endX: CGFloat, endY: CGFloat
-    ) -> Path {
-        var p = waveCurvePath(
-            width: w,
-            height: h,
-            y0: y0, cp1x: cp1x, cp1y: cp1y, cp2x: cp2x, cp2y: cp2y, y1: y1,
-            endCp1x: endCp1x, endCp1y: endCp1y, endX: endX, endY: endY
-        )
-        p.addLine(to: CGPoint(x: w * endX, y: h * 0.96))
-        p.addLine(to: CGPoint(x: w * 0.14, y: h * 0.96))
-        p.closeSubpath()
-        return p
+    private func syncAnimation(_ active: Bool) {
+        if active {
+            phaseActive = false
+            withAnimation(.linear(duration: duration).repeatForever(autoreverses: false)) {
+                phaseActive = true
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.35)) {
+                phaseActive = false
+            }
+        }
+    }
+}
+
+private struct PeriodicSineWavePath: Shape {
+    let periodCount: Int
+    let period: CGFloat
+    let baselineY: CGFloat
+    let amplitude: CGFloat
+    let closedToBottom: Bool
+
+    func path(in rect: CGRect) -> Path {
+        Path { p in
+            guard periodCount > 0 else { return }
+            p.move(to: CGPoint(x: 0, y: baselineY))
+
+            for idx in 0..<periodCount {
+                let x0 = CGFloat(idx) * period
+                p.addCurve(
+                    to: CGPoint(x: x0 + period * 0.25, y: baselineY - amplitude),
+                    control1: CGPoint(x: x0 + period * 0.09, y: baselineY - amplitude * 0.56),
+                    control2: CGPoint(x: x0 + period * 0.16, y: baselineY - amplitude)
+                )
+                p.addCurve(
+                    to: CGPoint(x: x0 + period * 0.75, y: baselineY + amplitude),
+                    control1: CGPoint(x: x0 + period * 0.41, y: baselineY - amplitude),
+                    control2: CGPoint(x: x0 + period * 0.59, y: baselineY + amplitude)
+                )
+                p.addCurve(
+                    to: CGPoint(x: x0 + period, y: baselineY),
+                    control1: CGPoint(x: x0 + period * 0.84, y: baselineY + amplitude),
+                    control2: CGPoint(x: x0 + period * 0.91, y: baselineY + amplitude * 0.56)
+                )
+            }
+
+            if closedToBottom {
+                let maxX = CGFloat(periodCount) * period
+                p.addLine(to: CGPoint(x: maxX, y: rect.height))
+                p.addLine(to: CGPoint(x: 0, y: rect.height))
+                p.closeSubpath()
+            }
+        }
     }
 }
 

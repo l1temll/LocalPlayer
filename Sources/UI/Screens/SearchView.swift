@@ -104,10 +104,10 @@ struct SearchView: View {
                                         .background {
                                             if active {
                                                 Capsule()
-                                                    .fill(LplayPalette.primaryPurple.opacity(0.30))
+                                                    .fill(theme.accentColor.opacity(0.30))
                                                     .overlay(
                                                         Capsule()
-                                                            .strokeBorder(LplayPalette.primaryPurple.opacity(0.65), lineWidth: 0.75)
+                                                            .strokeBorder(theme.accentColor.opacity(0.65), lineWidth: 0.75)
                                                     )
                                                     .matchedGeometryEffect(id: "searchScopePill", in: scopePillNamespace)
                                             }
@@ -178,7 +178,7 @@ struct SearchView: View {
                                 UserDefaults.standard.removeObject(forKey: "lp_recent_search_queries_v1")
                             }
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(LplayPalette.primaryPurple)
+                            .foregroundStyle(theme.accentColor)
                         }
 
                         ScrollView(.horizontal, showsIndicators: false) {

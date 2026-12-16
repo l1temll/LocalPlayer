@@ -19,18 +19,19 @@ enum LplayPalette {
     static let secondaryText = Color(red: 150.0 / 255.0, green: 147.0 / 255.0, blue: 165.0 / 255.0)// #9693A5
     static let separator = Color.white.opacity(0.085)
 
-    static let calmSurface = Color(red: 18.0 / 255.0, green: 17.0 / 255.0, blue: 28.0 / 255.0).opacity(0.68)
+    static let calmSurface = Color(red: 18.0 / 255.0, green: 18.0 / 255.0, blue: 22.0 / 255.0).opacity(0.68)
     static let calmBorder = Color.white.opacity(0.08)
 
-    static let glassFill = Color(red: 18.0 / 255.0, green: 16.0 / 255.0, blue: 30.0 / 255.0).opacity(0.58)
+    static let glassFill = Color(red: 18.0 / 255.0, green: 18.0 / 255.0, blue: 22.0 / 255.0).opacity(0.58)
     static let glassRimTop = Color.white.opacity(0.18)
     static let glassRimBottom = Color.white.opacity(0.04)
-    static let iconGlassFill = Color(red: 26.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0).opacity(0.65)
+    static let iconGlassFill = Color(red: 26.0 / 255.0, green: 26.0 / 255.0, blue: 31.0 / 255.0).opacity(0.65)
 }
 
-// MARK: - AppAmbientBackdrop (Single-Pass GPU Radial Lighting, Zero Blur Offscreen Passes)
+// MARK: - AppAmbientBackdrop (Single-Pass GPU Radial Lighting Reactive to Theme Accent, Zero Blur)
 
 struct AppAmbientBackdrop: View {
+    @EnvironmentObject private var theme: ThemeManager
     var intensity: Double = 1.0
 
     init(intensity: Double = 1.0) {
@@ -44,18 +45,18 @@ struct AppAmbientBackdrop: View {
     var body: some View {
         ZStack {
             LinearGradient(
-                colors: [LplayPalette.background, LplayPalette.obsidianBottom],
+                colors: [theme.backgroundColor, theme.isLightBackground ? theme.backgroundColor : LplayPalette.obsidianBottom],
                 startPoint: .top,
                 endPoint: .bottom
             )
 
-            // Focused upper-right violet-indigo glow behind header buttons and vinyl
+            // Focused upper-right accent glow behind header buttons and hero wave
             RadialGradient(
                 stops: [
-                    .init(color: LplayPalette.primaryPurple.opacity(0.42 * intensity), location: 0.0),
-                    .init(color: LplayPalette.deepPurple.opacity(0.28 * intensity), location: 0.28),
-                    .init(color: LplayPalette.indigo.opacity(0.13 * intensity), location: 0.54),
-                    .init(color: LplayPalette.indigo.opacity(0.03 * intensity), location: 0.78),
+                    .init(color: theme.accentColor.opacity(0.42 * intensity), location: 0.0),
+                    .init(color: theme.accentDeepColor.opacity(0.28 * intensity), location: 0.28),
+                    .init(color: theme.accentMidColor.opacity(0.13 * intensity), location: 0.54),
+                    .init(color: theme.accentMidColor.opacity(0.03 * intensity), location: 0.78),
                     .init(color: .clear, location: 1.0)
                 ],
                 center: UnitPoint(x: 0.88, y: 0.14),
@@ -63,11 +64,11 @@ struct AppAmbientBackdrop: View {
                 endRadius: 270
             )
 
-            // Soft diagonal violet-indigo sweep extending down behind the vinyl (left remains deep black)
+            // Soft diagonal accent sweep extending down behind hero (left remains deep black)
             RadialGradient(
                 stops: [
-                    .init(color: LplayPalette.deepPurple.opacity(0.20 * intensity), location: 0.0),
-                    .init(color: LplayPalette.indigo.opacity(0.08 * intensity), location: 0.45),
+                    .init(color: theme.accentDeepColor.opacity(0.20 * intensity), location: 0.0),
+                    .init(color: theme.accentMidColor.opacity(0.08 * intensity), location: 0.45),
                     .init(color: .clear, location: 1.0)
                 ],
                 center: UnitPoint(x: 0.80, y: 0.36),
@@ -240,14 +241,7 @@ extension View {
         size: CGFloat = 34,
         glowTint: Color? = nil
     ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let fillTint = (glowTint ?? LplayPalette.primaryPurple).opacity(0.14)
-        return frame(width: size, height: size)
-            .background(fillTint, in: shape)
-            .overlay(
-                shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            )
+        modifier(LplayIconGlassTileModifier(cornerRadius: cornerRadius, size: size, glowTint: glowTint))
     }
 
     func lplayToggleGlow(isOn: Bool, color: Color = LplayPalette.primaryPurple) -> some View {
@@ -289,5 +283,24 @@ extension View {
             useNativeIOS26Glass: true,
             interactive: interactive
         )
+    }
+}
+
+private struct LplayIconGlassTileModifier: ViewModifier {
+    @EnvironmentObject private var theme: ThemeManager
+    let cornerRadius: CGFloat
+    let size: CGFloat
+    let glowTint: Color?
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let fillTint = (glowTint ?? theme.accentColor).opacity(0.14)
+        content
+            .frame(width: size, height: size)
+            .background(fillTint, in: shape)
+            .overlay(
+                shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
     }
 }

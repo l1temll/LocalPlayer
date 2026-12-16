@@ -90,7 +90,7 @@ struct LibraryView: View {
                                     HStack(spacing: 14) {
                                         Image(systemName: category.systemImage)
                                             .font(.system(size: 18, weight: .medium))
-                                            .foregroundStyle(category == .downloaded && !container.downloadedTracks.isEmpty ? theme.offlineGreen : LplayPalette.primaryPurple)
+                                            .foregroundStyle(category == .downloaded && !container.downloadedTracks.isEmpty ? theme.offlineGreen : theme.accentColor)
                                             .frame(width: 26)
 
                                         Text(category == .songs ? "Все треки" : (category == .downloaded ? "Загрузки" : category.rawValue))
@@ -308,8 +308,8 @@ struct LibraryView: View {
                                 HStack {
                                     Image(systemName: kind.systemImage)
                                         .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(LplayPalette.primaryPurple)
-                                        .lplayIconGlassTile(cornerRadius: 9, size: 32, glowTint: LplayPalette.primaryPurple)
+                                        .foregroundStyle(theme.accentColor)
+                                        .lplayIconGlassTile(cornerRadius: 9, size: 32, glowTint: theme.accentColor)
                                     Spacer()
                                     Text("\(count)")
                                         .font(.caption.weight(.medium).monospacedDigit())

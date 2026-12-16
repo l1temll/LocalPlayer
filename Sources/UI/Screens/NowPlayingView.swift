@@ -14,6 +14,7 @@ struct NowPlayingView: View {
     // Local sheet states so nested sheets open reliably on iOS
     @State private var showQueue = false
     @State private var showEqualizer = false
+    @State private var showPlayerSettings = false
     @State private var inspectingTrack: Track?
     @State private var addToPlaylistTrack: Track?
     @State private var manualReplaceMode: ManualPlaylistTrackSearchSheet.Mode?
@@ -31,12 +32,6 @@ struct NowPlayingView: View {
 
     private var cfg: ThemeConfig { theme.config }
 
-    private static let staticVioletLavenderGlow: [Color] = [
-        Color(red: 139.0 / 255.0, green: 92.0 / 255.0, blue: 246.0 / 255.0),
-        Color(red: 167.0 / 255.0, green: 139.0 / 255.0, blue: 250.0 / 255.0),
-        Color(red: 76.0 / 255.0, green: 29.0 / 255.0, blue: 149.0 / 255.0)
-    ]
-
     private var activeGlowColors: [Color] {
         if !cfg.nowPlayingShowGlow || cfg.nowPlayingBackground == .pureOLED {
             return [Color.clear, Color.clear]
@@ -45,10 +40,7 @@ struct NowPlayingView: View {
             let custom = Color(hex: cfg.nowPlayingCustomGlowHex)
             return [custom, custom.opacity(0.62), custom.opacity(0.28)]
         }
-        if cfg.nowPlayingGlowMode == .themeAccent || cfg.nowPlayingBackground == .accentGlow {
-            return [theme.accentColor, theme.accentColor.opacity(0.62), theme.accentColor.opacity(0.28)]
-        }
-        return Self.staticVioletLavenderGlow
+        return [theme.accentColor, theme.accentHighlightColor, theme.accentDeepColor]
     }
 
     private var effectiveGlowIntensity: Double {
@@ -114,9 +106,17 @@ struct NowPlayingView: View {
                     backdropStyle: cfg.nowPlayingBackground,
                     glowIntensity: effectiveGlowIntensity,
                     glowSpread: effectiveGlowSpread,
+                    backgroundColor: theme.backgroundColor,
+                    isLightBackground: theme.isLightBackground,
                     artworkImage: player.currentArtworkImage
                 )
             }
+        }
+        .sheet(isPresented: $showPlayerSettings) {
+            PlayerSettingsSheet()
+                .environmentObject(theme)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showQueue) {
             QueueSheetView()
@@ -218,7 +218,7 @@ struct NowPlayingView: View {
 
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(track.isAvailableOffline ? theme.offlineGreen : LplayPalette.primaryPurple)
+                        .fill(track.isAvailableOffline ? theme.offlineGreen : theme.accentColor)
                         .frame(width: 6, height: 6)
 
                     Text(offlineAndQualityLabel(for: track))
@@ -231,15 +231,18 @@ struct NowPlayingView: View {
 
             Spacer(minLength: 8)
 
-            Menu {
-                trackContextMenu(for: track)
+            Button {
+                theme.triggerHaptic(.light)
+                showPlayerSettings = true
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 18, weight: .semibold))
+                Image(systemName: "gearshape")
+                    .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(LplayPalette.primaryText.opacity(0.92))
                     .frame(width: 36, height: 36)
                     .contentShape(Rectangle())
             }
+            .accessibilityLabel("Настройки плеера")
+            .buttonStyle(.pressScale)
         }
     }
 
@@ -300,8 +303,8 @@ struct NowPlayingView: View {
             let cornerRadius = cfg.artworkPresentation == .vinylDisc
                 ? artworkSize * 0.5
                 : min(max(CGFloat(cfg.nowPlayingArtworkRadius), 14), 26)
-            let haloPrimary = activeGlowColors.first ?? LplayPalette.primaryPurple
-            let haloSecondary = activeGlowColors.count > 1 ? activeGlowColors[1] : haloPrimary.opacity(0.6)
+            let haloPrimary = activeGlowColors.first ?? theme.accentColor
+            let haloSecondary = activeGlowColors.count > 1 ? activeGlowColors[1] : theme.accentHighlightColor
             let haloScale = 1.44 + 0.40 * effectiveGlowSpread
 
             ZStack {
@@ -705,25 +708,133 @@ struct NowPlayingView: View {
     }
 }
 
-// MARK: - Static Purple-Lavender Atmospheric Backdrop (Zero Blur Loops, 60 FPS)
+// MARK: - Dedicated Player Appearance & Glow Settings Sheet
+
+private struct PlayerSettingsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var theme: ThemeManager
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                theme.backgroundColor.ignoresSafeArea()
+
+                Form {
+                    Section("Свечение и фон плеера") {
+                        Toggle("Свечение за обложкой", isOn: $theme.config.nowPlayingShowGlow)
+
+                        if theme.config.nowPlayingShowGlow {
+                            Picker("Источник цвета", selection: $theme.config.nowPlayingGlowMode) {
+                                ForEach(NowPlayingGlowMode.allCases) { mode in
+                                    Text(mode.rawValue).tag(mode)
+                                }
+                            }
+
+                            if theme.config.nowPlayingGlowMode == .themeAccent {
+                                ColorPicker("Акцентный цвет", selection: Binding(
+                                    get: { theme.accentColor },
+                                    set: { theme.config.accentHex = $0.toHexString() }
+                                ), supportsOpacity: false)
+                            } else if theme.config.nowPlayingGlowMode == .customColor {
+                                ColorPicker("Цвет свечения плеера", selection: Binding(
+                                    get: { Color(hex: theme.config.nowPlayingCustomGlowHex) },
+                                    set: { theme.config.nowPlayingCustomGlowHex = $0.toHexString() }
+                                ), supportsOpacity: false)
+                            }
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("Яркость свечения")
+                                    Spacer()
+                                    Text("\(Int(round(theme.config.nowPlayingGlowIntensity * 100)))%")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Slider(value: $theme.config.nowPlayingGlowIntensity, in: 0.2...1.5)
+                                    .tint(theme.accentColor)
+                            }
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("Размах ореола")
+                                    Spacer()
+                                    Text("\(Int(round(theme.config.nowPlayingGlowSpread * 100)))%")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Slider(value: $theme.config.nowPlayingGlowSpread, in: 0.5...1.6)
+                                    .tint(theme.accentColor)
+                            }
+                        }
+
+                        Picker("Фон плеера", selection: $theme.config.nowPlayingBackground) {
+                            ForEach(NowPlayingBackdropStyle.allCases) { bg in
+                                Text(bg.rawValue).tag(bg)
+                            }
+                        }
+                    }
+
+                    Section("Обложка и управление") {
+                        Picker("Вид обложки", selection: $theme.config.artworkPresentation) {
+                            ForEach(ArtworkPresentation.allCases) { art in
+                                Text(art.rawValue).tag(art)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Скругление обложки")
+                                Spacer()
+                                Text("\(Int(round(theme.config.nowPlayingArtworkRadius))) pt")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $theme.config.nowPlayingArtworkRadius, in: 0...36)
+                                .tint(theme.accentColor)
+                        }
+
+                        Toggle("Сжимать обложку на паузе", isOn: $theme.config.animateArtworkScaleOnPause)
+                        Toggle("Ползунок громкости", isOn: $theme.config.showVolumeSlider)
+                        Toggle("Кнопки «Избранное» и меню", isOn: $theme.config.showFeedbackButtons)
+                        Toggle("Кнопка AirPlay", isOn: $theme.config.showAirPlayButton)
+                        Toggle("Бейдж качества", isOn: $theme.config.showQualityBadge)
+                    }
+                }
+                .scrollContentBackground(.hidden)
+            }
+            .navigationTitle("Настройки плеера")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Static Accent Atmospheric Backdrop (Zero Blur Loops, 60 FPS)
 
 private struct NowPlayingBackdropView: View {
     let glowColors: [Color]
     let backdropStyle: NowPlayingBackdropStyle
     let glowIntensity: Double
     let glowSpread: Double
+    let backgroundColor: Color
+    let isLightBackground: Bool
     let artworkImage: UIImage?
 
     var body: some View {
-        let primary = glowColors.first ?? LplayPalette.primaryPurple
-        let secondary = glowColors.count > 1 ? glowColors[1] : Color(red: 167.0 / 255.0, green: 139.0 / 255.0, blue: 250.0 / 255.0)
-        let tertiary = glowColors.count > 2 ? glowColors[2] : LplayPalette.deepPurple
+        let primary = glowColors.first ?? Color.clear
+        let secondary = glowColors.count > 1 ? glowColors[1] : primary.opacity(0.75)
+        let tertiary = glowColors.count > 2 ? glowColors[2] : primary.opacity(0.45)
         let intensity = min(max(glowIntensity, 0), 1.5)
         let spread = min(max(glowSpread, 0.5), 1.6)
 
         ZStack {
             LinearGradient(
-                colors: [LplayPalette.background, LplayPalette.obsidianBottom],
+                colors: [backgroundColor, isLightBackground ? backgroundColor : LplayPalette.obsidianBottom],
                 startPoint: .top,
                 endPoint: .bottom
             )

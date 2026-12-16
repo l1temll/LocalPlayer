@@ -64,9 +64,9 @@ struct SettingsView: View {
                                 HStack(spacing: 12) {
                                     Image(systemName: "paintbrush.pointed.fill")
                                         .font(.system(size: 14.5, weight: .semibold))
-                                        .foregroundStyle(LplayPalette.primaryPurple)
+                                        .foregroundStyle(theme.accentColor)
                                         .frame(width: 30, height: 30)
-                                        .background(LplayPalette.primaryPurple.opacity(0.15), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        .background(theme.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text("Конструктор интерфейса")
@@ -96,9 +96,9 @@ struct SettingsView: View {
                                 HStack(spacing: 12) {
                                     Image(systemName: "slider.vertical.3")
                                         .font(.system(size: 14.5, weight: .semibold))
-                                        .foregroundStyle(LplayPalette.primaryPurple)
+                                        .foregroundStyle(theme.accentColor)
                                         .frame(width: 30, height: 30)
-                                        .background(LplayPalette.primaryPurple.opacity(0.15), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        .background(theme.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text("Эквалайзер и эффекты")
@@ -124,7 +124,7 @@ struct SettingsView: View {
                             Toggle("Плавные переходы (Crossfade)", isOn: $player.crossfadeEnabled)
                                 .font(.system(size: 15.5, weight: .regular))
                                 .foregroundStyle(LplayPalette.primaryText)
-                                .tint(LplayPalette.primaryPurple)
+                                .tint(theme.accentColor)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 11)
 
@@ -139,10 +139,10 @@ struct SettingsView: View {
                                         Spacer()
                                         Text("\(Int(player.crossfadeSeconds)) сек")
                                             .font(.system(size: 14, weight: .medium))
-                                            .foregroundStyle(LplayPalette.primaryPurple)
+                                            .foregroundStyle(theme.accentColor)
                                             .monospacedDigit()
                                     }
-                                    CrossfadeSlider(value: $player.crossfadeSeconds, range: 1...10) {
+                                    CrossfadeSlider(value: $player.crossfadeSeconds, range: 1...10, accentColor: theme.accentColor) {
                                         container.suppressTabSwipeBriefly(duration: 0.6)
                                     }
                                 }
@@ -179,7 +179,7 @@ struct SettingsView: View {
                             Toggle("Отдельное качество для потока (без скачивания)", isOn: $player.audioQualitySettings.dependStreamQualityOnSettings)
                                 .font(.system(size: 15.5, weight: .regular))
                                 .foregroundStyle(LplayPalette.primaryText)
-                                .tint(LplayPalette.primaryPurple)
+                                .tint(theme.accentColor)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 11)
 
@@ -209,7 +209,7 @@ struct SettingsView: View {
                             Toggle("Скачивать только по Wi-Fi", isOn: $downloads.wifiOnly)
                                 .font(.system(size: 15.5, weight: .regular))
                                 .foregroundStyle(LplayPalette.primaryText)
-                                .tint(LplayPalette.primaryPurple)
+                                .tint(theme.accentColor)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 11)
 
@@ -218,7 +218,7 @@ struct SettingsView: View {
                             Toggle("Качать при выключенном экране", isOn: $downloads.backgroundDownloadKeepAlive)
                                 .font(.system(size: 15.5, weight: .regular))
                                 .foregroundStyle(LplayPalette.primaryText)
-                                .tint(LplayPalette.primaryPurple)
+                                .tint(theme.accentColor)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 11)
 
@@ -243,7 +243,7 @@ struct SettingsView: View {
                             Toggle("Автоматически скачивать избранное", isOn: $autoDownloadLiked)
                                 .font(.system(size: 15.5, weight: .regular))
                                 .foregroundStyle(LplayPalette.primaryText)
-                                .tint(LplayPalette.primaryPurple)
+                                .tint(theme.accentColor)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 11)
 
@@ -252,7 +252,7 @@ struct SettingsView: View {
                             Toggle("Подмешивать похожие треки из сети в волну", isOn: $player.mixOnlineRecommendations)
                                 .font(.system(size: 15.5, weight: .regular))
                                 .foregroundStyle(LplayPalette.primaryText)
-                                .tint(LplayPalette.primaryPurple)
+                                .tint(theme.accentColor)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 11)
                         }
@@ -308,7 +308,7 @@ struct SettingsView: View {
                             } label: {
                                 Text("Проверить целостность файлов")
                                     .font(.system(size: 15.5, weight: .medium))
-                                    .foregroundStyle(LplayPalette.primaryPurple)
+                                    .foregroundStyle(theme.accentColor)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 13)
@@ -405,7 +405,7 @@ struct SettingsView: View {
                             } label: {
                                 Text("Сохранить параметры YouTube")
                                     .font(.system(size: 15.5, weight: .medium))
-                                    .foregroundStyle(LplayPalette.primaryPurple)
+                                    .foregroundStyle(theme.accentColor)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 13)
@@ -489,7 +489,7 @@ struct SettingsView: View {
                             } label: {
                                 Text("Сохранить ключи Spotify")
                                     .font(.system(size: 15.5, weight: .medium))
-                                    .foregroundStyle(LplayPalette.primaryPurple)
+                                    .foregroundStyle(theme.accentColor)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 13)
@@ -507,7 +507,7 @@ struct SettingsView: View {
                                 ShareLink(item: url) {
                                     Label("Поделиться резервной копией (JSON)", systemImage: "square.and.arrow.up")
                                         .font(.system(size: 15.5, weight: .medium))
-                                        .foregroundStyle(LplayPalette.primaryPurple)
+                                        .foregroundStyle(theme.accentColor)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .padding(.horizontal, 16)
                                         .padding(.vertical, 13)
@@ -818,6 +818,7 @@ struct SettingsView: View {
 private struct CrossfadeSlider: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
+    let accentColor: Color
     var onDragBegan: (() -> Void)? = nil
 
     var body: some View {
@@ -836,7 +837,7 @@ private struct CrossfadeSlider: View {
                     .frame(height: 4)
 
                 Capsule()
-                    .fill(LplayPalette.primaryPurple)
+                    .fill(accentColor)
                     .frame(width: max(4, knobX + knobSize * 0.5), height: 4)
 
                 Circle()

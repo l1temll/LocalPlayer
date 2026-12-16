@@ -128,6 +128,10 @@ struct RootTabView: View {
     @State private var tabPaths: [AppTabID: NavigationPath] = [:]
     @State private var visitedTabs: Set<AppTabID> = [.listen]
     @State private var tabSwipeOffsetX: CGFloat = 0
+    @State private var isSwipingTabs: Bool = false
+    @State private var tabSlideOffsets: [AppTabID: CGFloat] = [:]
+    @State private var lastAnimatedTab: AppTabID = .listen
+    @State private var viewportWidth: CGFloat = UIScreen.main.bounds.width
 
     private var pendingDownloadsCount: Int {
         container.pendingDownloadsCount
@@ -178,10 +182,26 @@ struct RootTabView: View {
         .environmentObject(navRouter)
         .onAppear {
             visitedTabs.insert(container.selectedTab)
+            lastAnimatedTab = container.selectedTab
         }
-        .onChange(of: container.selectedTab) { _, newTab in
+        .onChange(of: container.selectedTab) { oldTab, newTab in
             visitedTabs.insert(newTab)
             theme.triggerHaptic(.light)
+            if #available(iOS 26.0, *), lastAnimatedTab != newTab {
+                let tabs = theme.visibleTabs
+                let oldIdx = tabs.firstIndex(of: oldTab) ?? 0
+                let newIdx = tabs.firstIndex(of: newTab) ?? 0
+                let direction: CGFloat = newIdx > oldIdx ? 1 : -1
+                lastAnimatedTab = newTab
+                tabSlideOffsets[newTab] = direction * max(viewportWidth, 320)
+                DispatchQueue.main.async {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                        tabSlideOffsets[newTab] = 0
+                    }
+                }
+            } else {
+                lastAnimatedTab = newTab
+            }
         }
         .onChange(of: navRouter.pendingArtistRoute) { _, targetGroup in
             guard let targetGroup else { return }
@@ -222,28 +242,85 @@ struct RootTabView: View {
     @ViewBuilder
     private func nativeLiquidGlassRoot(tabs: [AppTabID]) -> some View {
         ZStack(alignment: .bottom) {
-            TabView(selection: $container.selectedTab) {
-                ForEach(tabs) { tab in
-                    Tab(tab.rawValue, systemImage: tab.systemImage, value: tab) {
-                        tabDestination(for: tab)
-                            .offset(x: container.selectedTab == tab ? tabSwipeOffsetX : 0)
+            theme.backgroundColor.ignoresSafeArea()
+
+            GeometryReader { geo in
+                let pageWidth = max(geo.size.width, 320)
+
+                TabView(selection: animatedTabSelection(tabs: tabs, pageWidth: pageWidth)) {
+                    ForEach(tabs) { tab in
+                        Tab(tab.rawValue, systemImage: tab.systemImage, value: tab) {
+                            tabDestination(for: tab)
+                                .offset(x: tabContentOffset(for: tab))
+                        }
+                        .badge(tab == .downloads ? pendingDownloadsCount : 0)
                     }
-                    .badge(tab == .downloads ? pendingDownloadsCount : 0)
+                }
+                .tabViewBottomAccessory {
+                    if hasCurrentTrack {
+                        MiniPlayerBar(isSystemAccessory: true)
+                    }
+                }
+                .environment(\.bottomScrollClearance, 0)
+                .background(tabSwipeInstaller(tabs: tabs, pageWidth: pageWidth))
+                .onAppear { viewportWidth = pageWidth }
+                .onChange(of: geo.size.width) { _, newWidth in
+                    if newWidth > 0 { viewportWidth = newWidth }
                 }
             }
-            .tabViewBottomAccessory {
-                if hasCurrentTrack {
-                    MiniPlayerBar(isSystemAccessory: true)
-                }
-            }
-            .environment(\.bottomScrollClearance, 0)
-            .background(tabSwipeInstaller(tabs: tabs))
 
             if let toast = container.toastMessage {
                 toastPill(toast)
                     .padding(.bottom, hasCurrentTrack ? 124 : 74)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .zIndex(100)
+            }
+        }
+    }
+
+    private func animatedTabSelection(tabs: [AppTabID], pageWidth: CGFloat) -> Binding<AppTabID> {
+        Binding(
+            get: { container.selectedTab },
+            set: { newTab in
+                switchToTab(newTab, in: tabs, pageWidth: pageWidth)
+            }
+        )
+    }
+
+    private func tabContentOffset(for tab: AppTabID) -> CGFloat {
+        (tabSlideOffsets[tab] ?? 0) + (container.selectedTab == tab ? tabSwipeOffsetX : 0)
+    }
+
+    private func switchToTab(
+        _ newTab: AppTabID,
+        in tabs: [AppTabID],
+        pageWidth: CGFloat,
+        incomingStartOffset: CGFloat? = nil
+    ) {
+        let oldTab = container.selectedTab
+        guard newTab != oldTab else { return }
+
+        let oldIdx = tabs.firstIndex(of: oldTab) ?? 0
+        let newIdx = tabs.firstIndex(of: newTab) ?? 0
+        let direction: CGFloat = newIdx > oldIdx ? 1 : -1
+        let startX = incomingStartOffset ?? (direction * pageWidth)
+
+        visitedTabs.insert(newTab)
+        lastAnimatedTab = newTab
+
+        if #available(iOS 26.0, *) {
+            tabSlideOffsets[newTab] = startX
+            tabSwipeOffsetX = 0
+            container.selectedTab = newTab
+            DispatchQueue.main.async {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                    tabSlideOffsets[newTab] = 0
+                }
+            }
+        } else {
+            tabSwipeOffsetX = 0
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                container.selectedTab = newTab
             }
         }
     }
@@ -256,23 +333,35 @@ struct RootTabView: View {
         return ZStack(alignment: .bottom) {
             AppAmbientBackdrop(intensity: 0.85)
 
-            ZStack {
-                ForEach(tabs, id: \.self) { tab in
-                    if visitedTabs.contains(tab) || container.selectedTab == tab {
-                        let isSelected = (container.selectedTab == tab)
-                        tabDestination(for: tab)
-                            .opacity(isSelected ? 1 : 0)
-                            .allowsHitTesting(isSelected)
-                            .accessibilityHidden(!isSelected)
-                            .zIndex(isSelected ? 1 : 0)
+            GeometryReader { geo in
+                let pageWidth = max(geo.size.width, 1)
+                let currentIdx = tabs.firstIndex(of: container.selectedTab) ?? 0
+                let baseOffset = -CGFloat(currentIdx) * pageWidth
+
+                HStack(spacing: 0) {
+                    ForEach(Array(tabs.enumerated()), id: \.element.id) { idx, tab in
+                        Group {
+                            if visitedTabs.contains(tab) || abs(idx - currentIdx) <= 1 {
+                                tabDestination(for: tab)
+                            } else {
+                                Color.clear
+                            }
+                        }
+                        .frame(width: pageWidth, height: geo.size.height)
+                        .clipped()
                     }
                 }
+                .offset(x: baseOffset + tabSwipeOffsetX)
+                .animation(isSwipingTabs ? nil : .spring(response: 0.34, dampingFraction: 0.88), value: container.selectedTab)
+                .animation(isSwipingTabs ? nil : .spring(response: 0.34, dampingFraction: 0.88), value: tabSwipeOffsetX)
+                .background(tabSwipeInstaller(tabs: tabs, pageWidth: pageWidth))
+                .onAppear { viewportWidth = pageWidth }
+                .onChange(of: geo.size.width) { _, newWidth in
+                    if newWidth > 0 { viewportWidth = newWidth }
+                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .offset(x: tabSwipeOffsetX)
             .clipped()
             .environment(\.bottomScrollClearance, legacyBottomScrollClearance)
-            .background(tabSwipeInstaller(tabs: tabs))
 
             VStack(spacing: isFloatingBar ? 8 : 0) {
                 if hasCurrentTrack {
@@ -444,38 +533,40 @@ struct RootTabView: View {
         .padding(.horizontal, 12)
     }
 
-    private func tabSwipeInstaller(tabs: [AppTabID]) -> some View {
+    private func tabSwipeInstaller(tabs: [AppTabID], pageWidth: CGFloat) -> some View {
         TabSwipeGestureInstaller(
             isEnabled: canSwipeTabs,
             hasCurrentTrack: hasCurrentTrack,
             container: container,
             onChanged: { dx in
+                isSwipingTabs = true
                 let currentIdx = tabs.firstIndex(of: container.selectedTab) ?? 0
                 let pushingLeft = (currentIdx == 0 && dx > 0)
                 let pushingRight = (currentIdx >= tabs.count - 1 && dx < 0)
-                tabSwipeOffsetX = (pushingLeft || pushingRight) ? dx * 0.14 : max(min(dx * 0.34, 120), -120)
+                tabSwipeOffsetX = (pushingLeft || pushingRight)
+                    ? dx * 0.18
+                    : max(min(dx * 0.72, pageWidth * 0.85), -pageWidth * 0.85)
             },
             onEnded: { dx, vx in
+                isSwipingTabs = false
                 let currentIdx = tabs.firstIndex(of: container.selectedTab) ?? 0
-                let shouldAdvance = abs(dx) > 60 || abs(vx) > 340
+                let shouldAdvance = abs(dx) > 55 || abs(vx) > 320
                 let step = dx < 0 ? 1 : -1
                 let targetIdx = currentIdx + step
 
                 if shouldAdvance && tabs.indices.contains(targetIdx) {
                     let targetTab = tabs[targetIdx]
-                    visitedTabs.insert(targetTab)
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                        tabSwipeOffsetX = 0
-                        container.selectedTab = targetTab
-                    }
+                    let incomingStart = CGFloat(step) * pageWidth + tabSwipeOffsetX
+                    switchToTab(targetTab, in: tabs, pageWidth: pageWidth, incomingStartOffset: incomingStart)
                 } else {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                         tabSwipeOffsetX = 0
                     }
                 }
             },
             onCancelled: {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                isSwipingTabs = false
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                     tabSwipeOffsetX = 0
                 }
             }

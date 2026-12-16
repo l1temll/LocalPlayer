@@ -349,8 +349,20 @@ final class ThemeManager: ObservableObject {
     static let shared = ThemeManager()
 
     @Published var config: ThemeConfig {
-        didSet { persist() }
+        didSet {
+            refreshCachedColors()
+            persist()
+        }
     }
+
+    private(set) var accentColor: Color = Color(hex: "#8B5CF6")
+    private(set) var accentDeepColor: Color = Color(red: 91.0 / 255.0, green: 33.0 / 255.0, blue: 182.0 / 255.0)
+    private(set) var accentMidColor: Color = Color(red: 49.0 / 255.0, green: 46.0 / 255.0, blue: 129.0 / 255.0)
+    private(set) var accentHighlightColor: Color = Color(red: 196.0 / 255.0, green: 175.0 / 255.0, blue: 1.0)
+    private(set) var backgroundColor: Color = Color(hex: "#05050A")
+    private(set) var elevatedColor: Color = Color(hex: "#12111C")
+    private(set) var isLightBackground: Bool = false
+    private(set) var onAccentColor: Color = .white
 
     private let storageKey = "lp_theme_config_v2"
     private let v5MigrationKey = "lp_theme_v5_liquid_glass_migrated"
@@ -380,6 +392,7 @@ final class ThemeManager: ObservableObject {
             UserDefaults.standard.set(true, forKey: v5CoverGlowMigrationKey)
             self.config = ThemeConfig.preset(.liquidGlass)
         }
+        refreshCachedColors()
     }
 
     private func persist() {
@@ -388,19 +401,43 @@ final class ThemeManager: ObservableObject {
         }
     }
 
-    var accentColor: Color { Color(hex: config.accentHex) }
-    var backgroundColor: Color { Color(hex: config.backgroundHex) }
-    var elevatedColor: Color { Color(hex: config.elevatedHex) }
+    private func refreshCachedColors() {
+        let baseAccent = Color(hex: config.accentHex)
+        let baseBg = Color(hex: config.backgroundHex)
+        accentColor = baseAccent
+        backgroundColor = baseBg
+        elevatedColor = Color(hex: config.elevatedHex)
+
+        let uiAccent = UIColor(baseAccent)
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        if uiAccent.getHue(&h, saturation: &s, brightness: &b, alpha: &a) {
+            if s < 0.08 {
+                // Near-neutral accent (e.g. Pure White): derive cool metallic slate shades
+                accentDeepColor = Color(red: Double(max(b * 0.44, 0.18)), green: Double(max(b * 0.44, 0.18)), blue: Double(max(b * 0.50, 0.22)))
+                accentMidColor = Color(red: Double(max(b * 0.24, 0.10)), green: Double(max(b * 0.24, 0.10)), blue: Double(max(b * 0.28, 0.13)))
+                accentHighlightColor = Color(white: Double(min(max(b, 0.88), 1.0)))
+            } else {
+                accentDeepColor = Color(hue: Double(h), saturation: Double(min(s * 1.15, 1.0)), brightness: Double(max(b * 0.58, 0.16)))
+                accentMidColor = Color(hue: Double(h), saturation: Double(min(s * 1.18, 1.0)), brightness: Double(max(b * 0.34, 0.10)))
+                accentHighlightColor = Color(hue: Double(h), saturation: Double(s * 0.48), brightness: Double(min(max(b * 1.05, 0.94), 1.0)))
+            }
+        } else {
+            accentDeepColor = baseAccent.opacity(0.65)
+            accentMidColor = baseAccent.opacity(0.35)
+            accentHighlightColor = baseAccent.opacity(0.95)
+        }
+
+        var r: CGFloat = 0, g: CGFloat = 0, bl: CGFloat = 0
+        let uiBg = UIColor(baseBg)
+        uiBg.getRed(&r, green: &g, blue: &bl, alpha: &a)
+        isLightBackground = (0.299 * r + 0.587 * g + 0.114 * bl) > 0.58
+
+        uiAccent.getRed(&r, green: &g, blue: &bl, alpha: &a)
+        onAccentColor = (0.299 * r + 0.587 * g + 0.114 * bl) > 0.65 ? .black : .white
+    }
+
     var offlineGreen: Color { Color(red: 0.19, green: 0.84, blue: 0.46) }
     var dangerColor: Color { Color(red: 1.0, green: 0.27, blue: 0.33) }
-
-    var isLightBackground: Bool {
-        let ui = UIColor(backgroundColor)
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        ui.getRed(&r, green: &g, blue: &b, alpha: &a)
-        let luminance = 0.299 * r + 0.587 * g + 0.114 * b
-        return luminance > 0.58
-    }
 
     var primaryTextColor: Color {
         isLightBackground ? Color.black.opacity(0.92) : LplayPalette.primaryText
@@ -408,15 +445,6 @@ final class ThemeManager: ObservableObject {
 
     var secondaryTextColor: Color {
         isLightBackground ? Color.black.opacity(0.62) : LplayPalette.secondaryText
-    }
-
-    // Ensures readable foreground text even when user chooses Pure White (#FFFFFF) accent
-    var onAccentColor: Color {
-        let ui = UIColor(accentColor)
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        ui.getRed(&r, green: &g, blue: &b, alpha: &a)
-        let luminance = 0.299 * r + 0.587 * g + 0.114 * b
-        return luminance > 0.65 ? .black : .white
     }
 
     var springAnimation: Animation {
@@ -583,7 +611,7 @@ enum ArtworkColorExtractor {
         ]
 
         guard let cgImage = image?.cgImage else {
-            return [fallbackAccent.opacity(0.68), LplayPalette.ambientVioletCore.opacity(0.45), LplayPalette.ambientVioletMid.opacity(0.28)]
+            return [fallbackAccent.opacity(0.68), fallbackAccent.opacity(0.45), fallbackAccent.opacity(0.28)]
         }
 
         let width = 12

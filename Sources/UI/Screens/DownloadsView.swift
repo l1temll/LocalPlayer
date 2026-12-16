@@ -91,7 +91,7 @@ struct DownloadsView: View {
                     if !activeTracks.isEmpty {
                         Section("Скачиваются сейчас (\(activeTracks.count))") {
                             ForEach(activeTracks) { track in
-                                ActiveDownloadProgressRow(track: track, accentColor: LplayPalette.primaryPurple)
+                                ActiveDownloadProgressRow(track: track, accentColor: theme.accentColor)
                                     .listRowBackground(Color.clear)
                                     .listRowSeparatorTint(LplayPalette.separator)
                             }
@@ -275,7 +275,7 @@ struct DownloadsView: View {
             Toggle("Качать при выключенном экране", isOn: $downloads.backgroundDownloadKeepAlive)
                 .font(.system(size: 15, weight: .regular))
                 .foregroundStyle(LplayPalette.primaryText)
-                .tint(LplayPalette.primaryPurple)
+                .tint(theme.accentColor)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 11)
 
@@ -301,8 +301,8 @@ struct DownloadsView: View {
                         .background(
                             LinearGradient(
                                 colors: [
-                                    LplayPalette.deepPurple.opacity(0.75),
-                                    LplayPalette.primaryPurple.opacity(0.55)
+                                    theme.accentDeepColor.opacity(0.75),
+                                    theme.accentColor.opacity(0.55)
                                 ],
                                 startPoint: .leading,
                                 endPoint: .trailing
@@ -364,7 +364,7 @@ struct DownloadsView: View {
                             .font(.system(size: 14, weight: .medium))
                         Spacer()
                     }
-                    .foregroundStyle(LplayPalette.primaryPurple)
+                    .foregroundStyle(theme.accentColor)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
                     .contentShape(Rectangle())
