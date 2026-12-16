@@ -1022,9 +1022,10 @@ private final class TabPagerCoordinator: NSObject, ObservableObject, UIScrollVie
 
     private var dependencies: TabPagerDependencies?
     private var isProgrammaticScroll = false
-    private var isSyncingSelectionFromScroll = false
+    private var lastSyncedScrollTargetTab: AppTabID?
     private var didScheduleWarmup = false
     private var snapAnimator: UIViewPropertyAnimator?
+    private weak var persistentContainerSuper: UIView?
 
     override init() {
         super.init()
@@ -1062,35 +1063,113 @@ private final class TabPagerCoordinator: NSObject, ObservableObject, UIScrollVie
             ensureMounted(indices: [currentIdx - 1, currentIdx, currentIdx + 1], in: tabs, dependencies: dependencies)
         }
 
-        if pagerVC.parent !== hostVC {
-            if pagerVC.parent != nil {
-                pagerVC.willMove(toParent: nil)
-                pagerVC.view.removeFromSuperview()
-                pagerVC.removeFromParent()
-            }
-            hostVC.addChild(pagerVC)
-            if pagerVC.view.frame != slotView.bounds {
-                pagerVC.view.frame = slotView.bounds
-            }
-            pagerVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            slotView.addSubview(pagerVC.view)
-            pagerVC.didMove(toParent: hostVC)
-        } else if pagerVC.view.superview !== slotView {
-            if pagerVC.view.frame != slotView.bounds {
-                pagerVC.view.frame = slotView.bounds
-            }
-            pagerVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            slotView.addSubview(pagerVC.view)
-        }
+        if let tbc = hostVC.tabBarController,
+           let transitionContainer = hostVC.view.superview,
+           let containerSuper = transitionContainer.superview,
+           let persistentParent = (tbc.parent ?? tbc.view.window?.rootViewController),
+           persistentParent !== tbc {
+            persistentContainerSuper = containerSuper
 
-        let size = slotView.bounds.size
-        if size.width > 0 && size.height > 0 {
-            pagerVC.layoutPages(in: size, snapToCurrent: false)
+            if pagerVC.parent !== persistentParent {
+                if pagerVC.parent != nil {
+                    pagerVC.willMove(toParent: nil)
+                    pagerVC.view.removeFromSuperview()
+                    pagerVC.removeFromParent()
+                }
+                persistentParent.addChild(pagerVC)
+                if pagerVC.view.frame != containerSuper.bounds {
+                    pagerVC.view.frame = containerSuper.bounds
+                }
+                pagerVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                containerSuper.insertSubview(pagerVC.view, aboveSubview: transitionContainer)
+                pagerVC.didMove(toParent: persistentParent)
+            } else if pagerVC.view.superview !== containerSuper {
+                if pagerVC.view.frame != containerSuper.bounds {
+                    pagerVC.view.frame = containerSuper.bounds
+                }
+                pagerVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                containerSuper.insertSubview(pagerVC.view, aboveSubview: transitionContainer)
+            } else {
+                ensurePagerAboveTransition(transitionContainer, in: containerSuper, tabBar: tbc.tabBar)
+            }
+
+            let size = containerSuper.bounds.size
+            if size.width > 0 && size.height > 0 {
+                pagerVC.layoutPages(in: size, snapToCurrent: false)
+            }
+        } else {
+            if pagerVC.parent !== hostVC {
+                if pagerVC.parent != nil {
+                    pagerVC.willMove(toParent: nil)
+                    pagerVC.view.removeFromSuperview()
+                    pagerVC.removeFromParent()
+                }
+                hostVC.addChild(pagerVC)
+                if pagerVC.view.frame != slotView.bounds {
+                    pagerVC.view.frame = slotView.bounds
+                }
+                pagerVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                slotView.addSubview(pagerVC.view)
+                pagerVC.didMove(toParent: hostVC)
+            } else if pagerVC.view.superview !== slotView {
+                if pagerVC.view.frame != slotView.bounds {
+                    pagerVC.view.frame = slotView.bounds
+                }
+                pagerVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                slotView.addSubview(pagerVC.view)
+            }
+
+            let size = slotView.bounds.size
+            if size.width > 0 && size.height > 0 {
+                pagerVC.layoutPages(in: size, snapToCurrent: false)
+            }
         }
 
         if !didScheduleWarmup {
             didScheduleWarmup = true
             scheduleNextWarmupStep()
+        }
+    }
+
+    func isPermanentlyAttached(inWindow window: UIWindow?) -> Bool {
+        guard let window,
+              let containerSuper = persistentContainerSuper,
+              containerSuper.window === window,
+              pagerVC.view.superview === containerSuper,
+              pagerVC.parent != nil else {
+            return false
+        }
+        return true
+    }
+
+    func ensureZOrderIfNeeded(for slotView: UIView, hostVC: UIViewController) {
+        guard let tbc = hostVC.tabBarController,
+              let transitionContainer = hostVC.view.superview,
+              let containerSuper = transitionContainer.superview,
+              pagerVC.view.superview === containerSuper else {
+            return
+        }
+        ensurePagerAboveTransition(transitionContainer, in: containerSuper, tabBar: tbc.tabBar)
+    }
+
+    private func ensurePagerAboveTransition(
+        _ transitionContainer: UIView,
+        in containerSuper: UIView,
+        tabBar: UITabBar
+    ) {
+        var barBranch: UIView? = tabBar
+        while let parent = barBranch?.superview, parent !== containerSuper {
+            barBranch = parent
+        }
+        let subviews = containerSuper.subviews
+        guard let pagerIdx = subviews.firstIndex(of: pagerVC.view),
+              let transIdx = subviews.firstIndex(of: transitionContainer) else {
+            containerSuper.insertSubview(pagerVC.view, aboveSubview: transitionContainer)
+            return
+        }
+        let barIdx = barBranch.flatMap { subviews.firstIndex(of: $0) }
+        if pagerIdx < transIdx || (barIdx != nil && pagerIdx > barIdx!) {
+            containerSuper.insertSubview(pagerVC.view, aboveSubview: transitionContainer)
         }
     }
 
@@ -1127,7 +1206,11 @@ private final class TabPagerCoordinator: NSObject, ObservableObject, UIScrollVie
 
     func syncSelectedTab(to newTab: AppTabID, animated: Bool) {
         pagerVC.currentSelectedTab = newTab
-        guard !isSyncingSelectionFromScroll else { return }
+        if lastSyncedScrollTargetTab == newTab {
+            lastSyncedScrollTargetTab = nil
+            return
+        }
+        lastSyncedScrollTargetTab = nil
         guard let targetIdx = pagerVC.tabs.firstIndex(of: newTab) else { return }
 
         let scrollView = pagerVC.scrollView
@@ -1139,19 +1222,8 @@ private final class TabPagerCoordinator: NSObject, ObservableObject, UIScrollVie
         let targetX = CGFloat(targetIdx) * width
         guard abs(scrollView.contentOffset.x - targetX) > 1 else { return }
 
-        if let deps = dependencies {
-            let currentIdx = max(0, min(pagerVC.tabs.count - 1, Int(round(scrollView.contentOffset.x / width))))
-            let low = min(currentIdx, targetIdx)
-            let high = max(currentIdx, targetIdx)
-            ensureMounted(indices: Array(low...high) + [targetIdx - 1, targetIdx + 1], in: pagerVC.tabs, dependencies: deps)
-            let size = pagerVC.view.bounds.size
-            if size.width > 0 && size.height > 0 {
-                pagerVC.layoutPages(in: size, snapToCurrent: false)
-            }
-        }
-
         isProgrammaticScroll = animated
-        animateScroll(toPageIndex: targetIdx, duration: animated ? 0.25 : 0.0, commitOnFinish: false)
+        animateScroll(toPageIndex: targetIdx, duration: animated ? 0.24 : 0.0, commitOnFinish: false)
     }
 
     private func animateScroll(toPageIndex targetIdx: Int, duration: TimeInterval, commitOnFinish: Bool) {
@@ -1281,10 +1353,16 @@ private final class TabPagerCoordinator: NSObject, ObservableObject, UIScrollVie
             targetIdx = max(0, min(pagerVC.tabs.count - 1, Int(round(rawPage))))
         }
 
-        // Stop UIKit's sluggish ~0.8s paging deceleration tail and snap crisply via UIViewPropertyAnimator
+        // Cancel UIKit's default inertia and snap smoothly after touchesEnded finishes
         targetContentOffset.pointee = scrollView.contentOffset
         isProgrammaticScroll = false
-        animateScroll(toPageIndex: targetIdx, duration: 0.22, commitOnFinish: true)
+
+        // Update selectedTab immediately on finger release so the TabBar pill tracks the swipe without lagging behind
+        commitSettledPage(at: targetIdx)
+
+        DispatchQueue.main.async { [weak self] in
+            self?.animateScroll(toPageIndex: targetIdx, duration: 0.20, commitOnFinish: false)
+        }
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
@@ -1317,11 +1395,8 @@ private final class TabPagerCoordinator: NSObject, ObservableObject, UIScrollVie
         pagerVC.currentSelectedTab = targetTab
 
         if deps.container.selectedTab != targetTab {
-            isSyncingSelectionFromScroll = true
+            lastSyncedScrollTargetTab = targetTab
             deps.container.selectedTab = targetTab
-            DispatchQueue.main.async {
-                self.isSyncingSelectionFromScroll = false
-            }
         }
     }
 }
@@ -1347,14 +1422,16 @@ private struct TabPagerSlotView: UIViewRepresentable {
     func updateUIView(_ uiView: SlotUIView, context: Context) {
         syncState(uiView)
         if isSelectedTab {
-            if coordinator.pagerVC.view.superview === uiView,
-               coordinator.pagerVC.view.bounds.size == uiView.bounds.size {
+            if coordinator.isPermanentlyAttached(inWindow: uiView.window) {
                 coordinator.updateInteractionFlags(
                     tabs: tabs,
                     canSwipeTabs: canSwipeTabs,
                     hasCurrentTrack: hasCurrentTrack,
                     suppressSwipeUntil: suppressSwipeUntil
                 )
+                if let hostVC = uiView.resolveHostVC() {
+                    coordinator.ensureZOrderIfNeeded(for: uiView, hostVC: hostVC)
+                }
             } else {
                 uiView.attachIfReady(force: false)
             }
@@ -1383,7 +1460,7 @@ private struct TabPagerSlotView: UIViewRepresentable {
         }
         view.isPagerAttachedHere = { [weak coordinator, weak view] in
             guard let coordinator, let view else { return false }
-            return coordinator.pagerVC.view.superview === view
+            return coordinator.isPermanentlyAttached(inWindow: view.window)
         }
     }
 
@@ -1402,20 +1479,26 @@ private struct TabPagerSlotView: UIViewRepresentable {
             attachIfReady(force: false)
         }
 
+        func resolveHostVC() -> UIViewController? {
+            var responder: UIResponder? = self
+            while let next = responder?.next {
+                if let vc = next as? UIViewController, !(vc is UITabBarController) {
+                    return vc
+                }
+                responder = next
+            }
+            return nil
+        }
+
         func attachIfReady(force: Bool) {
             guard window != nil else { return }
             let attachedHere = isPagerAttachedHere?() ?? false
             if !force && attachedHere && bounds.size == lastAttachedSize {
                 return
             }
-            var responder: UIResponder? = self
-            while let next = responder?.next {
-                if let vc = next as? UIViewController, !(vc is UITabBarController) {
-                    lastAttachedSize = bounds.size
-                    onAttachNeeded?(vc)
-                    return
-                }
-                responder = next
+            if let vc = resolveHostVC() {
+                lastAttachedSize = bounds.size
+                onAttachNeeded?(vc)
             }
         }
     }
