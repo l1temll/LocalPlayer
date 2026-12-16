@@ -906,6 +906,7 @@ private final class TabPagerViewController: UIViewController {
     var pageControllers: [AppTabID: UIHostingController<AnyView>] = [:]
     var currentSelectedTab: AppTabID = .listen
     var targetSafeArea: UIEdgeInsets = .zero
+    var isAnimatingSnap: Bool = false
     var onLayoutCompleted: (() -> Void)?
 
     private var lastLayoutSize: CGSize = .zero
@@ -916,7 +917,8 @@ private final class TabPagerViewController: UIViewController {
         view.backgroundColor = .clear
         view.clipsToBounds = true
 
-        scrollView.isPagingEnabled = true
+        scrollView.isPagingEnabled = false
+        scrollView.decelerationRate = .fast
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.showsVerticalScrollIndicator = false
         scrollView.bounces = true
@@ -986,7 +988,7 @@ private final class TabPagerViewController: UIViewController {
             }
         }
 
-        if snapToCurrent, let idx = tabs.firstIndex(of: currentSelectedTab) {
+        if snapToCurrent, !isAnimatingSnap, !scrollView.isDragging, let idx = tabs.firstIndex(of: currentSelectedTab) {
             let targetX = CGFloat(idx) * width
             if abs(scrollView.contentOffset.x - targetX) > 1 {
                 scrollView.setContentOffset(CGPoint(x: targetX, y: 0), animated: false)
@@ -995,7 +997,7 @@ private final class TabPagerViewController: UIViewController {
     }
 
     private func syncSafeAreaIfNeeded() {
-        guard isViewLoaded else { return }
+        guard isViewLoaded, view.window != nil else { return }
         let current = view.safeAreaInsets
         let baseTop = max(0, current.top - additionalSafeAreaInsets.top)
         let baseBottom = max(0, current.bottom - additionalSafeAreaInsets.bottom)
@@ -1022,6 +1024,7 @@ private final class TabPagerCoordinator: NSObject, ObservableObject, UIScrollVie
     private var isProgrammaticScroll = false
     private var isSyncingSelectionFromScroll = false
     private var didScheduleWarmup = false
+    private var snapAnimator: UIViewPropertyAnimator?
 
     override init() {
         super.init()
@@ -1087,14 +1090,25 @@ private final class TabPagerCoordinator: NSObject, ObservableObject, UIScrollVie
 
         if !didScheduleWarmup {
             didScheduleWarmup = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                guard let self, let deps = self.dependencies else { return }
-                let allIndices = Array(self.pagerVC.tabs.indices)
-                self.ensureMounted(indices: allIndices, in: self.pagerVC.tabs, dependencies: deps)
+            scheduleNextWarmupStep()
+        }
+    }
+
+    private func scheduleNextWarmupStep() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+            guard let self, let deps = self.dependencies else { return }
+            let sv = self.pagerVC.scrollView
+            if sv.isDragging || sv.isDecelerating || self.snapAnimator != nil {
+                self.scheduleNextWarmupStep()
+                return
+            }
+            if let missingIdx = self.pagerVC.tabs.firstIndex(where: { self.pagerVC.pageControllers[$0] == nil }) {
+                self.ensureMounted(indices: [missingIdx], in: self.pagerVC.tabs, dependencies: deps)
                 let currentSize = self.pagerVC.view.bounds.size
                 if currentSize.width > 0 && currentSize.height > 0 {
                     self.pagerVC.layoutPages(in: currentSize, snapToCurrent: false)
                 }
+                self.scheduleNextWarmupStep()
             }
         }
     }
@@ -1117,7 +1131,7 @@ private final class TabPagerCoordinator: NSObject, ObservableObject, UIScrollVie
         guard let targetIdx = pagerVC.tabs.firstIndex(of: newTab) else { return }
 
         let scrollView = pagerVC.scrollView
-        guard !scrollView.isDragging, !scrollView.isDecelerating else { return }
+        guard !scrollView.isDragging else { return }
 
         let width = scrollView.bounds.width
         guard width > 0 else { return }
@@ -1137,21 +1151,68 @@ private final class TabPagerCoordinator: NSObject, ObservableObject, UIScrollVie
         }
 
         isProgrammaticScroll = animated
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let sv = self.pagerVC.scrollView
-            let w = sv.bounds.width
-            guard w > 0 else { return }
-            let tx = CGFloat(targetIdx) * w
-            if abs(sv.contentOffset.x - tx) > 1 {
-                sv.setContentOffset(CGPoint(x: tx, y: 0), animated: animated)
-                if !animated {
-                    self.isProgrammaticScroll = false
-                }
-            } else {
-                self.isProgrammaticScroll = false
+        animateScroll(toPageIndex: targetIdx, duration: animated ? 0.25 : 0.0, commitOnFinish: false)
+    }
+
+    private func animateScroll(toPageIndex targetIdx: Int, duration: TimeInterval, commitOnFinish: Bool) {
+        snapAnimator?.stopAnimation(true)
+        snapAnimator = nil
+
+        let scrollView = pagerVC.scrollView
+        let width = scrollView.bounds.width
+        guard width > 0, pagerVC.tabs.indices.contains(targetIdx) else {
+            pagerVC.isAnimatingSnap = false
+            isProgrammaticScroll = false
+            return
+        }
+
+        if let deps = dependencies {
+            let currentIdx = max(0, min(pagerVC.tabs.count - 1, Int(round(scrollView.contentOffset.x / width))))
+            let low = min(currentIdx, targetIdx)
+            let high = max(currentIdx, targetIdx)
+            ensureMounted(indices: Array(low...high) + [targetIdx - 1, targetIdx + 1], in: pagerVC.tabs, dependencies: deps)
+            let size = pagerVC.view.bounds.size
+            if size.width > 0 && size.height > 0 {
+                pagerVC.layoutPages(in: size, snapToCurrent: false)
             }
         }
+
+        let targetX = CGFloat(targetIdx) * width
+        if duration <= 0.01 || abs(scrollView.contentOffset.x - targetX) <= 0.5 {
+            scrollView.setContentOffset(CGPoint(x: targetX, y: 0), animated: false)
+            pagerVC.isAnimatingSnap = false
+            isProgrammaticScroll = false
+            if commitOnFinish {
+                commitSettledPage(at: targetIdx)
+            }
+            return
+        }
+
+        pagerVC.isAnimatingSnap = true
+        let timing = UICubicTimingParameters(
+            controlPoint1: CGPoint(x: 0.20, y: 0.96),
+            controlPoint2: CGPoint(x: 0.34, y: 1.0)
+        )
+        let animator = UIViewPropertyAnimator(duration: duration, timingParameters: timing)
+        animator.isInterruptible = true
+        animator.isUserInteractionEnabled = true
+        animator.addAnimations {
+            scrollView.contentOffset = CGPoint(x: targetX, y: 0)
+        }
+        animator.addCompletion { [weak self] position in
+            guard let self else { return }
+            self.snapAnimator = nil
+            self.pagerVC.isAnimatingSnap = false
+            self.isProgrammaticScroll = false
+            if position == .end {
+                scrollView.contentOffset = CGPoint(x: targetX, y: 0)
+                if commitOnFinish {
+                    self.commitSettledPage(at: targetIdx)
+                }
+            }
+        }
+        snapAnimator = animator
+        animator.startAnimation()
     }
 
     private func ensureMounted(indices: [Int], in tabs: [AppTabID], dependencies: TabPagerDependencies) {
@@ -1186,7 +1247,11 @@ private final class TabPagerCoordinator: NSObject, ObservableObject, UIScrollVie
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        snapAnimator?.stopAnimation(true)
+        snapAnimator = nil
+        pagerVC.isAnimatingSnap = false
         isProgrammaticScroll = false
+
         guard let deps = dependencies else { return }
         let width = max(scrollView.bounds.width, 1)
         let idx = max(0, min(pagerVC.tabs.count - 1, Int(round(scrollView.contentOffset.x / width))))
@@ -1197,14 +1262,39 @@ private final class TabPagerCoordinator: NSObject, ObservableObject, UIScrollVie
         }
     }
 
+    func scrollViewWillEndDragging(
+        _ scrollView: UIScrollView,
+        withVelocity velocity: CGPoint,
+        targetContentOffset: UnsafeMutablePointer<CGPoint>
+    ) {
+        guard !pagerVC.tabs.isEmpty else { return }
+        let width = max(scrollView.bounds.width, 1)
+        let rawPage = scrollView.contentOffset.x / width
+        let vx = velocity.x
+
+        let targetIdx: Int
+        if vx > 0.22 {
+            targetIdx = min(pagerVC.tabs.count - 1, Int(floor(rawPage)) + 1)
+        } else if vx < -0.22 {
+            targetIdx = max(0, Int(ceil(rawPage)) - 1)
+        } else {
+            targetIdx = max(0, min(pagerVC.tabs.count - 1, Int(round(rawPage))))
+        }
+
+        // Stop UIKit's sluggish ~0.8s paging deceleration tail and snap crisply via UIViewPropertyAnimator
+        targetContentOffset.pointee = scrollView.contentOffset
+        isProgrammaticScroll = false
+        animateScroll(toPageIndex: targetIdx, duration: 0.22, commitOnFinish: true)
+    }
+
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-        if !decelerate && !isProgrammaticScroll {
+        if !decelerate && snapAnimator == nil && !isProgrammaticScroll {
             commitSettledPage(scrollView)
         }
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
-        if !isProgrammaticScroll {
+        if snapAnimator == nil && !isProgrammaticScroll {
             commitSettledPage(scrollView)
         }
     }
@@ -1217,9 +1307,12 @@ private final class TabPagerCoordinator: NSObject, ObservableObject, UIScrollVie
         let width = scrollView.bounds.width
         guard width > 0, !pagerVC.tabs.isEmpty else { return }
         let pageIdx = max(0, min(pagerVC.tabs.count - 1, Int(round(scrollView.contentOffset.x / width))))
-        let targetTab = pagerVC.tabs[pageIdx]
-        guard let deps = dependencies else { return }
+        commitSettledPage(at: pageIdx)
+    }
 
+    private func commitSettledPage(at pageIdx: Int) {
+        guard pagerVC.tabs.indices.contains(pageIdx), let deps = dependencies else { return }
+        let targetTab = pagerVC.tabs[pageIdx]
         ensureMounted(indices: [pageIdx - 1, pageIdx, pageIdx + 1], in: pagerVC.tabs, dependencies: deps)
         pagerVC.currentSelectedTab = targetTab
 
@@ -1254,7 +1347,17 @@ private struct TabPagerSlotView: UIViewRepresentable {
     func updateUIView(_ uiView: SlotUIView, context: Context) {
         syncState(uiView)
         if isSelectedTab {
-            uiView.attachIfReady()
+            if coordinator.pagerVC.view.superview === uiView,
+               coordinator.pagerVC.view.bounds.size == uiView.bounds.size {
+                coordinator.updateInteractionFlags(
+                    tabs: tabs,
+                    canSwipeTabs: canSwipeTabs,
+                    hasCurrentTrack: hasCurrentTrack,
+                    suppressSwipeUntil: suppressSwipeUntil
+                )
+            } else {
+                uiView.attachIfReady(force: false)
+            }
         }
     }
 
@@ -1278,26 +1381,37 @@ private struct TabPagerSlotView: UIViewRepresentable {
                 suppressSwipeUntil: suppressSwipeUntil
             )
         }
+        view.isPagerAttachedHere = { [weak coordinator, weak view] in
+            guard let coordinator, let view else { return false }
+            return coordinator.pagerVC.view.superview === view
+        }
     }
 
     final class SlotUIView: UIView {
         var onAttachNeeded: ((UIViewController) -> Void)?
+        var isPagerAttachedHere: (() -> Bool)?
+        private var lastAttachedSize: CGSize = .zero
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            attachIfReady()
+            attachIfReady(force: true)
         }
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            attachIfReady()
+            attachIfReady(force: false)
         }
 
-        func attachIfReady() {
+        func attachIfReady(force: Bool) {
             guard window != nil else { return }
+            let attachedHere = isPagerAttachedHere?() ?? false
+            if !force && attachedHere && bounds.size == lastAttachedSize {
+                return
+            }
             var responder: UIResponder? = self
             while let next = responder?.next {
                 if let vc = next as? UIViewController, !(vc is UITabBarController) {
+                    lastAttachedSize = bounds.size
                     onAttachNeeded?(vc)
                     return
                 }

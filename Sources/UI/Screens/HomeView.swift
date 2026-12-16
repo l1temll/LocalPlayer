@@ -968,6 +968,9 @@ struct PlaylistCollageArtworkView: View {
         }
         .task(id: playlistID) {
             let pid = playlistID
+            if PlaylistCollageCache.tracks(for: pid) != nil {
+                return
+            }
             let fetched = await Task.detached(priority: .utility) {
                 DatabaseManager.shared.fetchTracks(inPlaylist: pid, limit: 4)
             }.value

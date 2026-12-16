@@ -38,6 +38,7 @@ struct SettingsView: View {
     @State private var removableOfflineBytes: Int64 = 0
     @State private var usedArtworkBytes: Int64 = 0
     @State private var freeDeviceBytes: Int64 = 0
+    @State private var lastStorageOfflineCount: Int = -1
 
     private var appVersion: String {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
@@ -637,7 +638,11 @@ struct SettingsView: View {
                         }
                     }
             }
-            .task {
+            .task(id: container.offlineTracksCount) {
+                if lastStorageOfflineCount == container.offlineTracksCount && freeDeviceBytes > 0 {
+                    return
+                }
+                lastStorageOfflineCount = container.offlineTracksCount
                 await refreshStorageMetrics()
             }
             .confirmationDialog(
@@ -661,6 +666,7 @@ struct SettingsView: View {
                     Task {
                         let res = await downloads.removeAllOfflineCopies()
                         container.showToast("Удалено загрузок: \(res.count) (освобождено \(StorageManager.formatBytes(res.freedBytes)))")
+                        lastStorageOfflineCount = -1
                         await refreshStorageMetrics()
                     }
                 }

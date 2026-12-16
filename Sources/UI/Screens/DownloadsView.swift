@@ -19,6 +19,12 @@ struct DownloadsView: View {
     @State private var downloadedTracks: [Track] = []
     @State private var legacyHLSCount: Int = 0
     @State private var hasRemovableOffline: Bool = false
+    @State private var lastBucketsSignature: String = ""
+    @State private var lastDiskMetricsOfflineCount: Int = -1
+
+    private var trackBucketsSignature: String {
+        "\(container.tracks.count)|\(container.offlineTracksCount)|\(container.pendingDownloadsCount)"
+    }
 
     private func rebuildTrackBuckets(from allTracks: [Track]) {
         var active: [Track] = []
@@ -188,6 +194,7 @@ struct DownloadsView: View {
                     Task {
                         let res = await downloads.removeAllOfflineCopies()
                         container.showToast("Удалено загрузок: \(res.count) (освобождено \(StorageManager.formatBytes(res.freedBytes)))")
+                        lastDiskMetricsOfflineCount = -1
                         await refreshDiskMetrics()
                     }
                 }
@@ -196,12 +203,21 @@ struct DownloadsView: View {
                 Text("Освободится \(StorageManager.formatBytes(removableBytes)). Треки останутся в плейлистах и избранном; локально импортированные файлы не будут удалены.")
             }
             .onAppear {
-                rebuildTrackBuckets(from: container.tracks)
+                let sig = trackBucketsSignature
+                if sig != lastBucketsSignature {
+                    lastBucketsSignature = sig
+                    rebuildTrackBuckets(from: container.tracks)
+                }
             }
             .onChange(of: container.tracks) { _, newTracks in
+                lastBucketsSignature = trackBucketsSignature
                 rebuildTrackBuckets(from: newTracks)
             }
             .task(id: container.offlineTracksCount) {
+                if lastDiskMetricsOfflineCount == container.offlineTracksCount && (usedBytes > 0 || freeBytes > 0) {
+                    return
+                }
+                lastDiskMetricsOfflineCount = container.offlineTracksCount
                 await refreshDiskMetrics()
             }
         }
