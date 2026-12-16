@@ -791,3 +791,76 @@ private struct VinylGPUBar: View {
             )
     }
 }
+
+// MARK: - 2x2 Artwork Collage for Playlist Cards
+
+struct PlaylistCollageArtworkView: View {
+    @EnvironmentObject private var theme: ThemeManager
+    let playlistID: String
+    var size: CGFloat = 54
+    var cornerRadius: CGFloat = 10
+
+    @State private var collageTracks: [Track] = []
+
+    var body: some View {
+        let half = (size - 2) / 2
+        Group {
+            if collageTracks.count >= 4 {
+                VStack(spacing: 2) {
+                    HStack(spacing: 2) {
+                        ArtworkView(track: collageTracks[0], cornerRadius: 0, size: half)
+                        ArtworkView(track: collageTracks[1], cornerRadius: 0, size: half)
+                    }
+                    HStack(spacing: 2) {
+                        ArtworkView(track: collageTracks[2], cornerRadius: 0, size: half)
+                        ArtworkView(track: collageTracks[3], cornerRadius: 0, size: half)
+                    }
+                }
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            } else if let first = collageTracks.first {
+                ArtworkView(track: first, cornerRadius: cornerRadius, size: size)
+            } else {
+                Image(systemName: "music.note.list")
+                    .font(.system(size: max(14, size * 0.34), weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .lplayIconGlassTile(cornerRadius: cornerRadius, size: size)
+            }
+        }
+        .task(id: playlistID) {
+            let pid = playlistID
+            let fetched = await Task.detached(priority: .utility) {
+                DatabaseManager.shared.fetchTracks(inPlaylist: pid, limit: 4)
+            }.value
+            await MainActor.run {
+                collageTracks = fetched
+            }
+        }
+    }
+}
+
+struct RecentTracksListView: View {
+    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
+    @EnvironmentObject private var container: AppContainer
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var theme: ThemeManager
+
+    var body: some View {
+        List {
+            ForEach(Array(container.recentlyPlayed.enumerated()), id: \.element.id) { idx, track in
+                TrackRowView(track: track) {
+                    player.playQueue(container.recentlyPlayed, startIndex: idx)
+                }
+                .listRowBackground(Color.clear)
+                .listRowSeparatorTint(Color.white.opacity(0.08))
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
+        .appAmbientBackdrop(intensity: 0.7)
+        .navigationTitle("Вы недавно слушали")
+        .navigationBarTitleDisplayMode(.inline)
+        .trackPushedDetail(container)
+    }
+}
