@@ -61,6 +61,7 @@ struct DownloadsView: View {
 
                 List {
                     summaryCard
+                        .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
 
@@ -252,12 +253,12 @@ struct DownloadsView: View {
             }
             .buttonStyle(.plain)
 
-            // 2. Thin, Crisp Progress Bar (Zero Shadow / Zero GeometryReader)
+            // 2. Thin, Crisp Green Progress Bar (Zero Shadow / Zero GeometryReader)
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color.white.opacity(0.10))
                 Capsule()
-                    .fill(LplayPalette.primaryPurple)
+                    .fill(theme.offlineGreen)
                     .scaleEffect(x: ratio, y: 1, anchor: .leading)
             }
             .frame(height: 4)
@@ -293,14 +294,24 @@ struct DownloadsView: View {
                     }
                 } label: {
                     Label(downloads.isPaused ? "Продолжить" : "Пауза", systemImage: downloads.isPaused ? "play.fill" : "pause.fill")
-                        .font(.system(size: 14.5, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(LplayPalette.primaryText)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(LplayPalette.primaryPurple.opacity(0.22), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .padding(.vertical, 12)
+                        .background(
+                            LinearGradient(
+                                colors: [
+                                    LplayPalette.deepPurple.opacity(0.75),
+                                    LplayPalette.primaryPurple.opacity(0.55)
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            ),
+                            in: Capsule()
+                        )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .strokeBorder(LplayPalette.primaryPurple.opacity(0.42), lineWidth: 0.5)
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
                         )
                 }
                 .buttonStyle(.pressScale)

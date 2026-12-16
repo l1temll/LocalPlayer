@@ -34,9 +34,10 @@ struct HomeView: View {
                 AppAmbientBackdrop(intensity: 1.0)
 
                 ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 18) {
                         topHeaderBar
                             .padding(.horizontal, 16)
+                            .zIndex(2)
 
                         ForEach(theme.visibleHomeSections) { section in
                             sectionView(for: section)
@@ -48,7 +49,7 @@ struct HomeView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, 2)
+                    .padding(.top, 6)
                     .padding(.bottom, 16)
                 }
                 .contentMargins(.bottom, bottomScrollClearance > 0 ? bottomScrollClearance : nil, for: .scrollContent)
@@ -98,7 +99,7 @@ struct HomeView: View {
             HStack(spacing: 8) {
                 Text("lplay")
                     .font(.system(size: 32, weight: .bold))
-                    .tracking(-0.5)
+                    .tracking(-0.6)
                     .foregroundStyle(LplayPalette.primaryText)
 
                 if !network.isConnected {
@@ -230,22 +231,22 @@ struct HomeView: View {
     private var openWaveHero: some View {
         VStack(alignment: .leading, spacing: 5) {
             Text("ПЕРСОНАЛЬНЫЙ ПОТОК")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 10.5, weight: .semibold))
                 .tracking(1.1)
                 .foregroundStyle(LplayPalette.secondaryText)
 
             Text("Моя волна")
                 .font(.system(size: 28, weight: .bold))
-                .tracking(-0.3)
+                .tracking(-0.4)
                 .foregroundStyle(LplayPalette.primaryText)
 
             Text("Новая музыка на основе вашего вкуса")
                 .font(.system(size: 13.5, weight: .regular))
-                .lineSpacing(1.5)
+                .lineSpacing(2)
                 .foregroundStyle(LplayPalette.secondaryText)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 196, alignment: .leading)
+                .frame(maxWidth: 192, alignment: .leading)
 
             HStack(spacing: 8) {
                 Button {
@@ -258,7 +259,7 @@ struct HomeView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: isMyWavePlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 12, weight: .bold))
+                            .font(.system(size: 11.5, weight: .bold))
                         Text(isMyWavePlaying ? "Пауза" : "Слушать")
                             .font(.system(size: 13.5, weight: .semibold))
                     }
@@ -276,37 +277,38 @@ struct HomeView: View {
                     container.startWave(mode: .myWave, moreDiscovery: moreDiscovery)
                 } label: {
                     Text("Больше нового")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(LplayPalette.primaryText)
                         .lineLimit(1)
-                        .padding(.horizontal, 13)
+                        .padding(.horizontal, 12)
                         .frame(height: 36)
                         .lplayGlassCapsule(
-                            tint: moreDiscovery ? LplayPalette.primaryPurple.opacity(0.24) : nil,
+                            tint: moreDiscovery ? LplayPalette.primaryPurple.opacity(0.28) : LplayPalette.iconGlassFill,
                             interactive: true
                         )
                 }
                 .buttonStyle(.pressScale)
             }
-            .padding(.top, 8)
+            .padding(.top, 10)
         }
         .padding(.horizontal, 16)
-        .padding(.top, 4)
-        .padding(.bottom, 20)
+        .padding(.top, 6)
+        .padding(.bottom, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(alignment: .topTrailing) {
-            VinylDiscView(shouldAnimate: shouldAnimateHeroVinyl, size: 262)
-                // 262pt vinyl centered just past right edge -> prominent left half without overlapping text/buttons
-                .offset(x: 130, y: -16)
+            VinylDiscView(shouldAnimate: shouldAnimateHeroVinyl, size: 206)
+                // 206pt disc centered 35pt inside right edge -> full label visible, ends right above Recently Played
+                .offset(x: 68, y: -36)
                 .allowsHitTesting(false)
         }
+        .zIndex(1)
     }
 
-    // MARK: - Recently Played (Compact 110x110 Covers, Clean Leading Inset)
+    // MARK: - Recently Played (Compact 108x108 Covers, Clean Leading Inset)
 
     private var recentlyPlayedSection: some View {
-        let cardSize: CGFloat = 110
-        return VStack(alignment: .leading, spacing: 9) {
+        let cardSize: CGFloat = 108
+        return VStack(alignment: .leading, spacing: 10) {
             NavigationLink(value: AppNavRoute.recentTracks) {
                 HStack(spacing: 5) {
                     Text("Вы недавно слушали")
@@ -375,7 +377,7 @@ struct HomeView: View {
     // MARK: - Favorite Artists (Compact 72x72 Borderless Circles)
 
     private var favoriteArtistsSection: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 10) {
             NavigationLink(value: AppNavRoute.artistsList) {
                 HStack(spacing: 5) {
                     Text("Любимые артисты")
@@ -402,9 +404,9 @@ struct HomeView: View {
                                     .multilineTextAlignment(.center)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
-                                    .frame(width: 78, alignment: .center)
+                                    .frame(width: 76, alignment: .center)
                             }
-                            .frame(width: 78)
+                            .frame(width: 76)
                         }
                         .buttonStyle(.pressScale)
                     }
@@ -619,7 +621,7 @@ struct HomeView: View {
     }
 }
 
-// MARK: - Glossy Half-Clipped Vinyl Disc (Proportional 190pt, Clean Grooves & Specular Glint)
+// MARK: - Glossy Partially-Clipped Vinyl Disc + Subtle Static Spectrum Arc
 
 private struct VinylDiscView: View {
     let shouldAnimate: Bool
@@ -627,11 +629,30 @@ private struct VinylDiscView: View {
 
     @State private var isSpinning = false
 
+    private let spectrumHeights: [CGFloat] = [9, 14, 22, 30, 38, 28, 20, 13, 9]
+
     var body: some View {
         let labelSize = size * 0.25
         let holeSize = max(7, size * 0.042)
 
         ZStack {
+            // Soft focused purple halo right behind the vinyl
+            Circle()
+                .fill(
+                    RadialGradient(
+                        stops: [
+                            .init(color: LplayPalette.primaryPurple.opacity(0.24), location: 0.0),
+                            .init(color: LplayPalette.deepPurple.opacity(0.10), location: 0.52),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        center: .center,
+                        startRadius: size * 0.15,
+                        endRadius: size * 0.62
+                    )
+                )
+                .frame(width: size * 1.24, height: size * 1.24)
+                .allowsHitTesting(false)
+
             // Rotating vinyl disc body (grooves + dark center label)
             ZStack {
                 Circle()
@@ -757,6 +778,27 @@ private struct VinylDiscView: View {
                     lineWidth: 0.7
                 )
                 .frame(width: size, height: size)
+
+            // Subtle static spectrum bars along the lower-left arc of the vinyl (matching reference motif)
+            HStack(alignment: .center, spacing: 4) {
+                ForEach(Array(spectrumHeights.enumerated()), id: \.offset) { idx, barH in
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    LplayPalette.primaryPurple.opacity(0.85),
+                                    LplayPalette.indigo.opacity(0.65)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .frame(width: 3, height: barH)
+                        .opacity(idx == 4 ? 0.90 : 0.72)
+                }
+            }
+            .offset(x: -size * 0.24, y: size * 0.20)
+            .allowsHitTesting(false)
         }
         .frame(width: size, height: size)
         .onAppear { syncSpin(shouldAnimate) }

@@ -280,7 +280,7 @@ struct SearchView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.top, 14)
+            .padding(.top, 6)
             .padding(.bottom, 12)
         }
         .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)

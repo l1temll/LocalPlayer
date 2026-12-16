@@ -49,18 +49,30 @@ struct AppAmbientBackdrop: View {
                 endPoint: .bottom
             )
 
-            // Focused upper-right violet-indigo light near the vinyl, keeping the left side near-black
+            // Primary upper-right violet-indigo light near the vinyl, keeping left edge near-black
             RadialGradient(
                 stops: [
-                    .init(color: LplayPalette.primaryPurple.opacity(0.30 * intensity), location: 0.0),
-                    .init(color: LplayPalette.deepPurple.opacity(0.20 * intensity), location: 0.28),
-                    .init(color: LplayPalette.indigo.opacity(0.09 * intensity), location: 0.56),
-                    .init(color: LplayPalette.indigo.opacity(0.02 * intensity), location: 0.80),
+                    .init(color: LplayPalette.primaryPurple.opacity(0.36 * intensity), location: 0.0),
+                    .init(color: LplayPalette.deepPurple.opacity(0.22 * intensity), location: 0.30),
+                    .init(color: LplayPalette.indigo.opacity(0.10 * intensity), location: 0.58),
+                    .init(color: LplayPalette.indigo.opacity(0.025 * intensity), location: 0.82),
                     .init(color: .clear, location: 1.0)
                 ],
-                center: UnitPoint(x: 0.90, y: 0.16),
+                center: UnitPoint(x: 0.88, y: 0.14),
                 startRadius: 0,
-                endRadius: 280
+                endRadius: 270
+            )
+
+            // Soft lower-right indigo veil echoing the diagonal ambient sweep in the reference
+            RadialGradient(
+                stops: [
+                    .init(color: LplayPalette.deepPurple.opacity(0.12 * intensity), location: 0.0),
+                    .init(color: LplayPalette.indigo.opacity(0.055 * intensity), location: 0.45),
+                    .init(color: .clear, location: 1.0)
+                ],
+                center: UnitPoint(x: 0.78, y: 0.38),
+                startRadius: 0,
+                endRadius: 230
             )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -185,7 +197,7 @@ extension View {
     }
 
     func lplayGlassCapsule(
-        tint: Color? = nil,
+        tint: Color? = LplayPalette.iconGlassFill,
         useNativeIOS26Glass: Bool = true,
         interactive: Bool = false,
         glowColor: Color? = nil,
@@ -204,7 +216,7 @@ extension View {
     }
 
     func lplayGlassCircle(
-        tint: Color? = nil,
+        tint: Color? = LplayPalette.iconGlassFill,
         useNativeIOS26Glass: Bool = true,
         interactive: Bool = false,
         glowColor: Color? = nil,

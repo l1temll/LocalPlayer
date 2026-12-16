@@ -53,7 +53,7 @@ struct NowPlayingView: View {
     var body: some View {
         GeometryReader { geo in
             let hPad: CGFloat = 24
-            let artworkSize = max(190, min(geo.size.width - (hPad * 2), geo.size.height * 0.40))
+            let artworkSize = max(190, min(geo.size.width - 116, geo.size.height * 0.34))
 
             Group {
                 if let track = player.currentTrack {
@@ -185,7 +185,7 @@ struct NowPlayingView: View {
         }
     }
 
-    // MARK: - 1. Top Bar (Close, Source Name & Offline Status)
+    // MARK: - 1. Top Bar (Open Chevron, Subtle Centered Source & Open Menu)
 
     private func topBar(for track: Track) -> some View {
         HStack {
@@ -194,10 +194,10 @@ struct NowPlayingView: View {
                 dismiss()
             } label: {
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(LplayPalette.primaryText.opacity(0.92))
                     .frame(width: 36, height: 36)
-                    .lplayGlassCircle(interactive: true)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.pressScale)
 
@@ -205,19 +205,19 @@ struct NowPlayingView: View {
 
             VStack(spacing: 2) {
                 Text(sourceHeaderLabel(for: track))
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .tracking(1.1)
                     .foregroundStyle(LplayPalette.secondaryText)
                     .lineLimit(1)
 
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Circle()
                         .fill(track.isAvailableOffline ? theme.offlineGreen : LplayPalette.primaryPurple)
-                        .frame(width: 5.5, height: 5.5)
+                        .frame(width: 5, height: 5)
 
                     Text(offlineAndQualityLabel(for: track))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(LplayPalette.primaryText.opacity(0.75))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(LplayPalette.primaryText.opacity(0.68))
                         .lineLimit(1)
                         .minimumScaleFactor(0.82)
                 }
@@ -225,8 +225,15 @@ struct NowPlayingView: View {
 
             Spacer(minLength: 8)
 
-            Color.clear
-                .frame(width: 36, height: 36)
+            Menu {
+                trackContextMenu(for: track)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(LplayPalette.primaryText.opacity(0.92))
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
         }
     }
 
@@ -279,19 +286,19 @@ struct NowPlayingView: View {
             let shouldShrink = cfg.animateArtworkScaleOnPause && !player.isPlaying
             let cornerRadius = cfg.artworkPresentation == .vinylDisc
                 ? artworkSize * 0.5
-                : min(max(CGFloat(cfg.nowPlayingArtworkRadius), 12), 20)
+                : min(max(CGFloat(cfg.nowPlayingArtworkRadius), 16), 22)
 
             artworkContent(for: track, size: artworkSize, cornerRadius: cornerRadius)
                 .frame(width: artworkSize, height: artworkSize)
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 0.5)
                 )
                 .scaleEffect(shouldShrink ? 0.90 : 1.0)
                 .shadow(
-                    color: .black.opacity(shouldShrink ? 0.28 : 0.48),
-                    radius: shouldShrink ? 12 : 22,
-                    y: shouldShrink ? 6 : 12
+                    color: .black.opacity(shouldShrink ? 0.24 : 0.42),
+                    radius: shouldShrink ? 10 : 18,
+                    y: shouldShrink ? 5 : 9
                 )
                 .animation(.spring(response: 0.38, dampingFraction: 0.80), value: player.isPlaying)
                 .offset(x: artworkDragX)
@@ -379,69 +386,7 @@ struct NowPlayingView: View {
                 .buttonStyle(.pressScale)
 
                 Menu {
-                    let artistChoices = container.artistChoices(for: track)
-                    if artistChoices.count > 1 {
-                        Menu {
-                            ForEach(artistChoices) { choice in
-                                Button {
-                                    navRouter.openArtist(key: choice.key, name: choice.name, container: container)
-                                } label: {
-                                    Label(choice.name, systemImage: "person.circle")
-                                }
-                            }
-                        } label: {
-                            Label("Перейти к артисту", systemImage: "person.circle")
-                        }
-                    } else if let primary = artistChoices.first {
-                        Button {
-                            navRouter.openArtist(key: primary.key, name: primary.name, container: container)
-                        } label: {
-                            Label("Перейти к артисту", systemImage: "person.circle")
-                        }
-                    }
-
-                    Button {
-                        beginTrackReplacement(for: track)
-                    } label: {
-                        Label("Заменить трек в плейлисте", systemImage: "arrow.triangle.2.circlepath")
-                    }
-
-                    Divider()
-
-                    Button {
-                        addToPlaylistTrack = track
-                    } label: {
-                        Label("Добавить в плейлист...", systemImage: "text.badge.plus")
-                    }
-
-                    if !track.isAvailableOffline && track.canStream {
-                        Button {
-                            downloads.enqueue([track])
-                            container.showToast("Добавлено в загрузки")
-                        } label: {
-                            Label("Загрузить офлайн", systemImage: "arrow.down.circle")
-                        }
-                    }
-
-                    Button {
-                        container.startWave(mode: .similar, seedTrack: track)
-                    } label: {
-                        Label("Создать станцию (Похожее)", systemImage: "dot.radiowaves.left.and.right")
-                    }
-
-                    if cfg.showFeedbackButtons {
-                        Button {
-                            container.toggleDislike(trackID: track.id)
-                        } label: {
-                            Label("Меньше такого", systemImage: "hand.thumbsdown")
-                        }
-                    }
-
-                    Button {
-                        inspectingTrack = track
-                    } label: {
-                        Label("Свойства и теги", systemImage: "info.circle")
-                    }
+                    trackContextMenu(for: track)
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 15, weight: .bold))
@@ -450,6 +395,73 @@ struct NowPlayingView: View {
                         .background(Color.white.opacity(0.08), in: Circle())
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func trackContextMenu(for track: Track) -> some View {
+        let artistChoices = container.artistChoices(for: track)
+        if artistChoices.count > 1 {
+            Menu {
+                ForEach(artistChoices) { choice in
+                    Button {
+                        navRouter.openArtist(key: choice.key, name: choice.name, container: container)
+                    } label: {
+                        Label(choice.name, systemImage: "person.circle")
+                    }
+                }
+            } label: {
+                Label("Перейти к артисту", systemImage: "person.circle")
+            }
+        } else if let primary = artistChoices.first {
+            Button {
+                navRouter.openArtist(key: primary.key, name: primary.name, container: container)
+            } label: {
+                Label("Перейти к артисту", systemImage: "person.circle")
+            }
+        }
+
+        Button {
+            beginTrackReplacement(for: track)
+        } label: {
+            Label("Заменить трек в плейлисте", systemImage: "arrow.triangle.2.circlepath")
+        }
+
+        Divider()
+
+        Button {
+            addToPlaylistTrack = track
+        } label: {
+            Label("Добавить в плейлист...", systemImage: "text.badge.plus")
+        }
+
+        if !track.isAvailableOffline && track.canStream {
+            Button {
+                downloads.enqueue([track])
+                container.showToast("Добавлено в загрузки")
+            } label: {
+                Label("Загрузить офлайн", systemImage: "arrow.down.circle")
+            }
+        }
+
+        Button {
+            container.startWave(mode: .similar, seedTrack: track)
+        } label: {
+            Label("Создать станцию (Похожее)", systemImage: "dot.radiowaves.left.and.right")
+        }
+
+        if cfg.showFeedbackButtons {
+            Button {
+                container.toggleDislike(trackID: track.id)
+            } label: {
+                Label("Меньше такого", systemImage: "hand.thumbsdown")
+            }
+        }
+
+        Button {
+            inspectingTrack = track
+        } label: {
+            Label("Свойства и теги", systemImage: "info.circle")
         }
     }
 
@@ -697,29 +709,29 @@ private struct NowPlayingBackdropView: View {
                 )
 
             case .dynamicCoverMesh, .pulsingEqualizer, .accentGlow:
-                // Soft static cover-color halo behind artwork fading smoothly into #05050A
+                // Soft static cover-color atmosphere fading smoothly into #05050A (no harsh square halo)
                 RadialGradient(
                     stops: [
-                        .init(color: primary.opacity(0.38), location: 0.0),
-                        .init(color: secondary.opacity(0.22), location: 0.42),
-                        .init(color: tertiary.opacity(0.08), location: 0.72),
+                        .init(color: primary.opacity(0.24), location: 0.0),
+                        .init(color: secondary.opacity(0.13), location: 0.44),
+                        .init(color: tertiary.opacity(0.045), location: 0.74),
                         .init(color: .clear, location: 1.0)
                     ],
-                    center: UnitPoint(x: 0.5, y: 0.32),
-                    startRadius: 24,
-                    endRadius: 400
+                    center: UnitPoint(x: 0.5, y: 0.31),
+                    startRadius: 28,
+                    endRadius: 360
                 )
 
                 // Subtle lower ambient reflection under transport controls
                 RadialGradient(
                     stops: [
-                        .init(color: secondary.opacity(0.14), location: 0.0),
-                        .init(color: tertiary.opacity(0.06), location: 0.55),
+                        .init(color: secondary.opacity(0.09), location: 0.0),
+                        .init(color: tertiary.opacity(0.035), location: 0.55),
                         .init(color: .clear, location: 1.0)
                     ],
                     center: UnitPoint(x: 0.5, y: 0.80),
                     startRadius: 12,
-                    endRadius: 320
+                    endRadius: 300
                 )
             }
         }
@@ -865,7 +877,7 @@ private struct NowPlayingScrubberView: View {
                 Spacer()
                 Text("-" + formatTime(max(0, maxDur - current)))
             }
-            .font(.system(size: 12, weight: .medium, design: .monospaced))
+            .font(.system(size: 12, weight: .medium))
             .monospacedDigit()
             .foregroundStyle(LplayPalette.secondaryText)
         }
