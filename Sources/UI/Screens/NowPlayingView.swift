@@ -53,7 +53,7 @@ struct NowPlayingView: View {
 
     private var effectiveGlowIntensity: Double {
         guard cfg.nowPlayingShowGlow && cfg.nowPlayingBackground != .pureOLED else { return 0 }
-        return min(max(cfg.nowPlayingGlowIntensity, 0), 1.5)
+        return min(max(cfg.nowPlayingGlowIntensity, 0), 1.8)
     }
 
     private var effectiveGlowSpread: Double {
@@ -111,6 +111,7 @@ struct NowPlayingView: View {
             .background {
                 NowPlayingBackdropView(
                     glowColors: activeGlowColors,
+                    coverColors: player.artworkColors,
                     backdropStyle: cfg.nowPlayingBackground,
                     glowIntensity: effectiveGlowIntensity,
                     glowSpread: effectiveGlowSpread,
@@ -196,6 +197,7 @@ struct NowPlayingView: View {
         .onChange(of: scenePhase) { _, _ in syncBeatStore() }
         .onChange(of: cfg.nowPlayingPulseToBeat) { _, _ in syncBeatStore() }
         .onChange(of: cfg.nowPlayingShowGlow) { _, _ in syncBeatStore() }
+        .onChange(of: cfg.nowPlayingCoverBorderEqualizer) { _, _ in syncBeatStore() }
         .onChange(of: cfg.nowPlayingBackground) { _, _ in syncBeatStore() }
         .onChange(of: player.currentTrack?.id) { _, _ in
             if showLyrics, let t = player.currentTrack {
@@ -207,12 +209,12 @@ struct NowPlayingView: View {
     }
 
     private func syncBeatStore() {
+        let wantsGlowPulse = cfg.nowPlayingShowGlow && cfg.nowPlayingPulseToBeat && cfg.nowPlayingBackground != .pureOLED
+        let wantsBorderEq = cfg.nowPlayingCoverBorderEqualizer
         let shouldPulse = isViewVisible
             && player.isPlaying
             && scenePhase == .active
-            && cfg.nowPlayingShowGlow
-            && cfg.nowPlayingPulseToBeat
-            && cfg.nowPlayingBackground != .pureOLED
+            && (wantsGlowPulse || wantsBorderEq)
         AudioBeatStore.shared.updateState(
             isPlaying: shouldPulse,
             isNowPlayingVisible: shouldPulse,
@@ -344,6 +346,7 @@ struct NowPlayingView: View {
                         intensity: effectiveGlowIntensity,
                         spread: effectiveGlowSpread,
                         pulseEnabled: cfg.nowPlayingPulseToBeat,
+                        pulseSensitivity: cfg.nowPlayingPulseSensitivity,
                         isPlaying: player.isPlaying,
                         shouldShrink: shouldShrink,
                         trackID: track.id
@@ -354,8 +357,23 @@ struct NowPlayingView: View {
                     .frame(width: artworkSize, height: artworkSize)
                     .overlay(
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .stroke(Color.white.opacity(0.09), lineWidth: 0.5)
+                            .stroke(
+                                cfg.nowPlayingCoverBorderEqualizer ? haloPrimary.opacity(0.55) : Color.white.opacity(0.09),
+                                lineWidth: cfg.nowPlayingCoverBorderEqualizer ? 1.0 : 0.5
+                            )
                     )
+                    .overlay {
+                        if cfg.nowPlayingCoverBorderEqualizer {
+                            CoverBorderEqualizerView(
+                                size: artworkSize,
+                                cornerRadius: cornerRadius,
+                                primaryColor: haloPrimary,
+                                secondaryColor: haloSecondary,
+                                sensitivity: cfg.nowPlayingPulseSensitivity,
+                                isPlaying: player.isPlaying
+                            )
+                        }
+                    }
                     .scaleEffect(shouldShrink ? 0.90 : 1.0)
                     .shadow(
                         color: .black.opacity(shouldShrink ? 0.26 : 0.46),
@@ -774,7 +792,7 @@ private struct PlayerSettingsSheet: View {
                                         .font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
-                                Slider(value: $theme.config.nowPlayingGlowIntensity, in: 0.2...1.5)
+                                Slider(value: $theme.config.nowPlayingGlowIntensity, in: 0.2...1.8)
                                     .tint(theme.accentColor)
                             }
 
@@ -791,6 +809,20 @@ private struct PlayerSettingsSheet: View {
                             }
                         }
 
+                        if (theme.config.nowPlayingShowGlow && theme.config.nowPlayingPulseToBeat) || theme.config.nowPlayingCoverBorderEqualizer {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("Чувствительность пульсации")
+                                    Spacer()
+                                    Text("\(Int(round(theme.config.nowPlayingPulseSensitivity * 100)))%")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Slider(value: $theme.config.nowPlayingPulseSensitivity, in: 0.3...2.0)
+                                    .tint(theme.accentColor)
+                            }
+                        }
+
                         Picker("Фон плеера", selection: $theme.config.nowPlayingBackground) {
                             ForEach(NowPlayingBackdropStyle.allCases) { bg in
                                 Text(bg.rawValue).tag(bg)
@@ -799,6 +831,8 @@ private struct PlayerSettingsSheet: View {
                     }
 
                     Section("Обложка и управление") {
+                        Toggle("Эквалайзер в обводке обложки", isOn: $theme.config.nowPlayingCoverBorderEqualizer)
+
                         Picker("Вид обложки", selection: $theme.config.artworkPresentation) {
                             ForEach(ArtworkPresentation.allCases) { art in
                                 Text(art.rawValue).tag(art)
@@ -840,6 +874,13 @@ private struct PlayerSettingsSheet: View {
 
 // MARK: - Isolated Beat-Reactive Cover Halo (Observes AudioBeatStore Only, GPU Cached)
 
+private func shapedBeatIntensity(_ raw: CGFloat, sensitivity: Double) -> Double {
+    let clamped = min(max(Double(raw), 0), 1)
+    guard clamped > 0.001 else { return 0 }
+    let sens = min(max(sensitivity, 0.3), 2.0)
+    return min(max(pow(clamped, 1.0 / sens) * sens, 0.0), 1.35)
+}
+
 private struct CoverGlowHaloView: View {
     @ObservedObject private var beatStore = AudioBeatStore.shared
 
@@ -849,38 +890,198 @@ private struct CoverGlowHaloView: View {
     let intensity: Double
     let spread: Double
     let pulseEnabled: Bool
+    let pulseSensitivity: Double
     let isPlaying: Bool
     let shouldShrink: Bool
     let trackID: String
 
     var body: some View {
-        let haloScale = 1.44 + 0.40 * spread
+        let haloScale = 1.48 + 0.42 * spread
         let haloSize = artworkSize * haloScale
-        let beat = (pulseEnabled && isPlaying) ? beatStore.beatIntensity : 0
-        let pulseScale: CGFloat = 1.0 + beat * 0.14
-        let baseOpacity = shouldShrink ? 0.52 : (pulseEnabled && isPlaying ? 0.78 + Double(beat) * 0.36 : 1.0)
+        let beat = (pulseEnabled && isPlaying)
+            ? shapedBeatIntensity(beatStore.beatIntensity, sensitivity: pulseSensitivity)
+            : 0
+        let pulseScale: CGFloat = 1.0 + CGFloat(beat) * 0.16
+        let baseOpacity = shouldShrink ? 0.52 : (pulseEnabled && isPlaying ? 0.72 + beat * 0.36 : 1.0)
 
-        Circle()
-            .fill(
-                RadialGradient(
-                    stops: [
-                        .init(color: primaryColor.opacity(min(0.48 * intensity, 0.76)), location: 0.0),
-                        .init(color: secondaryColor.opacity(min(0.32 * intensity, 0.54)), location: 0.42),
-                        .init(color: primaryColor.opacity(min(0.16 * intensity, 0.30)), location: 0.70),
-                        .init(color: .clear, location: 1.0)
-                    ],
-                    center: .center,
-                    startRadius: artworkSize * 0.30,
-                    endRadius: artworkSize * (0.66 + 0.24 * spread)
+        ZStack {
+            Circle()
+                .fill(
+                    RadialGradient(
+                        stops: [
+                            .init(color: primaryColor.opacity(min(0.66 * intensity, 0.90)), location: 0.0),
+                            .init(color: secondaryColor.opacity(min(0.46 * intensity, 0.70)), location: 0.38),
+                            .init(color: primaryColor.opacity(min(0.22 * intensity, 0.40)), location: 0.68),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        center: .center,
+                        startRadius: artworkSize * 0.26,
+                        endRadius: artworkSize * (0.68 + 0.25 * spread)
+                    )
                 )
+                .frame(width: haloSize, height: haloSize)
+
+            // Crisp luminous rim right behind cover edges so halo stays distinct even on cover-colored backgrounds
+            RoundedRectangle(cornerRadius: min(artworkSize * 0.14, 28), style: .continuous)
+                .fill(primaryColor.opacity(min(0.42 * intensity, 0.65)))
+                .frame(width: artworkSize * 1.04, height: artworkSize * 1.04)
+                .blur(radius: 18)
+        }
+        .drawingGroup()
+        .scaleEffect(pulseScale)
+        .opacity(min(baseOpacity, 1.0))
+        .animation(pulseEnabled && isPlaying ? .easeOut(duration: 0.13) : .easeOut(duration: 0.32), value: beat)
+        .animation(.easeInOut(duration: 0.45), value: trackID)
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Cover Border Perimeter Equalizer (Single-Pass Canvas, Observes AudioBeatStore Only)
+
+private struct CoverBorderEqualizerView: View {
+    @ObservedObject private var beatStore = AudioBeatStore.shared
+
+    let size: CGFloat
+    let cornerRadius: CGFloat
+    let primaryColor: Color
+    let secondaryColor: Color
+    let sensitivity: Double
+    let isPlaying: Bool
+
+    private let barCount = 68
+    private let outerMargin: CGFloat = 18
+
+    var body: some View {
+        let beat = isPlaying ? shapedBeatIntensity(beatStore.beatIntensity, sensitivity: sensitivity) : 0
+        let totalSize = size + outerMargin * 2
+
+        Canvas { context, _ in
+            let r = min(max(cornerRadius, 0), size * 0.5)
+            let straight = max(0, size - 2 * r)
+            let arcLen = (.pi * 0.5) * r
+            let perimeter = max(4.0 * straight + 4.0 * arcLen, 1)
+            let step = perimeter / Double(barCount)
+            let inset = outerMargin
+
+            for i in 0..<barCount {
+                let d = Double(i) * step
+                let (pt, normal) = perimeterSample(distance: d, size: size, radius: r, straight: straight, arcLen: arcLen)
+                let origin = CGPoint(x: pt.x + inset, y: pt.y + inset)
+
+                let barLen: CGFloat
+                if isPlaying {
+                    let theta = (Double(i) / Double(barCount)) * .pi * 2.0
+                    let harmonic1 = 0.5 + 0.5 * sin(theta * 4.0 + beat * 5.0)
+                    let harmonic2 = 0.5 + 0.5 * cos(theta * 7.0 - beat * 6.4)
+                    let sideWeight = 0.66 + 0.34 * cos(theta * 2.0)
+                    let energy = min(1.35, beat * (0.42 + 0.34 * harmonic1 + 0.24 * harmonic2) * sideWeight)
+                    barLen = 2.4 + CGFloat(energy) * 12.5
+                } else {
+                    barLen = 2.0
+                }
+
+                let startPt = CGPoint(x: origin.x + normal.x * 1.6, y: origin.y + normal.y * 1.6)
+                let endPt = CGPoint(x: origin.x + normal.x * (1.6 + barLen), y: origin.y + normal.y * (1.6 + barLen))
+
+                var path = Path()
+                path.move(to: startPt)
+                path.addLine(to: endPt)
+
+                let useSecondary = (i % 2 == 1)
+                let baseColor = useSecondary ? secondaryColor : primaryColor
+                let alpha = isPlaying ? min(0.55 + beat * 0.42, 0.96) : 0.34
+                context.stroke(
+                    path,
+                    with: .color(baseColor.opacity(alpha)),
+                    style: StrokeStyle(lineWidth: 2.5, lineCap: .round)
+                )
+            }
+        }
+        .frame(width: totalSize, height: totalSize)
+        .animation(isPlaying ? .easeOut(duration: 0.12) : .easeOut(duration: 0.30), value: beat)
+        .allowsHitTesting(false)
+    }
+
+    private func perimeterSample(
+        distance rawD: Double,
+        size: CGFloat,
+        radius r: CGFloat,
+        straight: CGFloat,
+        arcLen: Double
+    ) -> (CGPoint, CGPoint) {
+        let s = Double(size)
+        let rad = Double(r)
+        let st = Double(straight)
+        var d = rawD
+
+        // Top edge (left to right)
+        if d <= st {
+            return (CGPoint(x: rad + d, y: 0), CGPoint(x: 0, y: -1))
+        }
+        d -= st
+
+        // Top-right corner
+        if d <= arcLen {
+            let a = -.pi * 0.5 + (arcLen > 0 ? (d / rad) : 0)
+            let cx = s - rad
+            let cy = rad
+            return (
+                CGPoint(x: cx + rad * cos(a), y: cy + rad * sin(a)),
+                CGPoint(x: cos(a), y: sin(a))
             )
-            .frame(width: haloSize, height: haloSize)
-            .drawingGroup()
-            .scaleEffect(pulseScale)
-            .opacity(min(baseOpacity, 1.0))
-            .animation(pulseEnabled && isPlaying ? .easeOut(duration: 0.14) : .easeOut(duration: 0.32), value: beat)
-            .animation(.easeInOut(duration: 0.45), value: trackID)
-            .allowsHitTesting(false)
+        }
+        d -= arcLen
+
+        // Right edge (top to bottom)
+        if d <= st {
+            return (CGPoint(x: s, y: rad + d), CGPoint(x: 1, y: 0))
+        }
+        d -= st
+
+        // Bottom-right corner
+        if d <= arcLen {
+            let a = arcLen > 0 ? (d / rad) : 0
+            let cx = s - rad
+            let cy = s - rad
+            return (
+                CGPoint(x: cx + rad * cos(a), y: cy + rad * sin(a)),
+                CGPoint(x: cos(a), y: sin(a))
+            )
+        }
+        d -= arcLen
+
+        // Bottom edge (right to left)
+        if d <= st {
+            return (CGPoint(x: s - rad - d, y: s), CGPoint(x: 0, y: 1))
+        }
+        d -= st
+
+        // Bottom-left corner
+        if d <= arcLen {
+            let a = .pi * 0.5 + (arcLen > 0 ? (d / rad) : 0)
+            let cx = rad
+            let cy = s - rad
+            return (
+                CGPoint(x: cx + rad * cos(a), y: cy + rad * sin(a)),
+                CGPoint(x: cos(a), y: sin(a))
+            )
+        }
+        d -= arcLen
+
+        // Left edge (bottom to top)
+        if d <= st {
+            return (CGPoint(x: 0, y: s - rad - d), CGPoint(x: -1, y: 0))
+        }
+        d -= st
+
+        // Top-left corner
+        let a = .pi + (arcLen > 0 ? (d / rad) : 0)
+        let cx = rad
+        let cy = rad
+        return (
+            CGPoint(x: cx + rad * cos(a), y: cy + rad * sin(a)),
+            CGPoint(x: cos(a), y: sin(a))
+        )
     }
 }
 
@@ -888,6 +1089,7 @@ private struct CoverGlowHaloView: View {
 
 private struct NowPlayingBackdropView: View {
     let glowColors: [Color]
+    let coverColors: [Color]
     let backdropStyle: NowPlayingBackdropStyle
     let glowIntensity: Double
     let glowSpread: Double
@@ -899,7 +1101,10 @@ private struct NowPlayingBackdropView: View {
         let primary = glowColors.first ?? Color.clear
         let secondary = glowColors.count > 1 ? glowColors[1] : primary.opacity(0.75)
         let tertiary = glowColors.count > 2 ? glowColors[2] : primary.opacity(0.45)
-        let intensity = min(max(glowIntensity, 0), 1.5)
+        let coverPrimary = coverColors.first ?? primary
+        let coverSecondary = coverColors.count > 1 ? coverColors[1] : coverPrimary.opacity(0.78)
+        let coverTertiary = coverColors.count > 2 ? coverColors[2] : coverSecondary.opacity(0.55)
+        let intensity = min(max(glowIntensity, 0), 1.8)
         let spread = min(max(glowSpread, 0.5), 1.6)
 
         ZStack {
@@ -912,6 +1117,42 @@ private struct NowPlayingBackdropView: View {
             switch backdropStyle {
             case .pureOLED:
                 Color.clear
+
+            case .fullCoverColor:
+                LinearGradient(
+                    stops: [
+                        .init(color: coverPrimary.opacity(0.72), location: 0.0),
+                        .init(color: coverSecondary.opacity(0.58), location: 0.44),
+                        .init(color: coverTertiary.opacity(0.46), location: 0.78),
+                        .init(color: Color.black.opacity(0.68), location: 1.0)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+
+                RadialGradient(
+                    stops: [
+                        .init(color: coverSecondary.opacity(0.48), location: 0.0),
+                        .init(color: coverPrimary.opacity(0.24), location: 0.55),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    center: UnitPoint(x: 0.85, y: 0.16),
+                    startRadius: 10,
+                    endRadius: 380 * spread
+                )
+
+                if intensity > 0.01 {
+                    RadialGradient(
+                        stops: [
+                            .init(color: primary.opacity(min(0.44 * intensity, 0.74)), location: 0.0),
+                            .init(color: secondary.opacity(min(0.24 * intensity, 0.45)), location: 0.48),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        center: UnitPoint(x: 0.5, y: 0.34),
+                        startRadius: 16,
+                        endRadius: 300 * spread
+                    )
+                }
 
             case .blurredArtwork:
                 if let img = artworkImage {

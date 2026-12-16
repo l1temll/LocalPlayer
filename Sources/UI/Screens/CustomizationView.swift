@@ -363,7 +363,7 @@ struct CustomizationView: View {
                             sliderRow(
                                 title: "Яркость свечения",
                                 value: $theme.config.nowPlayingGlowIntensity,
-                                range: 0.2...1.5,
+                                range: 0.2...1.8,
                                 multiplier: 100,
                                 unit: "%"
                             )
@@ -376,6 +376,18 @@ struct CustomizationView: View {
                                 unit: "%"
                             )
                         }
+
+                        if (theme.config.nowPlayingShowGlow && theme.config.nowPlayingPulseToBeat) || theme.config.nowPlayingCoverBorderEqualizer {
+                            sliderRow(
+                                title: "Чувствительность пульсации",
+                                value: $theme.config.nowPlayingPulseSensitivity,
+                                range: 0.3...2.0,
+                                multiplier: 100,
+                                unit: "%"
+                            )
+                        }
+
+                        Toggle("Эквалайзер в обводке обложки", isOn: $theme.config.nowPlayingCoverBorderEqualizer)
 
                         Picker("Фон плеера", selection: $theme.config.nowPlayingBackground) {
                             ForEach(NowPlayingBackdropStyle.allCases) { bg in

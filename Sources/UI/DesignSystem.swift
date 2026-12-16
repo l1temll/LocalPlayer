@@ -28,9 +28,10 @@ enum LplayPalette {
     static let iconGlassFill = Color(red: 26.0 / 255.0, green: 26.0 / 255.0, blue: 31.0 / 255.0).opacity(0.65)
 }
 
-// MARK: - AppAmbientBackdrop (Single-Pass GPU Radial Lighting Reactive to Theme Accent, Zero Blur)
+// MARK: - AppAmbientBackdrop (Single-Pass GPU Radial Lighting + Lightweight Breathing Pulse During Playback)
 
 struct AppAmbientBackdrop: View {
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var theme: ThemeManager
     var intensity: Double = 1.0
 
@@ -50,13 +51,44 @@ struct AppAmbientBackdrop: View {
                 endPoint: .bottom
             )
 
+            AmbientTopRightPulseLayer(
+                accentColor: theme.accentColor,
+                accentDeepColor: theme.accentDeepColor,
+                accentMidColor: theme.accentMidColor,
+                intensity: intensity,
+                isSceneActive: scenePhase == .active
+            )
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
+}
+
+private struct AmbientTopRightPulseLayer: View {
+    @ObservedObject private var player = AudioPlayerManager.shared
+
+    let accentColor: Color
+    let accentDeepColor: Color
+    let accentMidColor: Color
+    let intensity: Double
+    let isSceneActive: Bool
+
+    @State private var isExpanded = false
+
+    private var shouldPulse: Bool {
+        player.isPlaying && isSceneActive
+    }
+
+    var body: some View {
+        ZStack {
             // Focused upper-right accent glow behind header buttons and hero wave
             RadialGradient(
                 stops: [
-                    .init(color: theme.accentColor.opacity(0.42 * intensity), location: 0.0),
-                    .init(color: theme.accentDeepColor.opacity(0.28 * intensity), location: 0.28),
-                    .init(color: theme.accentMidColor.opacity(0.13 * intensity), location: 0.54),
-                    .init(color: theme.accentMidColor.opacity(0.03 * intensity), location: 0.78),
+                    .init(color: accentColor.opacity(0.45 * intensity), location: 0.0),
+                    .init(color: accentDeepColor.opacity(0.30 * intensity), location: 0.28),
+                    .init(color: accentMidColor.opacity(0.14 * intensity), location: 0.54),
+                    .init(color: accentMidColor.opacity(0.03 * intensity), location: 0.78),
                     .init(color: .clear, location: 1.0)
                 ],
                 center: UnitPoint(x: 0.88, y: 0.14),
@@ -67,8 +99,8 @@ struct AppAmbientBackdrop: View {
             // Soft diagonal accent sweep extending down behind hero (left remains deep black)
             RadialGradient(
                 stops: [
-                    .init(color: theme.accentDeepColor.opacity(0.20 * intensity), location: 0.0),
-                    .init(color: theme.accentMidColor.opacity(0.08 * intensity), location: 0.45),
+                    .init(color: accentDeepColor.opacity(0.22 * intensity), location: 0.0),
+                    .init(color: accentMidColor.opacity(0.09 * intensity), location: 0.45),
                     .init(color: .clear, location: 1.0)
                 ],
                 center: UnitPoint(x: 0.80, y: 0.36),
@@ -76,9 +108,28 @@ struct AppAmbientBackdrop: View {
                 endRadius: 210
             )
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
+        .drawingGroup()
+        .scaleEffect(isExpanded ? 1.15 : 0.96, anchor: UnitPoint(x: 0.88, y: 0.14))
+        .opacity(shouldPulse ? (isExpanded ? 1.0 : 0.68) : 0.94)
+        .onAppear {
+            syncPulseAnimation(shouldPulse)
+        }
+        .onChange(of: shouldPulse) { _, active in
+            syncPulseAnimation(active)
+        }
+    }
+
+    private func syncPulseAnimation(_ active: Bool) {
+        if active {
+            isExpanded = false
+            withAnimation(.easeInOut(duration: 1.75).repeatForever(autoreverses: true)) {
+                isExpanded = true
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.45)) {
+                isExpanded = false
+            }
+        }
     }
 }
 
