@@ -49,18 +49,30 @@ struct AppAmbientBackdrop: View {
                 endPoint: .bottom
             )
 
-            // Single focused upper-right violet-indigo light near the vinyl, keeping left side and bottom near-black
+            // Focused upper-right violet-indigo glow behind header buttons and vinyl
             RadialGradient(
                 stops: [
-                    .init(color: LplayPalette.primaryPurple.opacity(0.38 * intensity), location: 0.0),
-                    .init(color: LplayPalette.deepPurple.opacity(0.24 * intensity), location: 0.28),
-                    .init(color: LplayPalette.indigo.opacity(0.11 * intensity), location: 0.54),
+                    .init(color: LplayPalette.primaryPurple.opacity(0.42 * intensity), location: 0.0),
+                    .init(color: LplayPalette.deepPurple.opacity(0.28 * intensity), location: 0.28),
+                    .init(color: LplayPalette.indigo.opacity(0.13 * intensity), location: 0.54),
                     .init(color: LplayPalette.indigo.opacity(0.03 * intensity), location: 0.78),
                     .init(color: .clear, location: 1.0)
                 ],
-                center: UnitPoint(x: 0.94, y: 0.14),
+                center: UnitPoint(x: 0.88, y: 0.14),
                 startRadius: 0,
-                endRadius: 280
+                endRadius: 270
+            )
+
+            // Soft diagonal violet-indigo sweep extending down behind the vinyl (left remains deep black)
+            RadialGradient(
+                stops: [
+                    .init(color: LplayPalette.deepPurple.opacity(0.20 * intensity), location: 0.0),
+                    .init(color: LplayPalette.indigo.opacity(0.08 * intensity), location: 0.45),
+                    .init(color: .clear, location: 1.0)
+                ],
+                center: UnitPoint(x: 0.80, y: 0.36),
+                startRadius: 0,
+                endRadius: 210
             )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

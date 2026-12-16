@@ -336,18 +336,43 @@ struct CustomizationView: View {
                     }
 
                     // 9. Now Playing Studio
-                    Section("Экран «Сейчас играет»") {
-                        Picker("Свечение за обложкой", selection: $theme.config.nowPlayingGlowMode) {
-                            ForEach(NowPlayingGlowMode.allCases) { mode in
-                                Text(mode.rawValue).tag(mode)
-                            }
-                        }
+                    Section("Экран «Сейчас играет» и свечение") {
+                        Toggle("Свечение за обложкой", isOn: $theme.config.nowPlayingShowGlow)
 
-                        if theme.config.nowPlayingGlowMode == .themeAccent {
-                            ColorPicker("Цвет свечения и акцента", selection: Binding(
-                                get: { theme.accentColor },
-                                set: { theme.config.accentHex = $0.toHexString() }
-                            ), supportsOpacity: false)
+                        if theme.config.nowPlayingShowGlow {
+                            Picker("Источник цвета свечения", selection: $theme.config.nowPlayingGlowMode) {
+                                ForEach(NowPlayingGlowMode.allCases) { mode in
+                                    Text(mode.rawValue).tag(mode)
+                                }
+                            }
+
+                            if theme.config.nowPlayingGlowMode == .themeAccent {
+                                ColorPicker("Цвет свечения и акцента", selection: Binding(
+                                    get: { theme.accentColor },
+                                    set: { theme.config.accentHex = $0.toHexString() }
+                                ), supportsOpacity: false)
+                            } else if theme.config.nowPlayingGlowMode == .customColor {
+                                ColorPicker("Свой цвет свечения", selection: Binding(
+                                    get: { Color(hex: theme.config.nowPlayingCustomGlowHex) },
+                                    set: { theme.config.nowPlayingCustomGlowHex = $0.toHexString() }
+                                ), supportsOpacity: false)
+                            }
+
+                            sliderRow(
+                                title: "Яркость свечения",
+                                value: $theme.config.nowPlayingGlowIntensity,
+                                range: 0.2...1.5,
+                                multiplier: 100,
+                                unit: "%"
+                            )
+
+                            sliderRow(
+                                title: "Размах ореола",
+                                value: $theme.config.nowPlayingGlowSpread,
+                                range: 0.5...1.6,
+                                multiplier: 100,
+                                unit: "%"
+                            )
                         }
 
                         Picker("Фон плеера", selection: $theme.config.nowPlayingBackground) {

@@ -141,6 +141,7 @@ enum NowPlayingBackdropStyle: String, CaseIterable, Identifiable, Codable {
 enum NowPlayingGlowMode: String, CaseIterable, Identifiable, Codable {
     case artworkColors = "Цвета обложки"
     case themeAccent = "Акцентный цвет темы"
+    case customColor = "Свой цвет"
 
     var id: String { rawValue }
 }
@@ -211,8 +212,12 @@ struct ThemeConfig: Codable, Equatable {
 
     var nowPlayingBackground: NowPlayingBackdropStyle = .dynamicCoverMesh
     var nowPlayingGlowMode: NowPlayingGlowMode = .artworkColors
+    var nowPlayingShowGlow: Bool = true
+    var nowPlayingGlowIntensity: Double = 0.95
+    var nowPlayingGlowSpread: Double = 1.0
+    var nowPlayingCustomGlowHex: String = "#8B5CF6"
     var artworkPresentation: ArtworkPresentation = .appleSquare
-    var nowPlayingArtworkRadius: Double = 14
+    var nowPlayingArtworkRadius: Double = 20
     var showVolumeSlider: Bool = true
     var showFeedbackButtons: Bool = true
     var showAirPlayButton: Bool = true
@@ -255,6 +260,10 @@ struct ThemeConfig: Codable, Equatable {
         miniPlayerShowNextButton = try c.decodeIfPresent(Bool.self, forKey: .miniPlayerShowNextButton) ?? d.miniPlayerShowNextButton
         nowPlayingBackground = try c.decodeIfPresent(NowPlayingBackdropStyle.self, forKey: .nowPlayingBackground) ?? d.nowPlayingBackground
         nowPlayingGlowMode = try c.decodeIfPresent(NowPlayingGlowMode.self, forKey: .nowPlayingGlowMode) ?? d.nowPlayingGlowMode
+        nowPlayingShowGlow = try c.decodeIfPresent(Bool.self, forKey: .nowPlayingShowGlow) ?? d.nowPlayingShowGlow
+        nowPlayingGlowIntensity = try c.decodeIfPresent(Double.self, forKey: .nowPlayingGlowIntensity) ?? d.nowPlayingGlowIntensity
+        nowPlayingGlowSpread = try c.decodeIfPresent(Double.self, forKey: .nowPlayingGlowSpread) ?? d.nowPlayingGlowSpread
+        nowPlayingCustomGlowHex = try c.decodeIfPresent(String.self, forKey: .nowPlayingCustomGlowHex) ?? d.nowPlayingCustomGlowHex
         artworkPresentation = try c.decodeIfPresent(ArtworkPresentation.self, forKey: .artworkPresentation) ?? d.artworkPresentation
         nowPlayingArtworkRadius = try c.decodeIfPresent(Double.self, forKey: .nowPlayingArtworkRadius) ?? d.nowPlayingArtworkRadius
         showVolumeSlider = try c.decodeIfPresent(Bool.self, forKey: .showVolumeSlider) ?? d.showVolumeSlider
@@ -298,9 +307,13 @@ struct ThemeConfig: Codable, Equatable {
             cfg.borderOpacity = 0.10
             cfg.cardCornerRadius = 16
             cfg.trackArtworkRadius = 10
-            cfg.nowPlayingArtworkRadius = 16
+            cfg.nowPlayingArtworkRadius = 20
             cfg.nowPlayingBackground = .dynamicCoverMesh
             cfg.nowPlayingGlowMode = .artworkColors
+            cfg.nowPlayingShowGlow = true
+            cfg.nowPlayingGlowIntensity = 0.95
+            cfg.nowPlayingGlowSpread = 1.0
+            cfg.nowPlayingCustomGlowHex = "#8B5CF6"
             cfg.miniPlayerStyle = .appleFloating
             cfg.tabBarStyle = .floatingPill
             cfg.fontDesign = .sfPro

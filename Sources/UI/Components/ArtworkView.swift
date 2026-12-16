@@ -38,10 +38,13 @@ struct ArtworkView: View {
     let track: Track?
     var cornerRadius: CGFloat = 8
     var size: CGFloat = 50
+    var height: CGFloat? = nil
+    var showBorder: Bool = true
 
     @State private var loadedImage: UIImage?
 
     var body: some View {
+        let targetHeight = height ?? size
         ZStack {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(
@@ -61,15 +64,15 @@ struct ArtworkView: View {
                     .scaledToFill()
             } else {
                 Image(systemName: "music.note")
-                    .font(.system(size: max(14, size * 0.38), weight: .semibold))
+                    .font(.system(size: max(14, min(size, targetHeight) * 0.38), weight: .semibold))
                     .foregroundStyle(.white.opacity(0.65))
             }
         }
-        .frame(width: size, height: size)
+        .frame(width: size, height: targetHeight)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .stroke(Color.white.opacity(0.09), lineWidth: 0.5)
+                .stroke(Color.white.opacity(showBorder ? 0.09 : 0), lineWidth: 0.5)
         )
         .task(id: "\(track?.id ?? "")|\(track?.relativeArtworkPath ?? "")|\(track?.artworkRemoteURL ?? "")") {
             await loadImage()

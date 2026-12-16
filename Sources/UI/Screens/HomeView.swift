@@ -53,7 +53,7 @@ struct HomeView: View {
                             .frame(height: bottomScrollClearance > 0 ? 12 : (player.currentTrack != nil ? 76 : 24))
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, 6)
+                    .padding(.top, 4)
                     .padding(.bottom, 8)
                 }
                 .contentMargins(.bottom, bottomScrollClearance > 0 ? bottomScrollClearance : nil, for: .scrollContent)
@@ -124,9 +124,9 @@ struct HomeView: View {
                     container.isShowingCustomization = true
                 } label: {
                     Image(systemName: "paintbrush.pointed")
-                        .font(.system(size: 14.5, weight: .medium))
+                        .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(LplayPalette.primaryText.opacity(0.92))
-                        .frame(width: 36, height: 36)
+                        .frame(width: 38, height: 38)
                         .lplayGlassCircle(interactive: true)
                 }
                 .buttonStyle(.pressScale)
@@ -142,9 +142,9 @@ struct HomeView: View {
                     }
                 } label: {
                     Image(systemName: "person.fill")
-                        .font(.system(size: 14.5, weight: .medium))
+                        .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(LplayPalette.primaryText.opacity(0.92))
-                        .frame(width: 36, height: 36)
+                        .frame(width: 38, height: 38)
                         .lplayGlassCircle(interactive: true)
                 }
                 .buttonStyle(.pressScale)
@@ -218,7 +218,7 @@ struct HomeView: View {
         .lplayCalmSurface(cornerRadius: 12)
     }
 
-    // MARK: - Open Hero "Моя волна" (Proportional Right Vinyl, Non-Overlapping Text & Buttons)
+    // MARK: - Open Hero "Моя волна" (Matching Reference 1:1)
 
     private var isMyWavePlaying: Bool {
         player.activeWaveMode == .myWave && player.isPlaying
@@ -233,15 +233,15 @@ struct HomeView: View {
     }
 
     private var openWaveHero: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 6) {
             Text("ПЕРСОНАЛЬНЫЙ ПОТОК")
                 .font(.system(size: 10.5, weight: .semibold))
                 .tracking(1.1)
                 .foregroundStyle(LplayPalette.secondaryText)
 
             Text("Моя волна")
-                .font(.system(size: 28, weight: .bold))
-                .tracking(-0.4)
+                .font(.system(size: 31, weight: .bold))
+                .tracking(-0.5)
                 .foregroundStyle(LplayPalette.primaryText)
 
             Text("Новая музыка на основе вашего вкуса")
@@ -252,7 +252,7 @@ struct HomeView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 192, alignment: .leading)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Button {
                     theme.triggerHaptic(.medium)
                     if player.activeWaveMode == .myWave && player.currentTrack != nil {
@@ -261,16 +261,41 @@ struct HomeView: View {
                         container.startWave(mode: .myWave, moreDiscovery: moreDiscovery)
                     }
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 7) {
                         Image(systemName: isMyWavePlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 11.5, weight: .bold))
+                            .font(.system(size: 13, weight: .bold))
                         Text(isMyWavePlaying ? "Пауза" : "Слушать")
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(.system(size: 15, weight: .semibold))
                     }
-                    .foregroundStyle(LplayPalette.background)
-                    .padding(.horizontal, 14)
-                    .frame(height: 36)
-                    .background(LplayPalette.primaryText, in: Capsule())
+                    .foregroundStyle(LplayPalette.primaryText)
+                    .padding(.horizontal, 26)
+                    .frame(height: 44)
+                    .background(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.22, green: 0.18, blue: 0.34).opacity(isMyWavePlaying ? 0.95 : 0.78),
+                                Color(red: 0.10, green: 0.09, blue: 0.18).opacity(0.92)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(0.28),
+                                        LplayPalette.primaryPurple.opacity(isMyWavePlaying ? 0.55 : 0.22),
+                                        Color.white.opacity(0.05)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 0.65
+                            )
+                    )
                 }
                 .buttonStyle(.pressScale)
 
@@ -280,46 +305,46 @@ struct HomeView: View {
                     player.waveMoreDiscovery = moreDiscovery
                     container.startWave(mode: .myWave, moreDiscovery: moreDiscovery)
                 } label: {
-                    Text("Больше нового")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(LplayPalette.primaryText)
-                        .lineLimit(1)
-                        .padding(.horizontal, 12)
-                        .frame(height: 36)
-                        .lplayGlassCapsule(
-                            tint: moreDiscovery ? LplayPalette.primaryPurple.opacity(0.28) : LplayPalette.iconGlassFill,
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(moreDiscovery ? LplayPalette.primaryPurple : LplayPalette.primaryText)
+                        .frame(width: 44, height: 44)
+                        .lplayGlassCircle(
+                            tint: moreDiscovery ? LplayPalette.primaryPurple.opacity(0.24) : LplayPalette.iconGlassFill,
                             interactive: true
                         )
                 }
+                .accessibilityLabel("Больше нового")
                 .buttonStyle(.pressScale)
             }
-            .padding(.top, 10)
+            .padding(.top, 12)
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
-        .padding(.bottom, 26)
+        .padding(.bottom, 22)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(alignment: .topTrailing) {
-            VinylDiscView(shouldAnimate: shouldAnimateHeroVinyl, size: 266)
-                // 266pt disc with center just past right edge -> large glossy vinyl arc, clear of text/buttons & next section
-                .offset(x: 138, y: -48)
+            VinylDiscView(shouldAnimate: shouldAnimateHeroVinyl, size: 256)
+                // 256pt vinyl with center ~36pt inside right edge -> purple label & waveform arc clearly visible, clear of buttons
+                .offset(x: 92, y: -24)
                 .allowsHitTesting(false)
         }
         .zIndex(1)
     }
 
-    // MARK: - Recently Played (Compact 108x108 Covers, Clean Leading Inset)
+    // MARK: - Recently Played (112x136 Glass Cards with Title & Artist Inside Bottom Scrim)
 
     private var recentlyPlayedSection: some View {
-        let cardSize: CGFloat = 108
+        let cardWidth: CGFloat = 112
+        let cardHeight: CGFloat = 136
         return VStack(alignment: .leading, spacing: 10) {
             NavigationLink(value: AppNavRoute.recentTracks) {
                 HStack(spacing: 5) {
                     Text("Вы недавно слушали")
-                        .font(.system(size: 18.5, weight: .semibold))
+                        .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(LplayPalette.primaryText)
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(LplayPalette.secondaryText)
                     Spacer()
                 }
@@ -328,29 +353,51 @@ struct HomeView: View {
             .buttonStyle(.pressScale)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 11) {
+                LazyHStack(spacing: 10) {
                     ForEach(Array(container.recentlyPlayed.enumerated()), id: \.element.id) { idx, track in
                         Button {
                             player.playQueue(container.recentlyPlayed, startIndex: idx)
                         } label: {
-                            VStack(alignment: .leading, spacing: 4) {
+                            ZStack(alignment: .bottomLeading) {
                                 ArtworkView(
                                     track: track,
-                                    cornerRadius: 11,
-                                    size: cardSize
+                                    cornerRadius: 14,
+                                    size: cardWidth,
+                                    height: cardHeight,
+                                    showBorder: false
                                 )
-                                Text(track.displayTitle)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(LplayPalette.primaryText)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                Text(track.displayArtist)
-                                    .font(.system(size: 12, weight: .regular))
-                                    .foregroundStyle(LplayPalette.secondaryText)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
+
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: .clear, location: 0.35),
+                                        .init(color: Color.black.opacity(0.68), location: 0.68),
+                                        .init(color: Color(red: 0.02, green: 0.02, blue: 0.05).opacity(0.94), location: 1.0)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+
+                                VStack(alignment: .leading, spacing: 1.5) {
+                                    Text(track.displayTitle)
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(LplayPalette.primaryText)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Text(track.displayArtist)
+                                        .font(.system(size: 11, weight: .regular))
+                                        .foregroundStyle(LplayPalette.secondaryText)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.bottom, 8)
                             }
-                            .frame(width: cardSize, alignment: .leading)
+                            .frame(width: cardWidth, height: cardHeight)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.11), lineWidth: 0.6)
+                            )
                         }
                         .buttonStyle(.pressScale)
                         .contextMenu {
@@ -404,20 +451,20 @@ struct HomeView: View {
             .buttonStyle(.pressScale)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 12) {
+                LazyHStack(spacing: 14) {
                     ForEach(container.favoriteArtists) { artist in
                         NavigationLink(value: AppNavRoute.artistDetail(artist)) {
-                            VStack(spacing: 6) {
-                                ArtistAvatarView(group: artist, size: 74, showVerifiedBadge: false, showBorder: false)
+                            VStack(spacing: 7) {
+                                ArtistAvatarView(group: artist, size: 74, showVerifiedBadge: false, showBorder: true)
                                 Text(artist.name)
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(LplayPalette.primaryText)
                                     .multilineTextAlignment(.center)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
-                                    .frame(width: 78, alignment: .center)
+                                    .frame(width: 76, alignment: .center)
                             }
-                            .frame(width: 78)
+                            .frame(width: 76)
                         }
                         .buttonStyle(.pressScale)
                     }
@@ -646,7 +693,7 @@ struct HomeView: View {
     }
 }
 
-// MARK: - Glossy Half-Clipped Vinyl Disc (266pt, Center Past Right Edge, Crisp Grooves & Specular Glint)
+// MARK: - Glossy Vinyl Disc with Purple Label & Reference Waveform Arc
 
 private struct VinylDiscView: View {
     let shouldAnimate: Bool
@@ -654,8 +701,10 @@ private struct VinylDiscView: View {
 
     @State private var isSpinning = false
 
+    private let waveformHeights: [CGFloat] = [10, 18, 28, 38, 48, 56, 44, 34, 24, 16, 10]
+
     var body: some View {
-        let labelSize = size * 0.25
+        let labelSize = size * 0.34
         let holeSize = max(7, size * 0.042)
 
         ZStack {
@@ -664,28 +713,28 @@ private struct VinylDiscView: View {
                 .fill(
                     RadialGradient(
                         stops: [
-                            .init(color: LplayPalette.primaryPurple.opacity(0.28), location: 0.0),
-                            .init(color: LplayPalette.deepPurple.opacity(0.14), location: 0.50),
+                            .init(color: LplayPalette.primaryPurple.opacity(0.32), location: 0.0),
+                            .init(color: LplayPalette.deepPurple.opacity(0.16), location: 0.50),
                             .init(color: .clear, location: 1.0)
                         ],
                         center: .center,
                         startRadius: size * 0.16,
-                        endRadius: size * 0.62
+                        endRadius: size * 0.64
                     )
                 )
-                .frame(width: size * 1.22, height: size * 1.22)
+                .frame(width: size * 1.24, height: size * 1.24)
                 .allowsHitTesting(false)
 
-            // Rotating vinyl disc body (grooves + dark center label)
+            // Rotating vinyl disc body (grooves + vibrant purple center label)
             ZStack {
                 Circle()
                     .fill(
                         RadialGradient(
                             stops: [
                                 .init(color: Color(red: 0.018, green: 0.018, blue: 0.030), location: 0.0),
-                                .init(color: Color(red: 0.075, green: 0.072, blue: 0.110), location: 0.36),
+                                .init(color: Color(red: 0.075, green: 0.072, blue: 0.115), location: 0.36),
                                 .init(color: Color(red: 0.025, green: 0.025, blue: 0.042), location: 0.65),
-                                .init(color: Color(red: 0.068, green: 0.065, blue: 0.102), location: 0.89),
+                                .init(color: Color(red: 0.068, green: 0.065, blue: 0.105), location: 0.89),
                                 .init(color: Color(red: 0.024, green: 0.024, blue: 0.038), location: 1.0)
                             ],
                             center: .center,
@@ -696,11 +745,11 @@ private struct VinylDiscView: View {
                     .frame(width: size, height: size)
 
                 // Detailed concentric vinyl grooves
-                ForEach(0..<22, id: \.self) { idx in
-                    let fraction = 0.29 + CGFloat(idx) * 0.031
+                ForEach(0..<20, id: \.self) { idx in
+                    let fraction = 0.38 + CGFloat(idx) * 0.030
                     Circle()
                         .stroke(
-                            idx % 3 == 0 ? Color.white.opacity(0.12) : Color.white.opacity(0.052),
+                            idx % 3 == 0 ? Color.white.opacity(0.13) : Color.white.opacity(0.055),
                             lineWidth: idx % 4 == 0 ? 0.85 : 0.5
                         )
                         .frame(width: size * fraction, height: size * fraction)
@@ -712,9 +761,9 @@ private struct VinylDiscView: View {
                         AngularGradient(
                             stops: [
                                 .init(color: .clear, location: 0.0),
-                                .init(color: Color.white.opacity(0.045), location: 0.12),
+                                .init(color: Color.white.opacity(0.05), location: 0.12),
                                 .init(color: .clear, location: 0.25),
-                                .init(color: Color.white.opacity(0.045), location: 0.62),
+                                .init(color: Color.white.opacity(0.05), location: 0.62),
                                 .init(color: .clear, location: 0.75),
                                 .init(color: .clear, location: 1.0)
                             ],
@@ -723,46 +772,36 @@ private struct VinylDiscView: View {
                     )
                     .frame(width: size, height: size)
 
-                // Dark glossy center label with refined violet rim
+                // Vibrant purple glossy center label matching reference
                 Circle()
                     .fill(
                         RadialGradient(
                             colors: [
-                                Color(red: 0.12, green: 0.10, blue: 0.20),
-                                Color(red: 0.03, green: 0.03, blue: 0.06)
+                                LplayPalette.primaryPurple.opacity(0.82),
+                                LplayPalette.deepPurple.opacity(0.92),
+                                Color(red: 0.12, green: 0.07, blue: 0.24)
                             ],
-                            center: .center,
-                            startRadius: 3,
-                            endRadius: labelSize * 0.52
+                            center: UnitPoint(x: 0.38, y: 0.35),
+                            startRadius: 2,
+                            endRadius: labelSize * 0.56
                         )
                     )
                     .frame(width: labelSize, height: labelSize)
                     .overlay(
                         Circle()
-                            .stroke(
-                                AngularGradient(
-                                    colors: [
-                                        LplayPalette.primaryPurple.opacity(0.65),
-                                        Color.white.opacity(0.20),
-                                        LplayPalette.deepPurple.opacity(0.32),
-                                        LplayPalette.primaryPurple.opacity(0.65)
-                                    ],
-                                    center: .center
-                                ),
-                                lineWidth: 1.2
-                            )
-                            .padding(4)
+                            .stroke(LplayPalette.primaryPurple.opacity(0.55), lineWidth: 1.0)
+                            .padding(3)
                     )
                     .overlay(
                         Circle()
-                            .stroke(Color.white.opacity(0.15), lineWidth: 0.5)
+                            .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
                     )
 
                 // Spindle hole
                 Circle()
                     .fill(Color.black)
                     .frame(width: holeSize, height: holeSize)
-                    .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 0.5))
+                    .overlay(Circle().stroke(Color.white.opacity(0.28), lineWidth: 0.5))
             }
             .rotationEffect(.degrees(isSpinning ? 360 : 0))
 
@@ -774,12 +813,12 @@ private struct VinylDiscView: View {
                             .init(color: .clear, location: 0.00),
                             .init(color: .clear, location: 0.08),
                             .init(color: LplayPalette.primaryPurple.opacity(0.26), location: 0.13),
-                            .init(color: Color.white.opacity(0.32), location: 0.17),
+                            .init(color: Color.white.opacity(0.34), location: 0.17),
                             .init(color: LplayPalette.primaryPurple.opacity(0.20), location: 0.21),
                             .init(color: .clear, location: 0.28),
                             .init(color: .clear, location: 0.56),
                             .init(color: LplayPalette.primaryPurple.opacity(0.28), location: 0.61),
-                            .init(color: Color.white.opacity(0.34), location: 0.65),
+                            .init(color: Color.white.opacity(0.36), location: 0.65),
                             .init(color: LplayPalette.primaryPurple.opacity(0.20), location: 0.70),
                             .init(color: .clear, location: 0.78),
                             .init(color: .clear, location: 1.00)
@@ -794,13 +833,35 @@ private struct VinylDiscView: View {
             Circle()
                 .stroke(
                     LinearGradient(
-                        colors: [Color.white.opacity(0.24), LplayPalette.primaryPurple.opacity(0.20), Color.white.opacity(0.05)],
+                        colors: [Color.white.opacity(0.28), LplayPalette.primaryPurple.opacity(0.24), Color.white.opacity(0.05)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 0.75
+                    lineWidth: 0.8
                 )
                 .frame(width: size, height: size)
+
+            // Purple waveform arc overlaid cleanly on lower-left quadrant of the vinyl (matching reference)
+            HStack(alignment: .center, spacing: 4.5) {
+                ForEach(Array(waveformHeights.enumerated()), id: \.offset) { idx, barH in
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.76, green: 0.62, blue: 1.0).opacity(0.95),
+                                    LplayPalette.primaryPurple.opacity(0.90),
+                                    LplayPalette.deepPurple.opacity(0.75)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .frame(width: 3.2, height: barH)
+                        .opacity(idx == 5 ? 0.96 : 0.80)
+                }
+            }
+            .offset(x: -size * 0.21, y: size * 0.16)
+            .allowsHitTesting(false)
         }
         .frame(width: size, height: size)
         .onAppear { syncSpin(shouldAnimate) }
