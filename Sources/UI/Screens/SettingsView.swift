@@ -61,27 +61,28 @@ struct SettingsView: View {
                             Button {
                                 showCustomizationSheet = true
                             } label: {
-                                HStack(spacing: 14) {
+                                HStack(spacing: 12) {
                                     Image(systemName: "paintbrush.pointed.fill")
-                                        .font(.system(size: 16, weight: .semibold))
-                                        .foregroundStyle(Color(red: 0.93, green: 0.89, blue: 1.0))
-                                        .lplayIconGlassTile(cornerRadius: 11, size: 40, glowTint: LplayPalette.ambientVioletBright)
+                                        .font(.system(size: 14.5, weight: .semibold))
+                                        .foregroundStyle(LplayPalette.primaryPurple)
+                                        .frame(width: 30, height: 30)
+                                        .background(LplayPalette.primaryPurple.opacity(0.15), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text("Конструктор интерфейса")
-                                            .font(.system(size: 16, weight: .semibold))
-                                            .foregroundStyle(.white)
+                                            .font(.system(size: 16, weight: .medium))
+                                            .foregroundStyle(LplayPalette.primaryText)
                                         Text("Цвета, Apple Music стиль, вкладки, плеер, обложки")
                                             .font(.caption)
-                                            .foregroundStyle(Color.white.opacity(0.58))
+                                            .foregroundStyle(LplayPalette.secondaryText)
                                     }
                                     Spacer()
                                     Image(systemName: "chevron.right")
                                         .font(.caption.weight(.semibold))
-                                        .foregroundStyle(Color.white.opacity(0.45))
+                                        .foregroundStyle(LplayPalette.secondaryText.opacity(0.65))
                                 }
                                 .padding(.horizontal, 16)
-                                .padding(.vertical, 13)
+                                .padding(.vertical, 12)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.pressScale)
@@ -92,27 +93,28 @@ struct SettingsView: View {
                             Button {
                                 showEqualizerSheet = true
                             } label: {
-                                HStack(spacing: 14) {
+                                HStack(spacing: 12) {
                                     Image(systemName: "slider.vertical.3")
-                                        .font(.system(size: 16, weight: .semibold))
-                                        .foregroundStyle(Color(red: 0.93, green: 0.89, blue: 1.0))
-                                        .lplayIconGlassTile(cornerRadius: 11, size: 40, glowTint: LplayPalette.accentGlowPurple)
+                                        .font(.system(size: 14.5, weight: .semibold))
+                                        .foregroundStyle(LplayPalette.primaryPurple)
+                                        .frame(width: 30, height: 30)
+                                        .background(LplayPalette.primaryPurple.opacity(0.15), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text("Эквалайзер и эффекты")
-                                            .font(.system(size: 16, weight: .semibold))
-                                            .foregroundStyle(.white)
+                                            .font(.system(size: 16, weight: .medium))
+                                            .foregroundStyle(LplayPalette.primaryText)
                                         Text(effects.config.preset.rawValue)
                                             .font(.caption)
-                                            .foregroundStyle(Color.white.opacity(0.58))
+                                            .foregroundStyle(LplayPalette.secondaryText)
                                     }
                                     Spacer()
                                     Image(systemName: "chevron.right")
                                         .font(.caption.weight(.semibold))
-                                        .foregroundStyle(Color.white.opacity(0.45))
+                                        .foregroundStyle(LplayPalette.secondaryText.opacity(0.65))
                                 }
                                 .padding(.horizontal, 16)
-                                .padding(.vertical, 13)
+                                .padding(.vertical, 12)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.pressScale)
@@ -120,12 +122,11 @@ struct SettingsView: View {
                             settingsDivider
 
                             Toggle("Плавные переходы (Crossfade)", isOn: $player.crossfadeEnabled)
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(.white)
-                                .tint(LplayPalette.accentGlowPurple)
+                                .font(.system(size: 15.5, weight: .regular))
+                                .foregroundStyle(LplayPalette.primaryText)
+                                .tint(LplayPalette.primaryPurple)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 11)
-                                .lplayToggleGlow(isOn: player.crossfadeEnabled)
 
                             if player.crossfadeEnabled {
                                 settingsDivider
@@ -133,15 +134,15 @@ struct SettingsView: View {
                                 VStack(alignment: .leading, spacing: 10) {
                                     HStack {
                                         Text("Длительность перехода")
-                                            .font(.system(size: 15, weight: .medium))
-                                            .foregroundStyle(.white)
+                                            .font(.system(size: 15.5, weight: .regular))
+                                            .foregroundStyle(LplayPalette.primaryText)
                                         Spacer()
                                         Text("\(Int(player.crossfadeSeconds)) сек")
-                                            .font(.system(size: 14, weight: .semibold))
-                                            .foregroundStyle(Color(red: 0.85, green: 0.78, blue: 1.0))
+                                            .font(.system(size: 14, weight: .medium))
+                                            .foregroundStyle(LplayPalette.primaryPurple)
                                             .monospacedDigit()
                                     }
-                                    GlowingCrossfadeSlider(value: $player.crossfadeSeconds, range: 1...10)
+                                    CrossfadeSlider(value: $player.crossfadeSeconds, range: 1...10)
                                 }
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 12)
@@ -157,8 +158,8 @@ struct SettingsView: View {
                         ) {
                             HStack {
                                 Text("Качество скачивания")
-                                    .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(.white)
+                                    .font(.system(size: 15.5, weight: .regular))
+                                    .foregroundStyle(LplayPalette.primaryText)
                                 Spacer()
                                 Picker("Качество скачивания", selection: $player.audioQualitySettings.downloadQuality) {
                                     ForEach(AudioQualityTier.allCases) { tier in
@@ -166,28 +167,27 @@ struct SettingsView: View {
                                     }
                                 }
                                 .labelsHidden()
-                                .tint(Color.white.opacity(0.75))
+                                .tint(LplayPalette.secondaryText)
                             }
                             .padding(.horizontal, 16)
-                            .padding(.vertical, 9)
+                            .padding(.vertical, 8)
 
                             settingsDivider
 
                             Toggle("Отдельное качество для потока (без скачивания)", isOn: $player.audioQualitySettings.dependStreamQualityOnSettings)
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(.white)
-                                .tint(LplayPalette.accentGlowPurple)
+                                .font(.system(size: 15.5, weight: .regular))
+                                .foregroundStyle(LplayPalette.primaryText)
+                                .tint(LplayPalette.primaryPurple)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 11)
-                                .lplayToggleGlow(isOn: player.audioQualitySettings.dependStreamQualityOnSettings)
 
                             if player.audioQualitySettings.dependStreamQualityOnSettings {
                                 settingsDivider
 
                                 HStack {
                                     Text("Качество онлайн-потока")
-                                        .font(.system(size: 15, weight: .medium))
-                                        .foregroundStyle(.white)
+                                        .font(.system(size: 15.5, weight: .regular))
+                                        .foregroundStyle(LplayPalette.primaryText)
                                     Spacer()
                                     Picker("Качество онлайн-потока", selection: $player.audioQualitySettings.streamingMode) {
                                         ForEach(StreamingQualityMode.allCases) { mode in
@@ -195,44 +195,42 @@ struct SettingsView: View {
                                         }
                                     }
                                     .labelsHidden()
-                                    .tint(Color.white.opacity(0.75))
+                                    .tint(LplayPalette.secondaryText)
                                 }
                                 .padding(.horizontal, 16)
-                                .padding(.vertical, 9)
+                                .padding(.vertical, 8)
                             }
                         }
 
                         // 4. Загрузки и «Моя волна»
                         settingsSection(title: "Загрузки и «Моя волна»") {
                             Toggle("Скачивать только по Wi-Fi", isOn: $downloads.wifiOnly)
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(.white)
-                                .tint(LplayPalette.accentGlowPurple)
+                                .font(.system(size: 15.5, weight: .regular))
+                                .foregroundStyle(LplayPalette.primaryText)
+                                .tint(LplayPalette.primaryPurple)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 11)
-                                .lplayToggleGlow(isOn: downloads.wifiOnly)
 
                             settingsDivider
 
                             Toggle("Качать при выключенном экране", isOn: $downloads.backgroundDownloadKeepAlive)
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(.white)
-                                .tint(LplayPalette.accentGlowPurple)
+                                .font(.system(size: 15.5, weight: .regular))
+                                .foregroundStyle(LplayPalette.primaryText)
+                                .tint(LplayPalette.primaryPurple)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 11)
-                                .lplayToggleGlow(isOn: downloads.backgroundDownloadKeepAlive)
 
                             settingsDivider
 
                             Stepper(value: $downloads.maxConcurrentDownloads, in: 1...4) {
                                 HStack {
                                     Text("Параллельных загрузок")
-                                        .font(.system(size: 15, weight: .medium))
-                                        .foregroundStyle(.white)
+                                        .font(.system(size: 15.5, weight: .regular))
+                                        .foregroundStyle(LplayPalette.primaryText)
                                     Spacer()
                                     Text("\(downloads.maxConcurrentDownloads)")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(Color.white.opacity(0.65))
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(LplayPalette.secondaryText)
                                 }
                             }
                             .padding(.horizontal, 16)
@@ -241,22 +239,20 @@ struct SettingsView: View {
                             settingsDivider
 
                             Toggle("Автоматически скачивать избранное", isOn: $autoDownloadLiked)
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(.white)
-                                .tint(LplayPalette.accentGlowPurple)
+                                .font(.system(size: 15.5, weight: .regular))
+                                .foregroundStyle(LplayPalette.primaryText)
+                                .tint(LplayPalette.primaryPurple)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 11)
-                                .lplayToggleGlow(isOn: autoDownloadLiked)
 
                             settingsDivider
 
                             Toggle("Подмешивать похожие треки из сети в волну", isOn: $player.mixOnlineRecommendations)
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(.white)
-                                .tint(LplayPalette.accentGlowPurple)
+                                .font(.system(size: 15.5, weight: .regular))
+                                .foregroundStyle(LplayPalette.primaryText)
+                                .tint(LplayPalette.primaryPurple)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 11)
-                                .lplayToggleGlow(isOn: player.mixOnlineRecommendations)
                         }
 
                         // 5. Хранилище и целостность
@@ -264,15 +260,15 @@ struct SettingsView: View {
                             NavigationLink(value: AppNavRoute.manageOffline) {
                                 HStack {
                                     Text("Музыка офлайн")
-                                        .font(.system(size: 15, weight: .medium))
-                                        .foregroundStyle(.white)
+                                        .font(.system(size: 15.5, weight: .regular))
+                                        .foregroundStyle(LplayPalette.primaryText)
                                     Spacer()
                                     Text(StorageManager.formatBytes(usedMusicBytes))
                                         .font(.system(size: 14))
-                                        .foregroundStyle(Color.white.opacity(0.58))
+                                        .foregroundStyle(LplayPalette.secondaryText)
                                     Image(systemName: "chevron.right")
                                         .font(.caption.weight(.semibold))
-                                        .foregroundStyle(Color.white.opacity(0.45))
+                                        .foregroundStyle(LplayPalette.secondaryText.opacity(0.65))
                                 }
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 13)
@@ -309,8 +305,8 @@ struct SettingsView: View {
                                 }
                             } label: {
                                 Text("Проверить целостность файлов")
-                                    .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(Color(red: 0.78, green: 0.66, blue: 1.0))
+                                    .font(.system(size: 15.5, weight: .medium))
+                                    .foregroundStyle(LplayPalette.primaryPurple)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 13)
@@ -328,8 +324,8 @@ struct SettingsView: View {
                                 Task { await refreshStorageMetrics() }
                             } label: {
                                 Text("Очистить кэш обложек")
-                                    .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(.white)
+                                    .font(.system(size: 15.5, weight: .regular))
+                                    .foregroundStyle(LplayPalette.primaryText)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 13)
@@ -344,8 +340,8 @@ struct SettingsView: View {
                                     showDeleteAllOfflineConfirm = true
                                 } label: {
                                     Text("Удалить всю загруженную музыку (\(StorageManager.formatBytes(removableOfflineBytes)))")
-                                        .font(.system(size: 15, weight: .medium))
-                                        .foregroundStyle(Color(red: 1.0, green: 0.38, blue: 0.44))
+                                        .font(.system(size: 15.5, weight: .medium))
+                                        .foregroundStyle(theme.dangerColor)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .padding(.horizontal, 16)
                                         .padding(.vertical, 13)
@@ -406,8 +402,8 @@ struct SettingsView: View {
                                 container.showToast("Параметры YouTube сохранены")
                             } label: {
                                 Text("Сохранить параметры YouTube")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(Color(red: 0.78, green: 0.66, blue: 1.0))
+                                    .font(.system(size: 15.5, weight: .medium))
+                                    .foregroundStyle(LplayPalette.primaryPurple)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 13)
@@ -490,8 +486,8 @@ struct SettingsView: View {
                                 container.showToast("Параметры Spotify сохранены в Keychain")
                             } label: {
                                 Text("Сохранить ключи Spotify")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(Color(red: 0.78, green: 0.66, blue: 1.0))
+                                    .font(.system(size: 15.5, weight: .medium))
+                                    .foregroundStyle(LplayPalette.primaryPurple)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 13)
@@ -508,8 +504,8 @@ struct SettingsView: View {
                             if let url = backupFileURL {
                                 ShareLink(item: url) {
                                     Label("Поделиться резервной копией (JSON)", systemImage: "square.and.arrow.up")
-                                        .font(.system(size: 15, weight: .medium))
-                                        .foregroundStyle(Color(red: 0.78, green: 0.66, blue: 1.0))
+                                        .font(.system(size: 15.5, weight: .medium))
+                                        .foregroundStyle(LplayPalette.primaryPurple)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .padding(.horizontal, 16)
                                         .padding(.vertical, 13)
@@ -572,8 +568,8 @@ struct SettingsView: View {
                                 showResetConfirm = true
                             } label: {
                                 Text("Сбросить историю и «Мою волну»")
-                                    .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(Color(red: 1.0, green: 0.38, blue: 0.44))
+                                    .font(.system(size: 15.5, weight: .medium))
+                                    .foregroundStyle(theme.dangerColor)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 13)
@@ -673,30 +669,30 @@ struct SettingsView: View {
         footer: String? = nil,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
             Text(title.uppercased())
-                .font(.system(size: 11.5, weight: .semibold))
-                .tracking(0.8)
-                .foregroundStyle(Color.white.opacity(0.48))
-                .padding(.horizontal, 6)
+                .font(.system(size: 12, weight: .medium))
+                .tracking(0.6)
+                .foregroundStyle(LplayPalette.secondaryText)
+                .padding(.horizontal, 8)
 
             VStack(spacing: 0) {
                 content()
             }
-            .lplayGlassSurface(cornerRadius: 18)
+            .lplayCalmSurface(cornerRadius: 16)
 
             if let footer {
                 Text(footer)
                     .font(.caption)
-                    .foregroundStyle(Color.white.opacity(0.46))
-                    .padding(.horizontal, 6)
+                    .foregroundStyle(LplayPalette.secondaryText.opacity(0.85))
+                    .padding(.horizontal, 8)
             }
         }
     }
 
     private var settingsDivider: some View {
         Rectangle()
-            .fill(Color.white.opacity(0.08))
+            .fill(LplayPalette.separator)
             .frame(height: 0.5)
             .padding(.leading, 16)
     }
@@ -704,12 +700,12 @@ struct SettingsView: View {
     private func settingsLabeledRow(_ title: String, value: String) -> some View {
         HStack {
             Text(title)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.white)
+                .font(.system(size: 15.5, weight: .regular))
+                .foregroundStyle(LplayPalette.primaryText)
             Spacer()
             Text(value)
                 .font(.system(size: 14))
-                .foregroundStyle(Color.white.opacity(0.58))
+                .foregroundStyle(LplayPalette.secondaryText)
                 .lineLimit(1)
         }
         .padding(.horizontal, 16)
@@ -812,7 +808,7 @@ struct SettingsView: View {
     }
 }
 
-private struct GlowingCrossfadeSlider: View {
+private struct CrossfadeSlider: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
 
@@ -822,33 +818,26 @@ private struct GlowingCrossfadeSlider: View {
 
         GeometryReader { geo in
             let w = max(geo.size.width, 1)
-            let knobSize: CGFloat = 20
+            let knobSize: CGFloat = 22
             let trackWidth = max(w - knobSize, 1)
             let knobX = trackWidth * progress
 
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(Color.white.opacity(0.16))
-                    .frame(height: 4.5)
+                    .fill(Color.white.opacity(0.14))
+                    .frame(height: 4)
 
                 Capsule()
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                Color.white,
-                                LplayPalette.accentGlowPurple
-                            ],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
-                    .frame(width: max(4.5, knobX + knobSize * 0.5), height: 4.5)
-                    .shadow(color: LplayPalette.accentGlowPurple.opacity(0.65), radius: 7)
+                    .fill(LplayPalette.primaryPurple)
+                    .frame(width: max(4, knobX + knobSize * 0.5), height: 4)
 
                 Circle()
-                    .fill(Color.white)
+                    .fill(LplayPalette.primaryText)
                     .frame(width: knobSize, height: knobSize)
-                    .shadow(color: LplayPalette.accentGlowPurple.opacity(0.82), radius: 8)
+                    .overlay(
+                        Circle()
+                            .stroke(Color.black.opacity(0.18), lineWidth: 0.5)
+                    )
                     .offset(x: knobX)
             }
             .frame(maxHeight: .infinity, alignment: .center)

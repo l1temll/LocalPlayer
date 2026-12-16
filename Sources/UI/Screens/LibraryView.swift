@@ -31,11 +31,12 @@ struct LibraryView: View {
                 AppAmbientBackdrop(intensity: 1.0)
 
                 ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 22) {
+                    VStack(alignment: .leading, spacing: 26) {
                         HStack {
                             Text("Медиатека")
-                                .font(.system(size: 32, weight: .bold))
-                                .foregroundStyle(theme.primaryTextColor)
+                                .font(.system(size: 34, weight: .bold))
+                                .tracking(-0.5)
+                                .foregroundStyle(LplayPalette.primaryText)
 
                             Spacer()
 
@@ -76,51 +77,60 @@ struct LibraryView: View {
                             } label: {
                                 Image(systemName: "plus")
                                     .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(theme.primaryTextColor)
+                                    .foregroundStyle(LplayPalette.primaryText)
                                     .frame(width: 36, height: 36)
-                                    .lplayGlassCircle(glowColor: LplayPalette.ambientVioletBright.opacity(0.28), glowRadius: 10)
+                                    .lplayGlassCircle(interactive: true)
                             }
                         }
 
-                        // Grouped Liquid Glass Categories Block
+                        // Lightweight Open Category List (Clear Hierarchy, Thin Dividers, No Heavy Box)
                         VStack(spacing: 0) {
                             ForEach(Array(theme.config.enabledLibraryCategories.enumerated()), id: \.element.id) { idx, category in
                                 NavigationLink(value: route(for: category)) {
                                     HStack(spacing: 14) {
                                         Image(systemName: category.systemImage)
-                                            .font(.system(size: 17, weight: .medium))
-                                            .foregroundStyle(theme.secondaryTextColor)
-                                            .frame(width: 24)
+                                            .font(.system(size: 18, weight: .medium))
+                                            .foregroundStyle(category == .downloaded && !container.downloadedTracks.isEmpty ? theme.offlineGreen : LplayPalette.primaryPurple)
+                                            .frame(width: 26)
 
                                         Text(category == .songs ? "Все треки" : (category == .downloaded ? "Загрузки" : category.rawValue))
-                                            .font(.system(size: 16, weight: .medium))
-                                            .foregroundStyle(theme.primaryTextColor)
+                                            .font(.system(size: 17, weight: .regular))
+                                            .foregroundStyle(LplayPalette.primaryText)
 
                                         Spacer()
 
-                                        Text(countText(for: category))
-                                            .font(.subheadline)
-                                            .foregroundStyle(theme.secondaryTextColor)
+                                        if category == .downloaded && !container.downloadedTracks.isEmpty {
+                                            HStack(spacing: 6) {
+                                                Circle()
+                                                    .fill(theme.offlineGreen)
+                                                    .frame(width: 5.5, height: 5.5)
+                                                Text(countText(for: category))
+                                                    .font(.system(size: 14, weight: .medium).monospacedDigit())
+                                                    .foregroundStyle(LplayPalette.secondaryText)
+                                            }
+                                        } else {
+                                            Text(countText(for: category))
+                                                .font(.system(size: 14.5).monospacedDigit())
+                                                .foregroundStyle(LplayPalette.secondaryText)
+                                        }
 
                                         Image(systemName: "chevron.right")
                                             .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(theme.secondaryTextColor.opacity(0.65))
+                                            .foregroundStyle(LplayPalette.secondaryText.opacity(0.60))
                                     }
                                     .padding(.vertical, 13)
-                                    .padding(.horizontal, 16)
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
 
                                 if idx < theme.config.enabledLibraryCategories.count - 1 {
                                     Rectangle()
-                                        .fill(Color.white.opacity(0.08))
+                                        .fill(LplayPalette.separator)
                                         .frame(height: 0.5)
-                                        .padding(.leading, 54)
+                                        .padding(.leading, 40)
                                 }
                             }
                         }
-                        .lplayGlassSurface(cornerRadius: 18)
 
                         if !container.playlists.isEmpty {
                             playlistsSection
@@ -136,7 +146,7 @@ struct LibraryView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
-                    .padding(.bottom, 12)
+                    .padding(.bottom, 16)
                 }
                 .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
             }
@@ -189,43 +199,56 @@ struct LibraryView: View {
     }
 
     private var playlistsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let preview = Array(container.playlists.prefix(4))
+        return VStack(alignment: .leading, spacing: 10) {
             NavigationLink(value: AppNavRoute.playlistsList) {
                 HStack(spacing: 6) {
                     Text("Плейлисты")
-                        .font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(theme.primaryTextColor)
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(LplayPalette.primaryText)
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(theme.secondaryTextColor)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(LplayPalette.secondaryText)
                     Spacer()
                 }
             }
             .buttonStyle(.pressScale)
 
-            VStack(spacing: 10) {
-                ForEach(container.playlists.prefix(4)) { playlist in
+            VStack(spacing: 0) {
+                ForEach(Array(preview.enumerated()), id: \.element.id) { idx, playlist in
                     HStack(spacing: 12) {
                         NavigationLink(value: AppNavRoute.playlistDetail(playlist)) {
                             HStack(spacing: 12) {
-                                PlaylistCollageArtworkView(playlistID: playlist.id, size: 50, cornerRadius: 10)
+                                PlaylistCollageArtworkView(playlistID: playlist.id, size: 54, cornerRadius: 10)
 
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(playlist.title)
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(theme.primaryTextColor)
+                                        .font(.system(size: 15.5, weight: .medium))
+                                        .foregroundStyle(LplayPalette.primaryText)
                                         .lineLimit(1)
-                                    Text("\(playlist.trackCount) треков\(playlist.offlineCount > 0 ? " • Офлайн" : "")")
-                                        .font(.caption)
-                                        .foregroundStyle(theme.secondaryTextColor)
-                                        .lineLimit(1)
+                                    HStack(spacing: 6) {
+                                        Text("\(playlist.trackCount) треков")
+                                            .font(.system(size: 12.5))
+                                            .foregroundStyle(LplayPalette.secondaryText)
+                                        if playlist.offlineCount > 0 {
+                                            Circle()
+                                                .fill(theme.offlineGreen)
+                                                .frame(width: 5, height: 5)
+                                            Text("Офлайн: \(playlist.offlineCount)")
+                                                .font(.system(size: 12.5))
+                                                .foregroundStyle(LplayPalette.secondaryText)
+                                        }
+                                    }
+                                    .lineLimit(1)
                                 }
                                 Spacer(minLength: 4)
                             }
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
 
                         Button {
+                            theme.triggerHaptic(.light)
                             let pid = playlist.id
                             Task.detached(priority: .utility) {
                                 let fetched = DatabaseManager.shared.fetchTracks(inPlaylist: pid)
@@ -236,15 +259,21 @@ struct LibraryView: View {
                             }
                         } label: {
                             Image(systemName: "play.fill")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundStyle(theme.primaryTextColor)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(LplayPalette.primaryText)
                                 .frame(width: 34, height: 34)
-                                .lplayGlassCircle()
+                                .background(Color.white.opacity(0.08), in: Circle())
                         }
                         .buttonStyle(.pressScale)
                     }
-                    .padding(10)
-                    .lplayGlassSurface(cornerRadius: 16)
+                    .padding(.vertical, 9)
+
+                    if idx < preview.count - 1 {
+                        Rectangle()
+                            .fill(LplayPalette.separator)
+                            .frame(height: 0.5)
+                            .padding(.leading, 66)
+                    }
                 }
             }
         }
@@ -264,11 +293,11 @@ struct LibraryView: View {
     private var smartPlaylistsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Умные плейлисты")
-                .font(.system(size: 21, weight: .bold))
-                .foregroundStyle(theme.primaryTextColor)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(LplayPalette.primaryText)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
+                LazyHStack(spacing: 12) {
                     ForEach(SmartPlaylistKind.allCases) { kind in
                         let count = container.tracks(for: kind).count
                         NavigationLink(value: AppNavRoute.smartPlaylist(kind)) {
@@ -276,25 +305,25 @@ struct LibraryView: View {
                                 HStack {
                                     Image(systemName: kind.systemImage)
                                         .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(.white.opacity(0.95))
-                                        .lplayIconGlassTile(cornerRadius: 10, size: 32, glowTint: theme.accentColor)
+                                        .foregroundStyle(LplayPalette.primaryPurple)
+                                        .lplayIconGlassTile(cornerRadius: 9, size: 32, glowTint: LplayPalette.primaryPurple)
                                     Spacer()
                                     Text("\(count)")
-                                        .font(.caption.weight(.bold).monospacedDigit())
-                                        .foregroundStyle(theme.secondaryTextColor)
+                                        .font(.caption.weight(.medium).monospacedDigit())
+                                        .foregroundStyle(LplayPalette.secondaryText)
                                 }
                                 Text(kind.rawValue)
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(theme.primaryTextColor)
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .foregroundStyle(LplayPalette.primaryText)
                                     .lineLimit(1)
                                 Text(kind.subtitle)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(theme.secondaryTextColor)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(LplayPalette.secondaryText)
                                     .lineLimit(1)
                             }
-                            .frame(width: 170, alignment: .leading)
-                            .padding(12)
-                            .lplayGlassSurface(cornerRadius: 16)
+                            .frame(width: 168, alignment: .leading)
+                            .padding(13)
+                            .lplayCalmSurface(cornerRadius: 15)
                         }
                         .buttonStyle(.pressScale)
                     }
@@ -313,12 +342,12 @@ struct LibraryView: View {
     private var recentlyAddedSection: some View {
         let recentTracks = Array(container.tracks.prefix(12))
 
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 10) {
             Text("Недавно добавленные")
-                .font(.system(size: 20, weight: .bold))
-                .foregroundStyle(theme.primaryTextColor)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(LplayPalette.primaryText)
 
-            VStack(spacing: 0) {
+            LazyVStack(spacing: 0) {
                 ForEach(Array(recentTracks.enumerated()), id: \.element.id) { idx, track in
                     TrackRowView(track: track, useCleanMetadata: true) {
                         player.playQueue(recentTracks, startIndex: idx)
@@ -326,8 +355,9 @@ struct LibraryView: View {
                     .padding(.vertical, 4)
 
                     if idx < recentTracks.count - 1 {
-                        Divider()
-                            .background(Color.white.opacity(0.06))
+                        Rectangle()
+                            .fill(LplayPalette.separator)
+                            .frame(height: 0.5)
                             .padding(.leading, 62)
                     }
                 }
@@ -373,7 +403,7 @@ struct SongsCollectionView: View {
 
     var body: some View {
         ZStack {
-            theme.backgroundColor.ignoresSafeArea()
+            AppAmbientBackdrop(intensity: 0.7)
 
             List {
                 HStack(spacing: 12) {
@@ -463,7 +493,7 @@ struct PlaylistsListView: View {
 
     var body: some View {
         ZStack {
-            theme.backgroundColor.ignoresSafeArea()
+            AppAmbientBackdrop(intensity: 0.7)
 
             List {
                 ForEach(container.playlists) { playlist in
@@ -521,7 +551,7 @@ struct ArtistsListView: View {
 
     var body: some View {
         ZStack {
-            theme.backgroundColor.ignoresSafeArea()
+            AppAmbientBackdrop(intensity: 0.7)
 
             List {
                 ForEach(container.groupedArtists) { artistGroup in
@@ -754,7 +784,7 @@ struct ArtistDetailView: View {
         return VStack(spacing: 14) {
             ArtistAvatarView(group: group, size: 124, showVerifiedBadge: true)
                 .id("\(group.artistKey)-\(avatarRefreshTick)")
-                .shadow(color: .black.opacity(0.55), radius: 18, y: 8)
+                .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
 
             VStack(spacing: 4) {
                 HStack(spacing: 6) {
@@ -1019,12 +1049,12 @@ struct AlbumDetailView: View {
 
     var body: some View {
         ZStack {
-            theme.backgroundColor.ignoresSafeArea()
+            AppAmbientBackdrop(intensity: 0.7)
 
             List {
                 VStack(spacing: 14) {
                     ArtworkView(track: album.representativeTrack, cornerRadius: 14, size: 190)
-                        .shadow(color: .black.opacity(0.5), radius: 20, y: 10)
+                        .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
 
                     Text(album.title)
                         .font(.title3.bold())

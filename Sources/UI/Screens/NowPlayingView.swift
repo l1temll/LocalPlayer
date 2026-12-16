@@ -34,18 +34,18 @@ struct NowPlayingView: View {
 
     private var activeGlowColors: [Color] {
         if cfg.nowPlayingBackground == .pureOLED {
-            return [Color.white.opacity(0.08), Color.clear]
+            return [Color.white.opacity(0.06), Color.clear]
         }
         if cfg.nowPlayingGlowMode == .themeAccent || cfg.nowPlayingBackground == .accentGlow {
-            return [theme.accentColor, theme.accentColor.opacity(0.62)]
+            return [theme.accentColor, theme.accentColor.opacity(0.55)]
         }
-        let defaultCoolViolet = [
+        let defaultCoolLavender = [
             Color(red: 0.48, green: 0.42, blue: 0.72),
             Color(red: 0.30, green: 0.24, blue: 0.56),
-            Color(red: 0.16, green: 0.14, blue: 0.32)
+            Color(red: 0.14, green: 0.12, blue: 0.28)
         ]
         if player.artworkColors.isEmpty {
-            return defaultCoolViolet
+            return defaultCoolLavender
         }
         return player.artworkColors
     }
@@ -53,7 +53,7 @@ struct NowPlayingView: View {
     var body: some View {
         GeometryReader { geo in
             let hPad: CGFloat = 24
-            let artworkSize = max(180, min(geo.size.width - (hPad * 2), geo.size.height * 0.38))
+            let artworkSize = max(190, min(geo.size.width - (hPad * 2), geo.size.height * 0.40))
 
             Group {
                 if let track = player.currentTrack {
@@ -166,10 +166,6 @@ struct NowPlayingView: View {
         }
         .onAppear {
             isViewVisible = true
-            syncBeatStore()
-        }
-        .onDisappear {
-            isViewVisible = false
             AudioBeatStore.shared.updateState(
                 isPlaying: false,
                 isNowPlayingVisible: false,
@@ -177,14 +173,10 @@ struct NowPlayingView: View {
                 usesEngineTap: false
             )
         }
-        .onChange(of: player.isPlaying) { _, _ in
-            syncBeatStore()
-        }
-        .onChange(of: scenePhase) { _, _ in
-            syncBeatStore()
+        .onDisappear {
+            isViewVisible = false
         }
         .onChange(of: player.currentTrack?.id) { _, _ in
-            syncBeatStore()
             if showLyrics, let t = player.currentTrack {
                 fetchLyrics(for: t, source: preferredLyricsSource)
             } else {
@@ -193,7 +185,7 @@ struct NowPlayingView: View {
         }
     }
 
-    // MARK: - 1. Top Bar
+    // MARK: - 1. Top Bar (Close, Source Name & Offline Status)
 
     private func topBar(for track: Track) -> some View {
         HStack {
@@ -203,33 +195,29 @@ struct NowPlayingView: View {
             } label: {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.92))
+                    .foregroundStyle(LplayPalette.primaryText.opacity(0.92))
                     .frame(width: 36, height: 36)
-                    .lplayGlassCircle()
+                    .lplayGlassCircle(interactive: true)
             }
             .buttonStyle(.pressScale)
 
             Spacer(minLength: 8)
 
             VStack(spacing: 2) {
-                if player.currentQueueItem?.isSmartRecommendation == true {
-                    Text("SMART SHUFFLE")
-                        .font(.system(size: 10, weight: .semibold))
-                        .tracking(1.1)
-                        .foregroundStyle(Color.white.opacity(0.55))
-                        .lineLimit(1)
-                } else if player.discoveredTrackIDs.contains(track.id) {
-                    Text("МОЯ ВОЛНА • НОВОЕ")
-                        .font(.system(size: 10, weight: .semibold))
-                        .tracking(1.1)
-                        .foregroundStyle(Color.white.opacity(0.55))
-                        .lineLimit(1)
-                }
+                Text(sourceHeaderLabel(for: track))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .tracking(1.1)
+                    .foregroundStyle(LplayPalette.secondaryText)
+                    .lineLimit(1)
 
-                if cfg.showQualityBadge, !player.playbackBadge.isEmpty {
-                    Text(player.playbackBadge)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.65))
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(track.isAvailableOffline ? theme.offlineGreen : LplayPalette.primaryPurple)
+                        .frame(width: 5.5, height: 5.5)
+
+                    Text(offlineAndQualityLabel(for: track))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(LplayPalette.primaryText.opacity(0.75))
                         .lineLimit(1)
                         .minimumScaleFactor(0.82)
                 }
@@ -242,7 +230,33 @@ struct NowPlayingView: View {
         }
     }
 
-    // MARK: - 2. Artwork Stage + Beat-Reactive Cover Glow Strictly in .background
+    private func sourceHeaderLabel(for track: Track) -> String {
+        if player.currentQueueItem?.isSmartRecommendation == true {
+            return "SMART SHUFFLE"
+        }
+        if player.discoveredTrackIDs.contains(track.id) {
+            return "МОЯ ВОЛНА • НОВОЕ"
+        }
+        if player.activeWaveMode == .myWave {
+            return "МОЯ ВОЛНА"
+        }
+        switch track.sourceID {
+        case "local": return "ЛОКАЛЬНЫЙ ФАЙЛ"
+        case "soundcloud": return "SOUNDCLOUD"
+        case "youtube": return "YOUTUBE MUSIC"
+        default: return track.sourceBadge.uppercased()
+        }
+    }
+
+    private func offlineAndQualityLabel(for track: Track) -> String {
+        let offlineStatus = track.isAvailableOffline ? "Офлайн" : "Поток"
+        if cfg.showQualityBadge, !player.playbackBadge.isEmpty {
+            return "\(offlineStatus) • \(player.playbackBadge)"
+        }
+        return offlineStatus
+    }
+
+    // MARK: - 2. Artwork Stage (Clean Rounded Cover, No Constant Blur/Pulse)
 
     @ViewBuilder
     private func stageView(for track: Track, artworkSize: CGFloat) -> some View {
@@ -263,30 +277,23 @@ struct NowPlayingView: View {
             .transition(.opacity.combined(with: .scale(scale: 0.96)))
         } else {
             let shouldShrink = cfg.animateArtworkScaleOnPause && !player.isPlaying
-            let glowColors = activeGlowColors
+            let cornerRadius = cfg.artworkPresentation == .vinylDisc
+                ? artworkSize * 0.5
+                : min(max(CGFloat(cfg.nowPlayingArtworkRadius), 12), 20)
 
-            artworkContent(for: track, size: artworkSize)
+            artworkContent(for: track, size: artworkSize, cornerRadius: cornerRadius)
                 .frame(width: artworkSize, height: artworkSize)
                 .overlay(
-                    RoundedRectangle(cornerRadius: cfg.artworkPresentation == .vinylDisc ? artworkSize * 0.5 : 20, style: .continuous)
-                        .stroke(Color.white.opacity(0.16), lineWidth: 0.75)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
                 )
-                .scaleEffect(shouldShrink ? 0.88 : 1.0)
+                .scaleEffect(shouldShrink ? 0.90 : 1.0)
                 .shadow(
-                    color: .black.opacity(shouldShrink ? 0.35 : 0.62),
-                    radius: shouldShrink ? 14 : 26,
-                    y: shouldShrink ? 6 : 14
+                    color: .black.opacity(shouldShrink ? 0.28 : 0.48),
+                    radius: shouldShrink ? 12 : 22,
+                    y: shouldShrink ? 6 : 12
                 )
-                .animation(.spring(response: 0.42, dampingFraction: 0.78), value: player.isPlaying)
-                .animation(.easeInOut(duration: 0.35), value: track.id)
-                .background {
-                    CoverBeatGlowView(
-                        colors: glowColors,
-                        size: artworkSize,
-                        isPlaying: player.isPlaying,
-                        trackID: track.id
-                    )
-                }
+                .animation(.spring(response: 0.38, dampingFraction: 0.80), value: player.isPlaying)
                 .offset(x: artworkDragX)
                 .overlay(
                     HorizontalArtworkSwipeInstaller(
@@ -314,10 +321,10 @@ struct NowPlayingView: View {
     }
 
     @ViewBuilder
-    private func artworkContent(for track: Track, size: CGFloat) -> some View {
+    private func artworkContent(for track: Track, size: CGFloat, cornerRadius: CGFloat) -> some View {
         switch cfg.artworkPresentation {
         case .appleSquare:
-            ArtworkView(track: track, cornerRadius: 20, size: size)
+            ArtworkView(track: track, cornerRadius: cornerRadius, size: size)
                 .id(track.id)
 
         case .vinylDisc:
@@ -325,23 +332,23 @@ struct NowPlayingView: View {
                 .id(track.id)
 
         case .neonFrame:
-            ArtworkView(track: track, cornerRadius: 20, size: size)
+            ArtworkView(track: track, cornerRadius: cornerRadius, size: size)
                 .id(track.id)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .stroke(theme.accentColor.opacity(0.65), lineWidth: 1.5)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .stroke(theme.accentColor.opacity(0.60), lineWidth: 1.2)
                 )
         }
     }
 
-    // MARK: - 3. Track Title + Clickable Artist + Strictly 2 Circular Glass Buttons (★ & •••)
+    // MARK: - 3. Track Title + Clickable Artist + Favorite & Menu
 
     private func trackInfoRow(for track: Track) -> some View {
         HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(track.displayTitle)
                     .font(.system(size: 22, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(LplayPalette.primaryText)
                     .lineLimit(1)
 
                 Button {
@@ -350,7 +357,7 @@ struct NowPlayingView: View {
                 } label: {
                     Text(track.displayArtist)
                         .font(.system(size: 17, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.65))
+                        .foregroundStyle(LplayPalette.secondaryText)
                         .lineLimit(1)
                 }
                 .buttonStyle(.pressScale)
@@ -363,14 +370,11 @@ struct NowPlayingView: View {
                 } label: {
                     let liked = container.feedback(for: track.id) == .liked
                     Image(systemName: liked ? "star.fill" : "star")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 16, weight: .semibold))
                         .symbolEffect(.bounce, value: liked)
-                        .foregroundStyle(liked ? theme.accentColor : .white)
+                        .foregroundStyle(liked ? theme.accentColor : LplayPalette.primaryText.opacity(0.88))
                         .frame(width: 34, height: 34)
-                        .lplayGlassCircle(
-                            glowColor: liked ? theme.accentColor.opacity(0.45) : LplayPalette.ambientVioletBright.opacity(0.22),
-                            glowRadius: 9
-                        )
+                        .background(Color.white.opacity(0.08), in: Circle())
                 }
                 .buttonStyle(.pressScale)
 
@@ -441,9 +445,9 @@ struct NowPlayingView: View {
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(LplayPalette.primaryText.opacity(0.88))
                         .frame(width: 34, height: 34)
-                        .lplayGlassCircle()
+                        .background(Color.white.opacity(0.08), in: Circle())
                 }
             }
         }
@@ -493,8 +497,7 @@ struct NowPlayingView: View {
                     } else {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: 44, weight: .bold))
-                            .foregroundStyle(.white)
-                            .shadow(color: Color.white.opacity(0.22), radius: 12)
+                            .foregroundStyle(LplayPalette.primaryText)
                     }
                 }
                 .frame(width: 58, height: 54)
@@ -608,15 +611,6 @@ struct NowPlayingView: View {
 
     // MARK: - Helpers
 
-    private func syncBeatStore() {
-        AudioBeatStore.shared.updateState(
-            isPlaying: player.isPlaying,
-            isNowPlayingVisible: isViewVisible,
-            isSceneActive: scenePhase == .active,
-            usesEngineTap: player.isUsingEffectsEngine
-        )
-    }
-
     private func beginTrackReplacement(for track: Track) {
         let activePlaylistID = player.currentPlaylistID
         Task.detached(priority: .utility) {
@@ -658,7 +652,7 @@ struct NowPlayingView: View {
     }
 }
 
-// MARK: - Backdrop Placed Strictly in .background (Rich Diffused Cover-Color Atmosphere, Clipped to Viewport)
+// MARK: - Static Cover-Color Atmospheric Backdrop (Zero Constant Blurs or Beat Pulses)
 
 private struct NowPlayingBackdropView: View {
     let glowColors: [Color]
@@ -668,139 +662,70 @@ private struct NowPlayingBackdropView: View {
 
     var body: some View {
         let primary = glowColors.first ?? Color(red: 0.48, green: 0.42, blue: 0.72)
-        let secondary = glowColors.count > 1 ? glowColors[1] : primary.opacity(0.68)
-        let tertiary = glowColors.count > 2 ? glowColors[2] : secondary.opacity(0.50)
+        let secondary = glowColors.count > 1 ? glowColors[1] : primary.opacity(0.65)
+        let tertiary = glowColors.count > 2 ? glowColors[2] : secondary.opacity(0.45)
 
-        GeometryReader { geo in
-            let w = geo.size.width
-            let h = geo.size.height
+        ZStack {
+            LinearGradient(
+                colors: [LplayPalette.background, LplayPalette.obsidianBottom],
+                startPoint: .top,
+                endPoint: .bottom
+            )
 
-            ZStack {
-                LinearGradient(
-                    colors: [LplayPalette.obsidianTop, LplayPalette.obsidianBottom],
-                    startPoint: .top,
-                    endPoint: .bottom
+            switch backdropStyle {
+            case .pureOLED:
+                Color.clear
+
+            case .blurredArtwork:
+                if let img = artworkImage {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .blur(radius: 46)
+                        .opacity(0.22)
+                        .clipped()
+                }
+                RadialGradient(
+                    stops: [
+                        .init(color: primary.opacity(0.32), location: 0.0),
+                        .init(color: secondary.opacity(0.16), location: 0.50),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    center: UnitPoint(x: 0.5, y: 0.30),
+                    startRadius: 20,
+                    endRadius: 380
                 )
 
-                switch backdropStyle {
-                case .pureOLED:
-                    Color.clear
+            case .dynamicCoverMesh, .pulsingEqualizer, .accentGlow:
+                // Soft static cover-color halo behind artwork fading smoothly into #05050A
+                RadialGradient(
+                    stops: [
+                        .init(color: primary.opacity(0.38), location: 0.0),
+                        .init(color: secondary.opacity(0.22), location: 0.42),
+                        .init(color: tertiary.opacity(0.08), location: 0.72),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    center: UnitPoint(x: 0.5, y: 0.32),
+                    startRadius: 24,
+                    endRadius: 400
+                )
 
-                case .blurredArtwork:
-                    if let img = artworkImage {
-                        Image(uiImage: img)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: w, height: h)
-                            .blur(radius: 52)
-                            .opacity(0.28)
-                            .clipped()
-                    }
-                    RadialGradient(
-                        stops: [
-                            .init(color: primary.opacity(0.42), location: 0.0),
-                            .init(color: secondary.opacity(0.24), location: 0.48),
-                            .init(color: .clear, location: 1.0)
-                        ],
-                        center: UnitPoint(x: 0.5, y: 0.30),
-                        startRadius: 20,
-                        endRadius: max(h * 0.62, 420)
-                    )
-
-                case .dynamicCoverMesh, .pulsingEqualizer, .accentGlow:
-                    // Upper-center cover-color bloom
-                    RadialGradient(
-                        stops: [
-                            .init(color: primary.opacity(0.52), location: 0.0),
-                            .init(color: secondary.opacity(0.32), location: 0.44),
-                            .init(color: tertiary.opacity(0.14), location: 0.72),
-                            .init(color: .clear, location: 1.0)
-                        ],
-                        center: .center,
-                        startRadius: 12,
-                        endRadius: max(w * 0.92, 340)
-                    )
-                    .frame(width: max(w * 1.4, 480), height: max(w * 1.4, 480))
-                    .position(x: w * 0.52, y: h * 0.30)
-                    .blur(radius: 58)
-
-                    // Subtle lower ambient reflection so controls sit on warm/cool glass atmosphere
-                    RadialGradient(
-                        stops: [
-                            .init(color: secondary.opacity(0.24), location: 0.0),
-                            .init(color: tertiary.opacity(0.12), location: 0.50),
-                            .init(color: .clear, location: 1.0)
-                        ],
-                        center: .center,
-                        startRadius: 10,
-                        endRadius: max(w * 0.85, 300)
-                    )
-                    .frame(width: max(w * 1.3, 440), height: max(w * 1.1, 380))
-                    .position(x: w * 0.50, y: h * 0.78)
-                    .blur(radius: 64)
-                }
+                // Subtle lower ambient reflection under transport controls
+                RadialGradient(
+                    stops: [
+                        .init(color: secondary.opacity(0.14), location: 0.0),
+                        .init(color: tertiary.opacity(0.06), location: 0.55),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    center: UnitPoint(x: 0.5, y: 0.80),
+                    startRadius: 12,
+                    endRadius: 320
+                )
             }
-            .frame(width: w, height: h)
-            .clipped()
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
-        .animation(.easeInOut(duration: 0.65), value: trackID)
-    }
-}
-
-// MARK: - Isolated Beat-Reactive Blurred Halo Behind Artwork (Placed in Artwork .background)
-
-private struct CoverBeatGlowView: View {
-    @ObservedObject private var beatStore = AudioBeatStore.shared
-
-    let colors: [Color]
-    let size: CGFloat
-    let isPlaying: Bool
-    let trackID: String
-
-    var body: some View {
-        let c1 = colors.first ?? Color(red: 0.48, green: 0.42, blue: 0.72)
-        let c2 = colors.count > 1 ? colors[1] : c1.opacity(0.68)
-        let c3 = colors.count > 2 ? colors[2] : c2.opacity(0.40)
-        let intensity = isPlaying ? beatStore.beatIntensity : 0
-        let pulseScale: CGFloat = 1.0 + intensity * 0.14
-        let pulseOpacity: Double = isPlaying ? (0.72 + Double(intensity) * 0.28) : 0.52
-
-        ZStack {
-            // Wide soft ambient halo radiating smoothly around all 4 sides of the cover
-            RadialGradient(
-                stops: [
-                    .init(color: c1.opacity(0.85), location: 0.0),
-                    .init(color: c2.opacity(0.58), location: 0.42),
-                    .init(color: c3.opacity(0.26), location: 0.74),
-                    .init(color: .clear, location: 1.0)
-                ],
-                center: .center,
-                startRadius: size * 0.16,
-                endRadius: size * 0.88
-            )
-            .frame(width: size * 1.56, height: size * 1.56)
-            .blur(radius: 44)
-
-            // Crisp contour-hugging luminous aura just behind the rounded cover edges
-            RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [c1.opacity(0.75), c2.opacity(0.55), c3.opacity(0.45)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-                .frame(width: size + 24, height: size + 24)
-                .blur(radius: 28)
-        }
-        .scaleEffect(pulseScale)
-        .opacity(pulseOpacity)
-        .animation(.easeOut(duration: 0.14), value: beatStore.beatIntensity)
-        .animation(.easeOut(duration: 0.42), value: isPlaying)
-        .animation(.easeInOut(duration: 0.65), value: trackID)
-        .allowsHitTesting(false)
+        .animation(.easeInOut(duration: 0.55), value: trackID)
     }
 }
 
@@ -907,18 +832,8 @@ private struct NowPlayingScrubberView: View {
                         .frame(height: barHeight)
 
                     Capsule()
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(0.95),
-                                    Color(red: 0.88, green: 0.82, blue: 1.0)
-                                ],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        )
+                        .fill(LplayPalette.primaryText.opacity(0.92))
                         .frame(width: fillWidth, height: barHeight)
-                        .shadow(color: Color(red: 0.80, green: 0.72, blue: 1.0).opacity(0.75), radius: 8)
                 }
                 .frame(maxHeight: .infinity, alignment: .center)
                 .contentShape(Rectangle())
@@ -952,7 +867,7 @@ private struct NowPlayingScrubberView: View {
             }
             .font(.system(size: 12, weight: .medium, design: .monospaced))
             .monospacedDigit()
-            .foregroundStyle(Color.white.opacity(0.55))
+            .foregroundStyle(LplayPalette.secondaryText)
         }
     }
 
@@ -1140,7 +1055,7 @@ private struct NowPlayingLyricsStageView: View {
         }
         .padding(16)
         .frame(height: height)
-        .lplayGlassSurface(cornerRadius: 20)
+        .lplayCalmSurface(cornerRadius: 20)
     }
 }
 
@@ -1199,7 +1114,6 @@ private struct VinylDiscStageView: View {
                 .frame(width: 18, height: 18)
                 .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 1))
         }
-        .shadow(color: .black.opacity(0.6), radius: 22, y: 10)
     }
 }
 

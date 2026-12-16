@@ -290,15 +290,15 @@ struct ThemeConfig: Codable, Equatable {
             cfg.miniPlayerStyle = .appleFloating
 
         case .liquidGlass:
-            cfg.accentHex = "#9B5CFF"
-            cfg.backgroundHex = "#06060A"
-            cfg.elevatedHex = "#161420"
+            cfg.accentHex = "#8B5CF6"
+            cfg.backgroundHex = "#05050A"
+            cfg.elevatedHex = "#12111C"
             cfg.cardStyle = .ultraThinGlass
-            cfg.surfaceOpacity = 0.08
-            cfg.borderOpacity = 0.24
-            cfg.cardCornerRadius = 20
+            cfg.surfaceOpacity = 0.06
+            cfg.borderOpacity = 0.10
+            cfg.cardCornerRadius = 16
             cfg.trackArtworkRadius = 10
-            cfg.nowPlayingArtworkRadius = 20
+            cfg.nowPlayingArtworkRadius = 16
             cfg.nowPlayingBackground = .dynamicCoverMesh
             cfg.nowPlayingGlowMode = .artworkColors
             cfg.miniPlayerStyle = .appleFloating
@@ -390,11 +390,11 @@ final class ThemeManager: ObservableObject {
     }
 
     var primaryTextColor: Color {
-        isLightBackground ? Color.black.opacity(0.92) : Color.white
+        isLightBackground ? Color.black.opacity(0.92) : LplayPalette.primaryText
     }
 
     var secondaryTextColor: Color {
-        isLightBackground ? Color.black.opacity(0.62) : Color.white.opacity(0.66)
+        isLightBackground ? Color.black.opacity(0.62) : LplayPalette.secondaryText
     }
 
     // Ensures readable foreground text even when user chooses Pure White (#FFFFFF) accent

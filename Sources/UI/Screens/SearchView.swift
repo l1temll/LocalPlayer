@@ -44,10 +44,12 @@ struct SearchView: View {
 
                 VStack(spacing: 0) {
                     VStack(spacing: 12) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 9) {
                             Image(systemName: "magnifyingglass")
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(LplayPalette.secondaryText)
                             TextField("Артисты, песни, ссылки...", text: $session.query)
+                                .foregroundStyle(LplayPalette.primaryText)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .submitLabel(.search)
@@ -67,21 +69,25 @@ struct SearchView: View {
                                     session.searchError = nil
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(LplayPalette.secondaryText)
                                 }
                             }
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .lplayGlassSurface(cornerRadius: 15)
+                        .background(Color.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                        )
 
-                        // Sliding Luminous Liquid Glass Segmented Control
+                        // Clean Segmented Source Switcher with Clear Active State
                         HStack(spacing: 4) {
                             ForEach(SearchScope.allCases, id: \.self) { scopeItem in
                                 let active = (session.scope == scopeItem)
                                 Button {
                                     theme.triggerHaptic(.light)
-                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.76)) {
+                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
                                         session.scope = scopeItem
                                     }
                                     if !session.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && scopeItem != .local {
@@ -89,8 +95,8 @@ struct SearchView: View {
                                     }
                                 } label: {
                                     Text(scopeItem.rawValue)
-                                        .font(.system(size: 12.5, weight: active ? .bold : .medium))
-                                        .foregroundStyle(active ? Color.white : theme.secondaryTextColor)
+                                        .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                                        .foregroundStyle(active ? LplayPalette.primaryText : LplayPalette.secondaryText)
                                         .lineLimit(1)
                                         .minimumScaleFactor(0.85)
                                         .frame(maxWidth: .infinity)
@@ -98,30 +104,11 @@ struct SearchView: View {
                                         .background {
                                             if active {
                                                 Capsule()
-                                                    .fill(
-                                                        LinearGradient(
-                                                            colors: [
-                                                                LplayPalette.ambientVioletBright.opacity(0.55),
-                                                                LplayPalette.ambientVioletCore.opacity(0.42)
-                                                            ],
-                                                            startPoint: .topLeading,
-                                                            endPoint: .bottomTrailing
-                                                        )
-                                                    )
+                                                    .fill(LplayPalette.primaryPurple.opacity(0.30))
                                                     .overlay(
-                                                        Capsule().strokeBorder(
-                                                            LinearGradient(
-                                                                colors: [
-                                                                    Color(red: 0.94, green: 0.90, blue: 1.0).opacity(0.45),
-                                                                    Color.white.opacity(0.10)
-                                                                ],
-                                                                startPoint: .topLeading,
-                                                                endPoint: .bottomTrailing
-                                                            ),
-                                                            lineWidth: 0.9
-                                                        )
+                                                        Capsule()
+                                                            .strokeBorder(LplayPalette.primaryPurple.opacity(0.65), lineWidth: 0.75)
                                                     )
-                                                    .shadow(color: LplayPalette.ambientVioletBright.opacity(0.48), radius: 10, y: 2)
                                                     .matchedGeometryEffect(id: "searchScopePill", in: scopePillNamespace)
                                             }
                                         }
@@ -131,7 +118,11 @@ struct SearchView: View {
                             }
                         }
                         .padding(4)
-                        .lplayGlassCapsule()
+                        .background(Color.white.opacity(0.05), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+                        )
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 6)
@@ -179,15 +170,15 @@ struct SearchView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Text("Недавние запросы")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(LplayPalette.secondaryText)
                             Spacer()
                             Button("Очистить") {
                                 recentQueries = []
                                 UserDefaults.standard.removeObject(forKey: "lp_recent_search_queries_v1")
                             }
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(theme.accentColor)
+                            .foregroundStyle(LplayPalette.primaryPurple)
                         }
 
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -200,14 +191,19 @@ struct SearchView: View {
                                         HStack(spacing: 5) {
                                             Image(systemName: "clock.arrow.circlepath")
                                                 .font(.system(size: 11))
+                                                .foregroundStyle(LplayPalette.secondaryText)
                                             Text(hist)
                                                 .font(.system(size: 13, weight: .medium))
                                                 .lineLimit(1)
                                         }
-                                        .foregroundStyle(theme.primaryTextColor)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 7)
-                                        .liquidGlassCapsule()
+                                        .foregroundStyle(LplayPalette.primaryText)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 6.5)
+                                        .background(Color.white.opacity(0.055), in: Capsule())
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.5)
+                                        )
                                     }
                                     .buttonStyle(.pressScale)
                                 }
@@ -224,10 +220,10 @@ struct SearchView: View {
                 }
 
                 Text("Быстрый доступ")
-                    .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(theme.primaryTextColor)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(LplayPalette.primaryText)
 
-                LazyVGrid(columns: browseColumns, spacing: 12) {
+                LazyVGrid(columns: browseColumns, spacing: 10) {
                     browseCard(
                         title: "Моя волна",
                         subtitle: "Под ваш вкус",
@@ -292,42 +288,27 @@ struct SearchView: View {
 
     private func browseCard(title: String, subtitle: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack {
-                    Image(systemName: icon)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(tint)
-                        .lplayIconGlassTile(cornerRadius: 10, size: 32, glowTint: tint)
-                    Spacer()
-                }
+            VStack(alignment: .leading, spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 30, height: 30)
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(theme.primaryTextColor)
+                        .foregroundStyle(LplayPalette.primaryText)
                         .lineLimit(1)
                     Text(subtitle)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(LplayPalette.secondaryText)
                         .lineLimit(1)
                 }
             }
-            .padding(13)
-            .frame(maxWidth: .infinity, minHeight: 92, alignment: .leading)
-            .background(alignment: .topLeading) {
-                RadialGradient(
-                    stops: [
-                        .init(color: tint.opacity(0.28), location: 0.0),
-                        .init(color: tint.opacity(0.08), location: 0.48),
-                        .init(color: .clear, location: 1.0)
-                    ],
-                    center: UnitPoint(x: 0.16, y: 0.24),
-                    startRadius: 2,
-                    endRadius: 68
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .allowsHitTesting(false)
-            }
-            .lplayGlassSurface(cornerRadius: 18)
+            .padding(14)
+            .frame(maxWidth: .infinity, minHeight: 90, alignment: .leading)
+            .lplayCalmSurface(cornerRadius: 15)
         }
         .buttonStyle(.pressScale)
     }
