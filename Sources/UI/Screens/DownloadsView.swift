@@ -8,57 +8,17 @@ struct DownloadsView: View {
 
     @Binding var path: NavigationPath
 
-    @State private var usedBytes: Int64 = 0
-    @State private var removableBytes: Int64 = 0
-    @State private var freeBytes: Int64 = 0
     @State private var showDeleteAllConfirm: Bool = false
 
-    @State private var activeTracks: [Track] = []
-    @State private var queuedTracks: [Track] = []
-    @State private var failedTracks: [Track] = []
-    @State private var downloadedTracks: [Track] = []
-    @State private var legacyHLSCount: Int = 0
-    @State private var hasRemovableOffline: Bool = false
-    @State private var lastBucketsSignature: String = ""
-    @State private var lastDiskMetricsOfflineCount: Int = -1
-
-    private var trackBucketsSignature: String {
-        "\(container.tracks.count)|\(container.offlineTracksCount)|\(container.pendingDownloadsCount)"
-    }
-
-    private func rebuildTrackBuckets(from allTracks: [Track]) {
-        var active: [Track] = []
-        var queued: [Track] = []
-        var failed: [Track] = []
-        var downloaded: [Track] = []
-        var legacyCount = 0
-        var hasRemovable = false
-
-        for t in allTracks {
-            switch t.downloadState {
-            case .downloading: active.append(t)
-            case .queued: queued.append(t)
-            case .failed: failed.append(t)
-            case .downloaded, .notDownloaded: break
-            }
-            if t.isAvailableOffline {
-                downloaded.append(t)
-                if t.sourceID != "local" {
-                    hasRemovable = true
-                }
-            }
-            if (t.hlsBookmarkData != nil || t.hlsRelativePath != nil) && t.relativeAudioPath == nil {
-                legacyCount += 1
-            }
-        }
-
-        activeTracks = active
-        queuedTracks = queued
-        failedTracks = failed
-        downloadedTracks = downloaded
-        legacyHLSCount = legacyCount
-        hasRemovableOffline = hasRemovable
-    }
+    private var activeTracks: [Track] { container.downloadActiveTracks }
+    private var queuedTracks: [Track] { container.downloadQueuedTracks }
+    private var failedTracks: [Track] { container.downloadFailedTracks }
+    private var downloadedTracks: [Track] { container.downloadedTracks }
+    private var legacyHLSCount: Int { container.downloadLegacyHLSCount }
+    private var hasRemovableOffline: Bool { container.downloadHasRemovableOffline }
+    private var usedBytes: Int64 { container.cachedUsedMusicBytes }
+    private var removableBytes: Int64 { container.cachedRemovableOfflineBytes }
+    private var freeBytes: Int64 { container.cachedFreeDeviceBytes }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -194,8 +154,7 @@ struct DownloadsView: View {
                     Task {
                         let res = await downloads.removeAllOfflineCopies()
                         container.showToast("Удалено загрузок: \(res.count) (освобождено \(StorageManager.formatBytes(res.freedBytes)))")
-                        lastDiskMetricsOfflineCount = -1
-                        await refreshDiskMetrics()
+                        container.refreshStorageMetrics(force: true)
                     }
                 }
                 Button("Отмена", role: .cancel) {}
@@ -203,40 +162,9 @@ struct DownloadsView: View {
                 Text("Освободится \(StorageManager.formatBytes(removableBytes)). Треки останутся в плейлистах и избранном; локально импортированные файлы не будут удалены.")
             }
             .onAppear {
-                let sig = trackBucketsSignature
-                if sig != lastBucketsSignature {
-                    lastBucketsSignature = sig
-                    rebuildTrackBuckets(from: container.tracks)
-                }
-            }
-            .onChange(of: container.tracks) { _, newTracks in
-                lastBucketsSignature = trackBucketsSignature
-                rebuildTrackBuckets(from: newTracks)
-            }
-            .task(id: container.offlineTracksCount) {
-                if lastDiskMetricsOfflineCount == container.offlineTracksCount && (usedBytes > 0 || freeBytes > 0) {
-                    return
-                }
-                lastDiskMetricsOfflineCount = container.offlineTracksCount
-                await refreshDiskMetrics()
+                container.refreshStorageMetrics(force: false)
             }
         }
-    }
-
-    @MainActor
-    private func refreshDiskMetrics() async {
-        let metrics = await Task.detached(priority: .utility) { () -> (Int64, Int64, Int64) in
-            let dirTotal = StorageManager.shared.totalMusicBytes()
-            let hlsTotal = DatabaseManager.shared.totalHLSBytes()
-            let free = StorageManager.shared.availableDeviceBytes()
-            let streamBytes = DatabaseManager.shared.fetchAllTracks()
-                .filter { $0.isAvailableOffline && $0.sourceID != "local" }
-                .reduce(Int64(0)) { $0 + DownloadManager.diskBytesForTrack($1) }
-            return (dirTotal + hlsTotal, free, streamBytes)
-        }.value
-        usedBytes = metrics.0
-        freeBytes = metrics.1
-        removableBytes = metrics.2
     }
 
     private var summaryCard: some View {

@@ -34,11 +34,10 @@ struct SettingsView: View {
     @State private var showResetConfirm: Bool = false
     @State private var showDeleteAllOfflineConfirm: Bool = false
 
-    @State private var usedMusicBytes: Int64 = 0
-    @State private var removableOfflineBytes: Int64 = 0
-    @State private var usedArtworkBytes: Int64 = 0
-    @State private var freeDeviceBytes: Int64 = 0
-    @State private var lastStorageOfflineCount: Int = -1
+    private var usedMusicBytes: Int64 { container.cachedUsedMusicBytes }
+    private var removableOfflineBytes: Int64 { container.cachedRemovableOfflineBytes }
+    private var usedArtworkBytes: Int64 { container.cachedUsedArtworkBytes }
+    private var freeDeviceBytes: Int64 { container.cachedFreeDeviceBytes }
 
     private var appVersion: String {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
@@ -304,7 +303,7 @@ struct SettingsView: View {
                                     } else {
                                         container.showToast("Исправлено: \(result.0), удалено лишних файлов: \(result.1)")
                                     }
-                                    await refreshStorageMetrics()
+                                    container.refreshStorageMetrics(force: true)
                                 }
                             } label: {
                                 Text("Проверить целостность файлов")
@@ -324,7 +323,7 @@ struct SettingsView: View {
                                 DatabaseManager.shared.clearAllArtworkPaths()
                                 container.reloadLibrary()
                                 container.showToast("Кэш обложек очищен")
-                                Task { await refreshStorageMetrics() }
+                                Task { container.refreshStorageMetrics(force: true) }
                             } label: {
                                 Text("Очистить кэш обложек")
                                     .font(.system(size: 15.5, weight: .regular))
@@ -336,7 +335,7 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.plain)
 
-                            if container.tracks.contains(where: { $0.isAvailableOffline && $0.sourceID != "local" }) {
+                            if container.downloadHasRemovableOffline {
                                 settingsDivider
 
                                 Button(role: .destructive) {
@@ -638,12 +637,8 @@ struct SettingsView: View {
                         }
                     }
             }
-            .task(id: container.offlineTracksCount) {
-                if lastStorageOfflineCount == container.offlineTracksCount && freeDeviceBytes > 0 {
-                    return
-                }
-                lastStorageOfflineCount = container.offlineTracksCount
-                await refreshStorageMetrics()
+            .onAppear {
+                container.refreshStorageMetrics(force: false)
             }
             .confirmationDialog(
                 "Сбросить историю прослушиваний и все оценки?",
@@ -666,8 +661,7 @@ struct SettingsView: View {
                     Task {
                         let res = await downloads.removeAllOfflineCopies()
                         container.showToast("Удалено загрузок: \(res.count) (освобождено \(StorageManager.formatBytes(res.freedBytes)))")
-                        lastStorageOfflineCount = -1
-                        await refreshStorageMetrics()
+                        container.refreshStorageMetrics(force: true)
                     }
                 }
                 Button("Отмена", role: .cancel) {}
@@ -723,24 +717,6 @@ struct SettingsView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 13)
-    }
-
-    @MainActor
-    private func refreshStorageMetrics() async {
-        let metrics = await Task.detached(priority: .utility) { () -> (Int64, Int64, Int64, Int64) in
-            let dirMusic = StorageManager.shared.totalMusicBytes()
-            let hlsMusic = DatabaseManager.shared.totalHLSBytes()
-            let art = StorageManager.shared.totalArtworkBytes()
-            let free = StorageManager.shared.availableDeviceBytes()
-            let streamBytes = DatabaseManager.shared.fetchAllTracks()
-                .filter { $0.isAvailableOffline && $0.sourceID != "local" }
-                .reduce(Int64(0)) { $0 + DownloadManager.diskBytesForTrack($1) }
-            return (dirMusic + hlsMusic, art, free, streamBytes)
-        }.value
-        usedMusicBytes = metrics.0
-        usedArtworkBytes = metrics.1
-        freeDeviceBytes = metrics.2
-        removableOfflineBytes = metrics.3
     }
 
     private func refreshConfig() {

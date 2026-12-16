@@ -66,7 +66,7 @@ struct LibraryView: View {
                                     Label("Новый плейлист", systemImage: "plus.square.on.square")
                                 }
 
-                                if container.tracks.contains(where: { !$0.isAvailableOffline && $0.canStream }) {
+                                if container.hasStreamableNotOfflineTracks {
                                     Divider()
                                     Button {
                                         downloads.enqueue(container.tracks)

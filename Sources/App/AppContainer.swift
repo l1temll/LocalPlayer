@@ -51,6 +51,21 @@ final class AppContainer: ObservableObject {
     @Published private(set) var cachedTopMonthIDs: [String] = []
     @Published private(set) var cachedPlayedTrackIDs: Set<String> = []
     @Published private(set) var smartPlaylistCounts: [SmartPlaylistKind: Int] = [:]
+    @Published private(set) var hasStreamableNotOfflineTracks: Bool = false
+    @Published private(set) var downloadActiveTracks: [Track] = []
+    @Published private(set) var downloadQueuedTracks: [Track] = []
+    @Published private(set) var downloadFailedTracks: [Track] = []
+    @Published private(set) var downloadLegacyHLSCount: Int = 0
+    @Published private(set) var downloadHasRemovableOffline: Bool = false
+    @Published private(set) var cachedUsedMusicBytes: Int64 = 0
+    @Published private(set) var cachedUsedArtworkBytes: Int64 = 0
+    @Published private(set) var cachedFreeDeviceBytes: Int64 = 0
+    @Published private(set) var cachedRemovableOfflineBytes: Int64 = 0
+    @Published private(set) var hasCachedStorageMetrics: Bool = false
+
+    private var storageMetricsOfflineKey: Int = -1
+    private var storageMetricsLastRefresh: Date = .distantPast
+    private var storageMetricsTask: Task<Void, Never>?
 
     @Published var selectedTab: AppTabID = .listen
     @Published var isShowingNowPlaying: Bool = false
@@ -140,6 +155,12 @@ final class AppContainer: ObservableObject {
         let offline: [Track]
         let liked: [Track]
         let pending: Int
+        let activeDownloads: [Track]
+        let queuedDownloads: [Track]
+        let failedDownloads: [Track]
+        let legacyHLSCount: Int
+        let hasRemovableOffline: Bool
+        let hasStreamableNotOffline: Bool
         let artists: [ArtistGroup]?
         let favoriteArtists: [ArtistGroup]?
         let albums: [AlbumGroup]?
@@ -166,13 +187,36 @@ final class AppContainer: ObservableObject {
     ) -> DerivedLibraryCaches {
         var offline: [Track] = []
         var liked: [Track] = []
+        var activeDownloads: [Track] = []
+        var queuedDownloads: [Track] = []
+        var failedDownloads: [Track] = []
+        var legacyHLSCount = 0
+        var hasRemovableOffline = false
+        var hasStreamableNotOffline = false
         var pending = 0
         for t in tracks {
             if t.isAvailableOffline {
                 offline.append(t)
+                if t.sourceID != "local" {
+                    hasRemovableOffline = true
+                }
+            } else if t.canStream {
+                hasStreamableNotOffline = true
             }
-            if t.downloadState == .queued || t.downloadState == .downloading {
+            if (t.hlsBookmarkData != nil || t.hlsRelativePath != nil) && t.relativeAudioPath == nil {
+                legacyHLSCount += 1
+            }
+            switch t.downloadState {
+            case .downloading:
+                activeDownloads.append(t)
                 pending += 1
+            case .queued:
+                queuedDownloads.append(t)
+                pending += 1
+            case .failed:
+                failedDownloads.append(t)
+            case .downloaded, .notDownloaded:
+                break
             }
             if feedbackMap[t.id] == .liked {
                 liked.append(t)
@@ -180,7 +224,20 @@ final class AppContainer: ObservableObject {
         }
 
         guard includeGroups else {
-            return DerivedLibraryCaches(offline: offline, liked: liked, pending: pending, artists: nil, favoriteArtists: nil, albums: nil)
+            return DerivedLibraryCaches(
+                offline: offline,
+                liked: liked,
+                pending: pending,
+                activeDownloads: activeDownloads,
+                queuedDownloads: queuedDownloads,
+                failedDownloads: failedDownloads,
+                legacyHLSCount: legacyHLSCount,
+                hasRemovableOffline: hasRemovableOffline,
+                hasStreamableNotOffline: hasStreamableNotOffline,
+                artists: nil,
+                favoriteArtists: nil,
+                albums: nil
+            )
         }
 
         let excludedPlaceholders: Set<String> = [
@@ -284,18 +341,34 @@ final class AppContainer: ObservableObject {
             offline: offline,
             liked: liked,
             pending: pending,
+            activeDownloads: activeDownloads,
+            queuedDownloads: queuedDownloads,
+            failedDownloads: failedDownloads,
+            legacyHLSCount: legacyHLSCount,
+            hasRemovableOffline: hasRemovableOffline,
+            hasStreamableNotOffline: hasStreamableNotOffline,
             artists: artistsSortedAlphabetical,
             favoriteArtists: favoritesSorted,
             albums: albums
         )
     }
 
-    private func rebuildDerivedCaches(includeGroups: Bool) {
-        let derived = Self.buildDerivedCaches(from: tracks, feedbackMap: feedbackMap, includeGroups: false)
+    private func applyDerivedDownloadBuckets(_ derived: DerivedLibraryCaches) {
         downloadedTracks = derived.offline
         offlineTracksCount = derived.offline.count
         pendingDownloadsCount = derived.pending
         likedTracks = derived.liked
+        downloadActiveTracks = derived.activeDownloads
+        downloadQueuedTracks = derived.queuedDownloads
+        downloadFailedTracks = derived.failedDownloads
+        downloadLegacyHLSCount = derived.legacyHLSCount
+        downloadHasRemovableOffline = derived.hasRemovableOffline
+        hasStreamableNotOfflineTracks = derived.hasStreamableNotOffline
+    }
+
+    private func rebuildDerivedCaches(includeGroups: Bool) {
+        let derived = Self.buildDerivedCaches(from: tracks, feedbackMap: feedbackMap, includeGroups: false)
+        applyDerivedDownloadBuckets(derived)
         rebuildSmartPlaylistCounts()
         if includeGroups {
             reloadLibrary(immediate: true)
@@ -351,6 +424,12 @@ final class AppContainer: ObservableObject {
             self.offlineTracksCount = snapshot.derived.offline.count
             self.pendingDownloadsCount = snapshot.derived.pending
             self.likedTracks = snapshot.derived.liked
+            self.downloadActiveTracks = snapshot.derived.activeDownloads
+            self.downloadQueuedTracks = snapshot.derived.queuedDownloads
+            self.downloadFailedTracks = snapshot.derived.failedDownloads
+            self.downloadLegacyHLSCount = snapshot.derived.legacyHLSCount
+            self.downloadHasRemovableOffline = snapshot.derived.hasRemovableOffline
+            self.hasStreamableNotOfflineTracks = snapshot.derived.hasStreamableNotOffline
             if let artists = snapshot.derived.artists {
                 self.groupedArtists = artists
             }
@@ -365,6 +444,9 @@ final class AppContainer: ObservableObject {
                 self.groupedAlbums = albums
             }
             self.rebuildSmartPlaylistCounts()
+            if !self.hasCachedStorageMetrics || self.storageMetricsOfflineKey != self.offlineTracksCount {
+                self.refreshStorageMetrics(force: false)
+            }
         }
     }
 
@@ -891,6 +973,38 @@ final class AppContainer: ObservableObject {
             playScore: 0,
             isVerified: false
         )
+    }
+
+    func refreshStorageMetrics(force: Bool = false) {
+        let now = Date()
+        let currentOfflineKey = offlineTracksCount
+        if !force,
+           hasCachedStorageMetrics,
+           storageMetricsOfflineKey == currentOfflineKey,
+           now.timeIntervalSince(storageMetricsLastRefresh) < 12.0 {
+            return
+        }
+        storageMetricsTask?.cancel()
+        storageMetricsTask = Task { [weak self] in
+            let metrics = await Task.detached(priority: .utility) { () -> (Int64, Int64, Int64, Int64) in
+                let dirMusic = StorageManager.shared.totalMusicBytes()
+                let hlsMusic = DatabaseManager.shared.totalHLSBytes()
+                let art = StorageManager.shared.totalArtworkBytes()
+                let free = StorageManager.shared.availableDeviceBytes()
+                let streamBytes = DatabaseManager.shared.fetchAllTracks()
+                    .filter { $0.isAvailableOffline && $0.sourceID != "local" }
+                    .reduce(Int64(0)) { $0 + DownloadManager.diskBytesForTrack($1) }
+                return (dirMusic + hlsMusic, art, free, streamBytes)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.cachedUsedMusicBytes = metrics.0
+            self.cachedUsedArtworkBytes = metrics.1
+            self.cachedFreeDeviceBytes = metrics.2
+            self.cachedRemovableOfflineBytes = metrics.3
+            self.storageMetricsOfflineKey = currentOfflineKey
+            self.storageMetricsLastRefresh = Date()
+            self.hasCachedStorageMetrics = true
+        }
     }
 
     func smartPlaylistCount(for smartKind: SmartPlaylistKind) -> Int {
