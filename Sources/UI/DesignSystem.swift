@@ -49,31 +49,33 @@ struct AppAmbientBackdrop: View {
                 endPoint: .bottom
             )
 
-            // Primary upper-right violet-indigo atmospheric light smoothly fading into #05050A
+            // Seamless upper-right violet-indigo light source fading imperceptibly into #05050A
             RadialGradient(
                 stops: [
-                    .init(color: LplayPalette.primaryPurple.opacity(0.28 * intensity), location: 0.0),
-                    .init(color: LplayPalette.deepPurple.opacity(0.20 * intensity), location: 0.30),
-                    .init(color: LplayPalette.indigo.opacity(0.11 * intensity), location: 0.62),
+                    .init(color: LplayPalette.primaryPurple.opacity(0.26 * intensity), location: 0.0),
+                    .init(color: LplayPalette.deepPurple.opacity(0.17 * intensity), location: 0.26),
+                    .init(color: LplayPalette.indigo.opacity(0.08 * intensity), location: 0.52),
+                    .init(color: LplayPalette.indigo.opacity(0.025 * intensity), location: 0.76),
                     .init(color: .clear, location: 1.0)
                 ],
-                center: UnitPoint(x: 0.86, y: 0.04),
+                center: UnitPoint(x: 0.86, y: 0.05),
                 startRadius: 0,
-                endRadius: 430
+                endRadius: 480
             )
 
-            // Subtle upper-left indigo fill so top navigation & headers feel naturally lit
+            // Very soft upper-left indigo atmospheric fill
             RadialGradient(
                 stops: [
-                    .init(color: LplayPalette.indigo.opacity(0.16 * intensity), location: 0.0),
-                    .init(color: LplayPalette.deepPurple.opacity(0.06 * intensity), location: 0.45),
+                    .init(color: LplayPalette.indigo.opacity(0.12 * intensity), location: 0.0),
+                    .init(color: LplayPalette.deepPurple.opacity(0.04 * intensity), location: 0.48),
                     .init(color: .clear, location: 1.0)
                 ],
                 center: UnitPoint(x: 0.16, y: 0.02),
                 startRadius: 0,
-                endRadius: 310
+                endRadius: 340
             )
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea()
         .allowsHitTesting(false)
     }
@@ -85,11 +87,11 @@ typealias AmbientTopGlowBackground = AppAmbientBackdrop
 
 struct LplayGlassSurface<S: InsettableShape>: ViewModifier {
     let shape: S
-    var tintColor: Color = LplayPalette.glassFill
+    var tintColor: Color? = LplayPalette.glassFill
     var useNativeIOS26Glass: Bool = false
     var interactive: Bool = false
-    var rimTopOpacity: Double = 0.20
-    var rimBottomOpacity: Double = 0.04
+    var rimTopOpacity: Double = 0.14
+    var rimBottomOpacity: Double = 0.03
     var glowColor: Color? = nil
     var glowRadius: CGFloat = 10
 
@@ -97,23 +99,28 @@ struct LplayGlassSurface<S: InsettableShape>: ViewModifier {
     func body(content: Content) -> some View {
         let base: AnyView = {
             if #available(iOS 26.0, *), useNativeIOS26Glass {
-                return AnyView(
-                    content
-                        .glassEffect(
-                            interactive
-                                ? .regular.tint(tintColor).interactive()
-                                : .regular.tint(tintColor),
+                if let tintColor {
+                    return AnyView(
+                        content.glassEffect(
+                            interactive ? .regular.tint(tintColor).interactive() : .regular.tint(tintColor),
                             in: shape
                         )
-                        .overlay(rimOverlay)
-                )
+                    )
+                } else {
+                    return AnyView(
+                        content.glassEffect(
+                            interactive ? .regular.interactive() : .regular,
+                            in: shape
+                        )
+                    )
+                }
             } else {
                 return AnyView(
                     content
                         .background {
                             ZStack {
                                 shape.fill(.ultraThinMaterial)
-                                shape.fill(tintColor)
+                                shape.fill(tintColor ?? LplayPalette.glassFill)
                             }
                         }
                         .clipShape(shape)
@@ -133,14 +140,14 @@ struct LplayGlassSurface<S: InsettableShape>: ViewModifier {
         shape.strokeBorder(
             LinearGradient(
                 stops: [
-                    .init(color: Color(red: 0.94, green: 0.92, blue: 1.0).opacity(rimTopOpacity), location: 0.0),
-                    .init(color: Color.white.opacity(rimTopOpacity * 0.40), location: 0.42),
+                    .init(color: Color.white.opacity(rimTopOpacity), location: 0.0),
+                    .init(color: Color.white.opacity(rimTopOpacity * 0.35), location: 0.45),
                     .init(color: Color.white.opacity(rimBottomOpacity), location: 1.0)
                 ],
                 startPoint: UnitPoint(x: 0.65, y: 0.0),
                 endPoint: UnitPoint(x: 0.35, y: 1.0)
             ),
-            lineWidth: 0.6
+            lineWidth: 0.5
         )
         .allowsHitTesting(false)
     }
@@ -190,7 +197,7 @@ extension View {
     }
 
     func lplayGlassCapsule(
-        tint: Color = LplayPalette.glassFill,
+        tint: Color? = nil,
         useNativeIOS26Glass: Bool = true,
         interactive: Bool = false,
         glowColor: Color? = nil,
@@ -209,7 +216,7 @@ extension View {
     }
 
     func lplayGlassCircle(
-        tint: Color = LplayPalette.glassFill,
+        tint: Color? = nil,
         useNativeIOS26Glass: Bool = true,
         interactive: Bool = false,
         glowColor: Color? = nil,
