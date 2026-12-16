@@ -340,6 +340,8 @@ struct CustomizationView: View {
                         Toggle("Свечение за обложкой", isOn: $theme.config.nowPlayingShowGlow)
 
                         if theme.config.nowPlayingShowGlow {
+                            Toggle("Пульсация под бит", isOn: $theme.config.nowPlayingPulseToBeat)
+
                             Picker("Источник цвета свечения", selection: $theme.config.nowPlayingGlowMode) {
                                 ForEach(NowPlayingGlowMode.allCases) { mode in
                                     Text(mode.rawValue).tag(mode)

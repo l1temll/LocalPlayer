@@ -213,6 +213,7 @@ struct ThemeConfig: Codable, Equatable {
     var nowPlayingBackground: NowPlayingBackdropStyle = .dynamicCoverMesh
     var nowPlayingGlowMode: NowPlayingGlowMode = .artworkColors
     var nowPlayingShowGlow: Bool = true
+    var nowPlayingPulseToBeat: Bool = true
     var nowPlayingGlowIntensity: Double = 0.95
     var nowPlayingGlowSpread: Double = 1.0
     var nowPlayingCustomGlowHex: String = "#8B5CF6"
@@ -261,6 +262,7 @@ struct ThemeConfig: Codable, Equatable {
         nowPlayingBackground = try c.decodeIfPresent(NowPlayingBackdropStyle.self, forKey: .nowPlayingBackground) ?? d.nowPlayingBackground
         nowPlayingGlowMode = try c.decodeIfPresent(NowPlayingGlowMode.self, forKey: .nowPlayingGlowMode) ?? d.nowPlayingGlowMode
         nowPlayingShowGlow = try c.decodeIfPresent(Bool.self, forKey: .nowPlayingShowGlow) ?? d.nowPlayingShowGlow
+        nowPlayingPulseToBeat = try c.decodeIfPresent(Bool.self, forKey: .nowPlayingPulseToBeat) ?? d.nowPlayingPulseToBeat
         nowPlayingGlowIntensity = try c.decodeIfPresent(Double.self, forKey: .nowPlayingGlowIntensity) ?? d.nowPlayingGlowIntensity
         nowPlayingGlowSpread = try c.decodeIfPresent(Double.self, forKey: .nowPlayingGlowSpread) ?? d.nowPlayingGlowSpread
         nowPlayingCustomGlowHex = try c.decodeIfPresent(String.self, forKey: .nowPlayingCustomGlowHex) ?? d.nowPlayingCustomGlowHex
@@ -311,6 +313,7 @@ struct ThemeConfig: Codable, Equatable {
             cfg.nowPlayingBackground = .dynamicCoverMesh
             cfg.nowPlayingGlowMode = .artworkColors
             cfg.nowPlayingShowGlow = true
+            cfg.nowPlayingPulseToBeat = true
             cfg.nowPlayingGlowIntensity = 0.95
             cfg.nowPlayingGlowSpread = 1.0
             cfg.nowPlayingCustomGlowHex = "#8B5CF6"

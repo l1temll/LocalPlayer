@@ -50,6 +50,7 @@ final class AppContainer: ObservableObject {
     @Published private(set) var groupedAlbums: [AlbumGroup] = []
     @Published private(set) var cachedTopMonthIDs: [String] = []
     @Published private(set) var cachedPlayedTrackIDs: Set<String> = []
+    @Published private(set) var smartPlaylistCounts: [SmartPlaylistKind: Int] = [:]
 
     @Published var selectedTab: AppTabID = .listen
     @Published var isShowingNowPlaying: Bool = false
@@ -295,6 +296,7 @@ final class AppContainer: ObservableObject {
         offlineTracksCount = derived.offline.count
         pendingDownloadsCount = derived.pending
         likedTracks = derived.liked
+        rebuildSmartPlaylistCounts()
         if includeGroups {
             reloadLibrary(immediate: true)
         }
@@ -362,6 +364,7 @@ final class AppContainer: ObservableObject {
             if let albums = snapshot.derived.albums {
                 self.groupedAlbums = albums
             }
+            self.rebuildSmartPlaylistCounts()
         }
     }
 
@@ -407,6 +410,7 @@ final class AppContainer: ObservableObject {
                 self?.recentlyPlayed = recent
                 self?.cachedTopMonthIDs = topIDs
                 self?.cachedPlayedTrackIDs = playedIDs
+                self?.rebuildSmartPlaylistCounts()
             }
         }
     }
@@ -440,6 +444,7 @@ final class AppContainer: ObservableObject {
             tracks[idx].isDiscovery = false
         }
         likedTracks = tracks.filter { feedbackMap[$0.id] == .liked }
+        rebuildSmartPlaylistCounts()
         showToast(next == .liked ? "Добавлено в избранное" : "Убрано из избранного")
 
         let matchedTrack = tracks.first(where: { $0.id == trackID })
@@ -886,6 +891,44 @@ final class AppContainer: ObservableObject {
             playScore: 0,
             isVerified: false
         )
+    }
+
+    func smartPlaylistCount(for smartKind: SmartPlaylistKind) -> Int {
+        smartPlaylistCounts[smartKind] ?? 0
+    }
+
+    private func rebuildSmartPlaylistCounts() {
+        var topMonthCount = 0
+        if !cachedTopMonthIDs.isEmpty {
+            let trackIDSet = Set(tracks.map(\.id))
+            for id in cachedTopMonthIDs where trackIDSet.contains(id) {
+                topMonthCount += 1
+            }
+        }
+
+        var neverPlayedCount = 0
+        var soundCloudCount = 0
+        var youtubeCount = 0
+        var localCount = 0
+        for track in tracks {
+            if !cachedPlayedTrackIDs.contains(track.id) { neverPlayedCount += 1 }
+            switch track.sourceID {
+            case "soundcloud": soundCloudCount += 1
+            case "youtube": youtubeCount += 1
+            case "local": localCount += 1
+            default: break
+            }
+        }
+
+        smartPlaylistCounts = [
+            .topMonth: topMonthCount,
+            .neverPlayed: neverPlayedCount,
+            .recentlyAdded: min(tracks.count, 40),
+            .liked: likedTracks.count,
+            .soundCloud: soundCloudCount,
+            .youtubeMusic: youtubeCount,
+            .localFiles: localCount
+        ]
     }
 
     func tracks(for smartKind: SmartPlaylistKind) -> [Track] {

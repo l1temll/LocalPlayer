@@ -302,7 +302,7 @@ struct LibraryView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 12) {
                     ForEach(SmartPlaylistKind.allCases) { kind in
-                        let count = container.tracks(for: kind).count
+                        let count = container.smartPlaylistCount(for: kind)
                         NavigationLink(value: AppNavRoute.smartPlaylist(kind)) {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {

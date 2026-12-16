@@ -453,7 +453,7 @@ struct HomeView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 10) {
                     ForEach(featured) { kind in
-                        let items = container.tracks(for: kind)
+                        let count = container.smartPlaylistCount(for: kind)
                         NavigationLink(value: AppNavRoute.smartPlaylist(kind)) {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
@@ -463,7 +463,7 @@ struct HomeView: View {
                                         .frame(width: 28, height: 28)
                                         .background(theme.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                     Spacer()
-                                    Text("\(items.count)")
+                                    Text("\(count)")
                                         .font(.caption.weight(.medium).monospacedDigit())
                                         .foregroundStyle(LplayPalette.secondaryText)
                                 }
@@ -914,7 +914,23 @@ private struct PeriodicSineWavePath: Shape {
     }
 }
 
-// MARK: - 2x2 Artwork Collage for Playlist Cards
+// MARK: - 2x2 Artwork Collage for Playlist Cards (Cached in Memory)
+
+@MainActor
+private enum PlaylistCollageCache {
+    private static var cache: [String: [Track]] = [:]
+
+    static func tracks(for playlistID: String) -> [Track]? {
+        cache[playlistID]
+    }
+
+    static func set(_ tracks: [Track], for playlistID: String) {
+        if cache.count >= 80 {
+            cache.removeAll(keepingCapacity: true)
+        }
+        cache[playlistID] = tracks
+    }
+}
 
 struct PlaylistCollageArtworkView: View {
     @EnvironmentObject private var theme: ThemeManager
@@ -926,21 +942,22 @@ struct PlaylistCollageArtworkView: View {
 
     var body: some View {
         let half = (size - 2) / 2
+        let displayTracks = collageTracks.isEmpty ? (PlaylistCollageCache.tracks(for: playlistID) ?? []) : collageTracks
         Group {
-            if collageTracks.count >= 4 {
+            if displayTracks.count >= 4 {
                 VStack(spacing: 2) {
                     HStack(spacing: 2) {
-                        ArtworkView(track: collageTracks[0], cornerRadius: 0, size: half)
-                        ArtworkView(track: collageTracks[1], cornerRadius: 0, size: half)
+                        ArtworkView(track: displayTracks[0], cornerRadius: 0, size: half)
+                        ArtworkView(track: displayTracks[1], cornerRadius: 0, size: half)
                     }
                     HStack(spacing: 2) {
-                        ArtworkView(track: collageTracks[2], cornerRadius: 0, size: half)
-                        ArtworkView(track: collageTracks[3], cornerRadius: 0, size: half)
+                        ArtworkView(track: displayTracks[2], cornerRadius: 0, size: half)
+                        ArtworkView(track: displayTracks[3], cornerRadius: 0, size: half)
                     }
                 }
                 .frame(width: size, height: size)
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            } else if let first = collageTracks.first {
+            } else if let first = displayTracks.first {
                 ArtworkView(track: first, cornerRadius: cornerRadius, size: size)
             } else {
                 Image(systemName: "music.note.list")
@@ -954,8 +971,12 @@ struct PlaylistCollageArtworkView: View {
             let fetched = await Task.detached(priority: .utility) {
                 DatabaseManager.shared.fetchTracks(inPlaylist: pid, limit: 4)
             }.value
+            guard !Task.isCancelled else { return }
             await MainActor.run {
-                collageTracks = fetched
+                PlaylistCollageCache.set(fetched, for: pid)
+                if fetched.map(\.id) != collageTracks.map(\.id) || fetched.map(\.relativeArtworkPath) != collageTracks.map(\.relativeArtworkPath) {
+                    collageTracks = fetched
+                }
             }
         }
     }

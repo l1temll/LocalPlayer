@@ -43,8 +43,14 @@ struct ArtworkView: View {
 
     @State private var loadedImage: UIImage?
 
+    private var syncCachedImage: UIImage? {
+        guard let rel = track?.relativeArtworkPath else { return nil }
+        return StorageManager.shared.cachedArtwork(relativePath: rel)
+    }
+
     var body: some View {
         let targetHeight = height ?? size
+        let displayImage = loadedImage ?? syncCachedImage
         ZStack {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(
@@ -58,7 +64,7 @@ struct ArtworkView: View {
                     )
                 )
 
-            if let image = loadedImage {
+            if let image = displayImage {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
@@ -75,6 +81,7 @@ struct ArtworkView: View {
                 .stroke(Color.white.opacity(showBorder ? 0.09 : 0), lineWidth: 0.5)
         )
         .task(id: "\(track?.id ?? "")|\(track?.relativeArtworkPath ?? "")|\(track?.artworkRemoteURL ?? "")") {
+            if syncCachedImage != nil { return }
             await loadImage()
         }
     }

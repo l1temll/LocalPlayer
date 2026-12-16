@@ -29,6 +29,7 @@ struct NowPlayingView: View {
     @State private var preferredLyricsSource: LyricsSource? = nil
     @State private var lyricsPickerTrack: Track?
     @State private var artworkDragX: CGFloat = 0
+    @State private var isViewVisible = false
 
     private var cfg: ThemeConfig { theme.config }
 
@@ -39,6 +40,13 @@ struct NowPlayingView: View {
         if cfg.nowPlayingGlowMode == .customColor {
             let custom = Color(hex: cfg.nowPlayingCustomGlowHex)
             return [custom, custom.opacity(0.62), custom.opacity(0.28)]
+        }
+        if cfg.nowPlayingGlowMode == .themeAccent || cfg.nowPlayingBackground == .accentGlow {
+            return [theme.accentColor, theme.accentHighlightColor, theme.accentDeepColor]
+        }
+        // Dominant accent colors extracted from the current track's artwork (cached off main thread)
+        if !player.artworkColors.isEmpty {
+            return player.artworkColors
         }
         return [theme.accentColor, theme.accentHighlightColor, theme.accentDeepColor]
     }
@@ -110,6 +118,7 @@ struct NowPlayingView: View {
                     isLightBackground: theme.isLightBackground,
                     artworkImage: player.currentArtworkImage
                 )
+                .animation(.easeInOut(duration: 0.45), value: player.currentTrack?.id)
             }
         }
         .sheet(isPresented: $showPlayerSettings) {
@@ -176,13 +185,18 @@ struct NowPlayingView: View {
             .environmentObject(theme)
         }
         .onAppear {
-            AudioBeatStore.shared.updateState(
-                isPlaying: false,
-                isNowPlayingVisible: false,
-                isSceneActive: scenePhase == .active,
-                usesEngineTap: false
-            )
+            isViewVisible = true
+            syncBeatStore()
         }
+        .onDisappear {
+            isViewVisible = false
+            syncBeatStore()
+        }
+        .onChange(of: player.isPlaying) { _, _ in syncBeatStore() }
+        .onChange(of: scenePhase) { _, _ in syncBeatStore() }
+        .onChange(of: cfg.nowPlayingPulseToBeat) { _, _ in syncBeatStore() }
+        .onChange(of: cfg.nowPlayingShowGlow) { _, _ in syncBeatStore() }
+        .onChange(of: cfg.nowPlayingBackground) { _, _ in syncBeatStore() }
         .onChange(of: player.currentTrack?.id) { _, _ in
             if showLyrics, let t = player.currentTrack {
                 fetchLyrics(for: t, source: preferredLyricsSource)
@@ -190,6 +204,21 @@ struct NowPlayingView: View {
                 currentLyrics = nil
             }
         }
+    }
+
+    private func syncBeatStore() {
+        let shouldPulse = isViewVisible
+            && player.isPlaying
+            && scenePhase == .active
+            && cfg.nowPlayingShowGlow
+            && cfg.nowPlayingPulseToBeat
+            && cfg.nowPlayingBackground != .pureOLED
+        AudioBeatStore.shared.updateState(
+            isPlaying: shouldPulse,
+            isNowPlayingVisible: shouldPulse,
+            isSceneActive: scenePhase == .active,
+            usesEngineTap: shouldPulse && player.isUsingEffectsEngine
+        )
     }
 
     // MARK: - 1. Top Bar (Close, Centered Source & Offline Status, Menu)
@@ -305,27 +334,20 @@ struct NowPlayingView: View {
                 : min(max(CGFloat(cfg.nowPlayingArtworkRadius), 14), 26)
             let haloPrimary = activeGlowColors.first ?? theme.accentColor
             let haloSecondary = activeGlowColors.count > 1 ? activeGlowColors[1] : theme.accentHighlightColor
-            let haloScale = 1.44 + 0.40 * effectiveGlowSpread
 
             ZStack {
                 if effectiveGlowIntensity > 0.01 {
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                stops: [
-                                    .init(color: haloPrimary.opacity(min(0.46 * effectiveGlowIntensity, 0.72)), location: 0.0),
-                                    .init(color: haloSecondary.opacity(min(0.30 * effectiveGlowIntensity, 0.50)), location: 0.42),
-                                    .init(color: haloPrimary.opacity(min(0.14 * effectiveGlowIntensity, 0.28)), location: 0.70),
-                                    .init(color: .clear, location: 1.0)
-                                ],
-                                center: .center,
-                                startRadius: artworkSize * 0.30,
-                                endRadius: artworkSize * (0.66 + 0.24 * effectiveGlowSpread)
-                            )
-                        )
-                        .frame(width: artworkSize * haloScale, height: artworkSize * haloScale)
-                        .opacity(shouldShrink ? 0.52 : 1.0)
-                        .allowsHitTesting(false)
+                    CoverGlowHaloView(
+                        primaryColor: haloPrimary,
+                        secondaryColor: haloSecondary,
+                        artworkSize: artworkSize,
+                        intensity: effectiveGlowIntensity,
+                        spread: effectiveGlowSpread,
+                        pulseEnabled: cfg.nowPlayingPulseToBeat,
+                        isPlaying: player.isPlaying,
+                        shouldShrink: shouldShrink,
+                        trackID: track.id
+                    )
                 }
 
                 artworkContent(for: track, size: artworkSize, cornerRadius: cornerRadius)
@@ -724,6 +746,8 @@ private struct PlayerSettingsSheet: View {
                         Toggle("Свечение за обложкой", isOn: $theme.config.nowPlayingShowGlow)
 
                         if theme.config.nowPlayingShowGlow {
+                            Toggle("Пульсация под бит", isOn: $theme.config.nowPlayingPulseToBeat)
+
                             Picker("Источник цвета", selection: $theme.config.nowPlayingGlowMode) {
                                 ForEach(NowPlayingGlowMode.allCases) { mode in
                                     Text(mode.rawValue).tag(mode)
@@ -811,6 +835,52 @@ private struct PlayerSettingsSheet: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Isolated Beat-Reactive Cover Halo (Observes AudioBeatStore Only, GPU Cached)
+
+private struct CoverGlowHaloView: View {
+    @ObservedObject private var beatStore = AudioBeatStore.shared
+
+    let primaryColor: Color
+    let secondaryColor: Color
+    let artworkSize: CGFloat
+    let intensity: Double
+    let spread: Double
+    let pulseEnabled: Bool
+    let isPlaying: Bool
+    let shouldShrink: Bool
+    let trackID: String
+
+    var body: some View {
+        let haloScale = 1.44 + 0.40 * spread
+        let haloSize = artworkSize * haloScale
+        let beat = (pulseEnabled && isPlaying) ? beatStore.beatIntensity : 0
+        let pulseScale: CGFloat = 1.0 + beat * 0.14
+        let baseOpacity = shouldShrink ? 0.52 : (pulseEnabled && isPlaying ? 0.78 + Double(beat) * 0.36 : 1.0)
+
+        Circle()
+            .fill(
+                RadialGradient(
+                    stops: [
+                        .init(color: primaryColor.opacity(min(0.48 * intensity, 0.76)), location: 0.0),
+                        .init(color: secondaryColor.opacity(min(0.32 * intensity, 0.54)), location: 0.42),
+                        .init(color: primaryColor.opacity(min(0.16 * intensity, 0.30)), location: 0.70),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    center: .center,
+                    startRadius: artworkSize * 0.30,
+                    endRadius: artworkSize * (0.66 + 0.24 * spread)
+                )
+            )
+            .frame(width: haloSize, height: haloSize)
+            .drawingGroup()
+            .scaleEffect(pulseScale)
+            .opacity(min(baseOpacity, 1.0))
+            .animation(pulseEnabled && isPlaying ? .easeOut(duration: 0.14) : .easeOut(duration: 0.32), value: beat)
+            .animation(.easeInOut(duration: 0.45), value: trackID)
+            .allowsHitTesting(false)
     }
 }
 

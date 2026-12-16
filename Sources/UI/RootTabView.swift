@@ -132,6 +132,12 @@ struct RootTabView: View {
     @State private var tabSlideOffsets: [AppTabID: CGFloat] = [:]
     @State private var lastAnimatedTab: AppTabID = .listen
     @State private var viewportWidth: CGFloat = UIScreen.main.bounds.width
+    @StateObject private var transitionCache = TabTransitionCache()
+    @State private var outgoingSnapshot: UIView?
+    @State private var outgoingSnapshotOffset: CGFloat = 0
+    @State private var swipePreviewTab: AppTabID?
+    @State private var swipePreviewDirection: CGFloat = 0
+    @State private var transitionID: Int = 0
 
     private var pendingDownloadsCount: Int {
         container.pendingDownloadsCount
@@ -177,7 +183,7 @@ struct RootTabView: View {
                 legacyRoot(tabs: tabs)
             }
         }
-        .animation(theme.springAnimation, value: player.currentTrack?.id)
+        .animation(theme.springAnimation, value: hasCurrentTrack)
         .animation(theme.springAnimation, value: container.toastMessage)
         .environmentObject(navRouter)
         .onAppear {
@@ -192,11 +198,26 @@ struct RootTabView: View {
                 let oldIdx = tabs.firstIndex(of: oldTab) ?? 0
                 let newIdx = tabs.firstIndex(of: newTab) ?? 0
                 let direction: CGFloat = newIdx > oldIdx ? 1 : -1
+                let pageW = max(viewportWidth, 320)
                 lastAnimatedTab = newTab
-                tabSlideOffsets[newTab] = direction * max(viewportWidth, 320)
+
+                transitionID += 1
+                let activeID = transitionID
+                outgoingSnapshot = transitionCache.bestSnapshot(for: oldTab)
+                outgoingSnapshotOffset = 0
+                swipePreviewTab = nil
+                tabSlideOffsets[newTab] = direction * pageW
+
                 DispatchQueue.main.async {
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                        outgoingSnapshotOffset = -direction * pageW
                         tabSlideOffsets[newTab] = 0
+                    }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.40) {
+                    if transitionID == activeID {
+                        outgoingSnapshot = nil
+                        outgoingSnapshotOffset = 0
                     }
                 }
             } else {
@@ -250,8 +271,7 @@ struct RootTabView: View {
                 TabView(selection: animatedTabSelection(tabs: tabs, pageWidth: pageWidth)) {
                     ForEach(tabs) { tab in
                         Tab(tab.rawValue, systemImage: tab.systemImage, value: tab) {
-                            tabDestination(for: tab)
-                                .offset(x: tabContentOffset(for: tab))
+                            tabDestinationWithTransition(for: tab, pageWidth: pageWidth)
                         }
                         .badge(tab == .downloads ? pendingDownloadsCount : 0)
                     }
@@ -278,6 +298,38 @@ struct RootTabView: View {
         }
     }
 
+    @ViewBuilder
+    private func tabDestinationWithTransition(for tab: AppTabID, pageWidth: CGFloat) -> some View {
+        ZStack {
+            if let outgoingSnapshot, container.selectedTab == tab {
+                SnapshotContainerView(snapshot: outgoingSnapshot)
+                    .offset(x: outgoingSnapshotOffset)
+                    .allowsHitTesting(false)
+                    .ignoresSafeArea()
+            }
+
+            if let previewTab = swipePreviewTab, container.selectedTab == tab, previewTab != tab {
+                adjacentPreviewView(for: previewTab)
+                    .offset(x: tabSwipeOffsetX + swipePreviewDirection * pageWidth)
+                    .allowsHitTesting(false)
+            }
+
+            tabDestination(for: tab)
+                .background(TabHostAnchorInstaller(tab: tab, cache: transitionCache))
+                .offset(x: tabContentOffset(for: tab))
+        }
+    }
+
+    @ViewBuilder
+    private func adjacentPreviewView(for tab: AppTabID) -> some View {
+        if let snapshot = transitionCache.snapshots[tab] {
+            SnapshotContainerView(snapshot: snapshot)
+                .ignoresSafeArea()
+        } else {
+            tabView(for: tab, path: .constant(tabPaths[tab] ?? NavigationPath()))
+        }
+    }
+
     private func animatedTabSelection(tabs: [AppTabID], pageWidth: CGFloat) -> Binding<AppTabID> {
         Binding(
             get: { container.selectedTab },
@@ -295,7 +347,9 @@ struct RootTabView: View {
         _ newTab: AppTabID,
         in tabs: [AppTabID],
         pageWidth: CGFloat,
-        incomingStartOffset: CGFloat? = nil
+        incomingStartOffset: CGFloat? = nil,
+        outgoingStartOffset: CGFloat = 0,
+        preCapturedOutgoing: UIView? = nil
     ) {
         let oldTab = container.selectedTab
         guard newTab != oldTab else { return }
@@ -309,12 +363,30 @@ struct RootTabView: View {
         lastAnimatedTab = newTab
 
         if #available(iOS 26.0, *) {
+            transitionID += 1
+            let activeID = transitionID
+
+            let outSnap = preCapturedOutgoing ?? transitionCache.captureOutgoingAndCache(
+                for: oldTab,
+                canCaptureLiveHost: outgoingSnapshot == nil && abs(tabContentOffset(for: oldTab)) < 0.5
+            )
+            outgoingSnapshot = outSnap
+            outgoingSnapshotOffset = outgoingStartOffset
+            swipePreviewTab = nil
             tabSlideOffsets[newTab] = startX
             tabSwipeOffsetX = 0
             container.selectedTab = newTab
+
             DispatchQueue.main.async {
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                    outgoingSnapshotOffset = -direction * pageWidth
                     tabSlideOffsets[newTab] = 0
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.40) {
+                if transitionID == activeID {
+                    outgoingSnapshot = nil
+                    outgoingSnapshotOffset = 0
                 }
             }
         } else {
@@ -420,17 +492,22 @@ struct RootTabView: View {
 
     @ViewBuilder
     private func tabDestination(for tab: AppTabID) -> some View {
+        tabView(for: tab, path: pathBinding(for: tab))
+    }
+
+    @ViewBuilder
+    private func tabView(for tab: AppTabID, path: Binding<NavigationPath>) -> some View {
         switch tab {
         case .listen:
-            HomeView(path: pathBinding(for: .listen))
+            HomeView(path: path)
         case .library:
-            LibraryView(path: pathBinding(for: .library))
+            LibraryView(path: path)
         case .search:
-            SearchView(path: pathBinding(for: .search), session: searchSession)
+            SearchView(path: path, session: searchSession)
         case .downloads:
-            DownloadsView(path: pathBinding(for: .downloads))
+            DownloadsView(path: path)
         case .settings:
-            SettingsView(path: pathBinding(for: .settings))
+            SettingsView(path: path)
         }
     }
 
@@ -539,38 +616,77 @@ struct RootTabView: View {
             hasCurrentTrack: hasCurrentTrack,
             container: container,
             onChanged: { dx in
-                isSwipingTabs = true
-                let currentIdx = tabs.firstIndex(of: container.selectedTab) ?? 0
+                let currentTab = container.selectedTab
+                if !isSwipingTabs {
+                    transitionID += 1
+                    outgoingSnapshot = nil
+                    outgoingSnapshotOffset = 0
+                    tabSlideOffsets[currentTab] = 0
+                    transitionCache.prepareForDrag(tab: currentTab)
+                    isSwipingTabs = true
+                }
+
+                let currentIdx = tabs.firstIndex(of: currentTab) ?? 0
                 let pushingLeft = (currentIdx == 0 && dx > 0)
                 let pushingRight = (currentIdx >= tabs.count - 1 && dx < 0)
-                tabSwipeOffsetX = (pushingLeft || pushingRight)
-                    ? dx * 0.18
-                    : max(min(dx * 0.72, pageWidth * 0.85), -pageWidth * 0.85)
-            },
-            onEnded: { dx, vx in
-                isSwipingTabs = false
-                let currentIdx = tabs.firstIndex(of: container.selectedTab) ?? 0
-                let shouldAdvance = abs(dx) > 55 || abs(vx) > 320
                 let step = dx < 0 ? 1 : -1
                 let targetIdx = currentIdx + step
 
+                if abs(dx) > 0.5, tabs.indices.contains(targetIdx) {
+                    swipePreviewTab = tabs[targetIdx]
+                    swipePreviewDirection = CGFloat(step)
+                } else {
+                    swipePreviewTab = nil
+                }
+
+                tabSwipeOffsetX = (pushingLeft || pushingRight)
+                    ? dx * 0.18
+                    : max(min(dx, pageWidth), -pageWidth)
+            },
+            onEnded: { dx, vx in
+                isSwipingTabs = false
+                let currentTab = container.selectedTab
+                let currentIdx = tabs.firstIndex(of: currentTab) ?? 0
+                let shouldAdvance = abs(dx) > 55 || abs(vx) > 320
+                let step = dx < 0 ? 1 : -1
+                let targetIdx = currentIdx + step
+                let currentOffset = tabSwipeOffsetX
+
                 if shouldAdvance && tabs.indices.contains(targetIdx) {
                     let targetTab = tabs[targetIdx]
-                    let incomingStart = CGFloat(step) * pageWidth + tabSwipeOffsetX
-                    switchToTab(targetTab, in: tabs, pageWidth: pageWidth, incomingStartOffset: incomingStart)
+                    let incomingStart = CGFloat(step) * pageWidth + currentOffset
+                    let preCaptured = transitionCache.consumeDragSnapshot(fallbackFor: currentTab)
+                    switchToTab(
+                        targetTab,
+                        in: tabs,
+                        pageWidth: pageWidth,
+                        incomingStartOffset: incomingStart,
+                        outgoingStartOffset: currentOffset,
+                        preCapturedOutgoing: preCaptured
+                    )
                 } else {
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                        tabSwipeOffsetX = 0
-                    }
+                    snapBackTabSwipe()
                 }
             },
             onCancelled: {
                 isSwipingTabs = false
-                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                    tabSwipeOffsetX = 0
-                }
+                snapBackTabSwipe()
             }
         )
+    }
+
+    private func snapBackTabSwipe() {
+        transitionCache.clearDragSnapshot()
+        transitionID += 1
+        let activeID = transitionID
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+            tabSwipeOffsetX = 0
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            if transitionID == activeID && !isSwipingTabs {
+                swipePreviewTab = nil
+            }
+        }
     }
 }
 
@@ -798,5 +914,150 @@ private struct TabSwipeGestureInstaller: UIViewRepresentable {
             }
             return false
         }
+    }
+}
+
+@MainActor
+private final class TabTransitionCache: ObservableObject {
+    private final class WeakViewBox {
+        weak var view: UIView?
+        init(_ view: UIView? = nil) { self.view = view }
+    }
+
+    private var hostViews: [AppTabID: WeakViewBox] = [:]
+    var snapshots: [AppTabID: UIView] = [:]
+    private var cachedDragSnapshot: UIView?
+
+    func registerHostView(_ view: UIView, for tab: AppTabID) {
+        if hostViews[tab]?.view === view { return }
+        hostViews[tab] = WeakViewBox(view)
+    }
+
+    func prepareForDrag(tab: AppTabID) {
+        guard let hostView = hostViews[tab]?.view, hostView.window != nil else {
+            cachedDragSnapshot = snapshots[tab]?.snapshotView(afterScreenUpdates: false)
+            return
+        }
+        cachedDragSnapshot = hostView.snapshotView(afterScreenUpdates: false)
+        if let cachedCopy = hostView.snapshotView(afterScreenUpdates: false) {
+            snapshots[tab] = cachedCopy
+        }
+    }
+
+    func consumeDragSnapshot(fallbackFor tab: AppTabID) -> UIView? {
+        if let dragSnap = cachedDragSnapshot {
+            cachedDragSnapshot = nil
+            return dragSnap
+        }
+        return bestSnapshot(for: tab)
+    }
+
+    func clearDragSnapshot() {
+        cachedDragSnapshot = nil
+    }
+
+    func captureOutgoingAndCache(for tab: AppTabID, canCaptureLiveHost: Bool) -> UIView? {
+        if canCaptureLiveHost,
+           let hostView = hostViews[tab]?.view,
+           hostView.window != nil,
+           let fresh = hostView.snapshotView(afterScreenUpdates: false) {
+            if let cachedCopy = hostView.snapshotView(afterScreenUpdates: false) {
+                snapshots[tab] = cachedCopy
+            }
+            return fresh
+        }
+        return snapshots[tab]?.snapshotView(afterScreenUpdates: false) ?? snapshots[tab]
+    }
+
+    func bestSnapshot(for tab: AppTabID) -> UIView? {
+        captureOutgoingAndCache(for: tab, canCaptureLiveHost: true)
+    }
+}
+
+private struct TabHostAnchorInstaller: UIViewRepresentable {
+    let tab: AppTabID
+    let cache: TabTransitionCache
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.onResolve = { hostView in
+            cache.registerHostView(hostView, for: tab)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: AnchorView, context: Context) {
+        uiView.onResolve = { hostView in
+            cache.registerHostView(hostView, for: tab)
+        }
+        uiView.resolveIfNeeded()
+    }
+
+    final class AnchorView: UIView {
+        var onResolve: ((UIView) -> Void)?
+        private weak var lastReported: UIView?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            resolveIfNeeded()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            resolveIfNeeded()
+        }
+
+        func resolveIfNeeded() {
+            guard window != nil else { return }
+            var responder: UIResponder? = self
+            while let next = responder?.next {
+                if let vc = next as? UIViewController, !(vc is UITabBarController) {
+                    if let hostView = vc.view, hostView !== lastReported {
+                        lastReported = hostView
+                        let callback = onResolve
+                        DispatchQueue.main.async {
+                            callback?(hostView)
+                        }
+                    }
+                    return
+                }
+                responder = next
+            }
+        }
+    }
+}
+
+private struct SnapshotContainerView: UIViewRepresentable {
+    let snapshot: UIView
+
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView()
+        container.backgroundColor = .clear
+        container.isOpaque = false
+        container.isUserInteractionEnabled = false
+        container.clipsToBounds = false
+        attach(snapshot, to: container)
+        return container
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        if snapshot.superview !== uiView {
+            uiView.subviews.forEach { $0.removeFromSuperview() }
+            attach(snapshot, to: uiView)
+        }
+    }
+
+    private func attach(_ snap: UIView, to container: UIView) {
+        snap.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(snap)
+        NSLayoutConstraint.activate([
+            snap.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            snap.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            snap.topAnchor.constraint(equalTo: container.topAnchor),
+            snap.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        ])
     }
 }

@@ -29,8 +29,8 @@ final class StorageManager: @unchecked Sendable {
         self.databaseURL = appSupportDirectory.appendingPathComponent("library.sqlite")
         self.queueStateURL = appSupportDirectory.appendingPathComponent("queue_state.json")
 
-        imageCache.countLimit = 140
-        imageCache.totalCostLimit = 35 * 1024 * 1024
+        imageCache.countLimit = 260
+        imageCache.totalCostLimit = 45 * 1024 * 1024
 
         ensureDirectoriesExist()
 
