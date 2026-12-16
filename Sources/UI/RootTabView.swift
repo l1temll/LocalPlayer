@@ -34,6 +34,7 @@ enum AppNavRoute: Hashable {
 @MainActor
 final class AppNavigationRouter: ObservableObject {
     @Published var pendingArtistRoute: ArtistGroup?
+    @Published var tabPaths: [AppTabID: NavigationPath] = [:]
 
     func openArtist(key: String, name: String, container: AppContainer) {
         let group = container.resolveArtistGroup(key: key, displayName: name)
@@ -125,19 +126,10 @@ struct RootTabView: View {
     @Namespace private var tabPillNamespace
     @StateObject private var searchSession = SearchSessionState()
     @StateObject private var navRouter = AppNavigationRouter()
-    @State private var tabPaths: [AppTabID: NavigationPath] = [:]
+    @StateObject private var pagerCoordinator = TabPagerCoordinator()
     @State private var visitedTabs: Set<AppTabID> = [.listen]
     @State private var tabSwipeOffsetX: CGFloat = 0
     @State private var isSwipingTabs: Bool = false
-    @State private var tabSlideOffsets: [AppTabID: CGFloat] = [:]
-    @State private var lastAnimatedTab: AppTabID = .listen
-    @State private var viewportWidth: CGFloat = UIScreen.main.bounds.width
-    @StateObject private var transitionCache = TabTransitionCache()
-    @State private var outgoingSnapshot: UIView?
-    @State private var outgoingSnapshotOffset: CGFloat = 0
-    @State private var swipePreviewTab: AppTabID?
-    @State private var swipePreviewDirection: CGFloat = 0
-    @State private var transitionID: Int = 0
 
     private var pendingDownloadsCount: Int {
         container.pendingDownloadsCount
@@ -153,13 +145,13 @@ struct RootTabView: View {
 
     private func pathBinding(for tab: AppTabID) -> Binding<NavigationPath> {
         Binding(
-            get: { tabPaths[tab] ?? NavigationPath() },
-            set: { tabPaths[tab] = $0 }
+            get: { navRouter.tabPaths[tab] ?? NavigationPath() },
+            set: { navRouter.tabPaths[tab] = $0 }
         )
     }
 
     private var activePathCount: Int {
-        (tabPaths[container.selectedTab] ?? NavigationPath()).count
+        (navRouter.tabPaths[container.selectedTab] ?? NavigationPath()).count
     }
 
     private var canSwipeTabs: Bool {
@@ -188,49 +180,21 @@ struct RootTabView: View {
         .environmentObject(navRouter)
         .onAppear {
             visitedTabs.insert(container.selectedTab)
-            lastAnimatedTab = container.selectedTab
         }
-        .onChange(of: container.selectedTab) { oldTab, newTab in
+        .onChange(of: container.selectedTab) { _, newTab in
             visitedTabs.insert(newTab)
             theme.triggerHaptic(.light)
-            if #available(iOS 26.0, *), lastAnimatedTab != newTab {
-                let tabs = theme.visibleTabs
-                let oldIdx = tabs.firstIndex(of: oldTab) ?? 0
-                let newIdx = tabs.firstIndex(of: newTab) ?? 0
-                let direction: CGFloat = newIdx > oldIdx ? 1 : -1
-                let pageW = max(viewportWidth, 320)
-                lastAnimatedTab = newTab
-
-                transitionID += 1
-                let activeID = transitionID
-                outgoingSnapshot = transitionCache.bestSnapshot(for: oldTab)
-                outgoingSnapshotOffset = 0
-                swipePreviewTab = nil
-                tabSlideOffsets[newTab] = direction * pageW
-
-                DispatchQueue.main.async {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-                        outgoingSnapshotOffset = -direction * pageW
-                        tabSlideOffsets[newTab] = 0
-                    }
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.40) {
-                    if transitionID == activeID {
-                        outgoingSnapshot = nil
-                        outgoingSnapshotOffset = 0
-                    }
-                }
-            } else {
-                lastAnimatedTab = newTab
+            if #available(iOS 26.0, *) {
+                pagerCoordinator.syncSelectedTab(to: newTab, animated: true)
             }
         }
         .onChange(of: navRouter.pendingArtistRoute) { _, targetGroup in
             guard let targetGroup else { return }
             let tab = container.selectedTab
             visitedTabs.insert(tab)
-            var currentPath = tabPaths[tab] ?? NavigationPath()
+            var currentPath = navRouter.tabPaths[tab] ?? NavigationPath()
             currentPath.append(AppNavRoute.artistDetail(targetGroup))
-            tabPaths[tab] = currentPath
+            navRouter.tabPaths[tab] = currentPath
             navRouter.consumeArtistRoute()
         }
         .onChange(of: theme.visibleTabs) { _, newTabs in
@@ -262,137 +226,68 @@ struct RootTabView: View {
     @available(iOS 26.0, *)
     @ViewBuilder
     private func nativeLiquidGlassRoot(tabs: [AppTabID]) -> some View {
+        let deps = TabPagerDependencies(
+            container: container,
+            player: player,
+            downloads: downloads,
+            effects: effects,
+            theme: theme,
+            navRouter: navRouter,
+            searchSession: searchSession
+        )
+
         ZStack(alignment: .bottom) {
             theme.backgroundColor.ignoresSafeArea()
 
-            GeometryReader { geo in
-                let pageWidth = max(geo.size.width, 320)
+            TabView(selection: $container.selectedTab) {
+                ForEach(tabs) { tab in
+                    Tab(tab.rawValue, systemImage: tab.systemImage, value: tab) {
+                        ZStack {
+                            Color.clear
+                                .background {
+                                    GeometryReader { safeGeo in
+                                        Color.clear
+                                            .onAppear {
+                                                if container.selectedTab == tab {
+                                                    pagerCoordinator.updateTargetSafeArea(safeGeo.safeAreaInsets)
+                                                }
+                                            }
+                                            .onChange(of: safeGeo.safeAreaInsets) { _, newInsets in
+                                                if container.selectedTab == tab {
+                                                    pagerCoordinator.updateTargetSafeArea(newInsets)
+                                                }
+                                            }
+                                    }
+                                }
 
-                TabView(selection: animatedTabSelection(tabs: tabs, pageWidth: pageWidth)) {
-                    ForEach(tabs) { tab in
-                        Tab(tab.rawValue, systemImage: tab.systemImage, value: tab) {
-                            tabDestinationWithTransition(for: tab, pageWidth: pageWidth)
+                            TabPagerSlotView(
+                                tab: tab,
+                                isSelectedTab: container.selectedTab == tab,
+                                tabs: tabs,
+                                canSwipeTabs: canSwipeTabs,
+                                hasCurrentTrack: hasCurrentTrack,
+                                suppressSwipeUntil: container.suppressTabSwipeUntil,
+                                dependencies: deps,
+                                coordinator: pagerCoordinator
+                            )
+                            .ignoresSafeArea()
                         }
-                        .badge(tab == .downloads ? pendingDownloadsCount : 0)
                     }
-                }
-                .tabViewBottomAccessory {
-                    if hasCurrentTrack {
-                        MiniPlayerBar(isSystemAccessory: true)
-                    }
-                }
-                .environment(\.bottomScrollClearance, 0)
-                .background(tabSwipeInstaller(tabs: tabs, pageWidth: pageWidth))
-                .onAppear { viewportWidth = pageWidth }
-                .onChange(of: geo.size.width) { _, newWidth in
-                    if newWidth > 0 { viewportWidth = newWidth }
+                    .badge(tab == .downloads ? pendingDownloadsCount : 0)
                 }
             }
+            .tabViewBottomAccessory {
+                if hasCurrentTrack {
+                    MiniPlayerBar(isSystemAccessory: true)
+                }
+            }
+            .environment(\.bottomScrollClearance, 0)
 
             if let toast = container.toastMessage {
                 toastPill(toast)
                     .padding(.bottom, hasCurrentTrack ? 124 : 74)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .zIndex(100)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func tabDestinationWithTransition(for tab: AppTabID, pageWidth: CGFloat) -> some View {
-        ZStack {
-            if let outgoingSnapshot, container.selectedTab == tab {
-                SnapshotContainerView(snapshot: outgoingSnapshot)
-                    .offset(x: outgoingSnapshotOffset)
-                    .allowsHitTesting(false)
-                    .ignoresSafeArea()
-            }
-
-            if let previewTab = swipePreviewTab, container.selectedTab == tab, previewTab != tab {
-                adjacentPreviewView(for: previewTab)
-                    .offset(x: tabSwipeOffsetX + swipePreviewDirection * pageWidth)
-                    .allowsHitTesting(false)
-            }
-
-            tabDestination(for: tab)
-                .background(TabHostAnchorInstaller(tab: tab, cache: transitionCache))
-                .offset(x: tabContentOffset(for: tab))
-        }
-    }
-
-    @ViewBuilder
-    private func adjacentPreviewView(for tab: AppTabID) -> some View {
-        if let snapshot = transitionCache.snapshots[tab] {
-            SnapshotContainerView(snapshot: snapshot)
-                .ignoresSafeArea()
-        } else {
-            tabView(for: tab, path: .constant(tabPaths[tab] ?? NavigationPath()))
-        }
-    }
-
-    private func animatedTabSelection(tabs: [AppTabID], pageWidth: CGFloat) -> Binding<AppTabID> {
-        Binding(
-            get: { container.selectedTab },
-            set: { newTab in
-                switchToTab(newTab, in: tabs, pageWidth: pageWidth)
-            }
-        )
-    }
-
-    private func tabContentOffset(for tab: AppTabID) -> CGFloat {
-        (tabSlideOffsets[tab] ?? 0) + (container.selectedTab == tab ? tabSwipeOffsetX : 0)
-    }
-
-    private func switchToTab(
-        _ newTab: AppTabID,
-        in tabs: [AppTabID],
-        pageWidth: CGFloat,
-        incomingStartOffset: CGFloat? = nil,
-        outgoingStartOffset: CGFloat = 0,
-        preCapturedOutgoing: UIView? = nil
-    ) {
-        let oldTab = container.selectedTab
-        guard newTab != oldTab else { return }
-
-        let oldIdx = tabs.firstIndex(of: oldTab) ?? 0
-        let newIdx = tabs.firstIndex(of: newTab) ?? 0
-        let direction: CGFloat = newIdx > oldIdx ? 1 : -1
-        let startX = incomingStartOffset ?? (direction * pageWidth)
-
-        visitedTabs.insert(newTab)
-        lastAnimatedTab = newTab
-
-        if #available(iOS 26.0, *) {
-            transitionID += 1
-            let activeID = transitionID
-
-            let outSnap = preCapturedOutgoing ?? transitionCache.captureOutgoingAndCache(
-                for: oldTab,
-                canCaptureLiveHost: outgoingSnapshot == nil && abs(tabContentOffset(for: oldTab)) < 0.5
-            )
-            outgoingSnapshot = outSnap
-            outgoingSnapshotOffset = outgoingStartOffset
-            swipePreviewTab = nil
-            tabSlideOffsets[newTab] = startX
-            tabSwipeOffsetX = 0
-            container.selectedTab = newTab
-
-            DispatchQueue.main.async {
-                withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-                    outgoingSnapshotOffset = -direction * pageWidth
-                    tabSlideOffsets[newTab] = 0
-                }
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.40) {
-                if transitionID == activeID {
-                    outgoingSnapshot = nil
-                    outgoingSnapshotOffset = 0
-                }
-            }
-        } else {
-            tabSwipeOffsetX = 0
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-                container.selectedTab = newTab
             }
         }
     }
@@ -427,10 +322,6 @@ struct RootTabView: View {
                 .animation(isSwipingTabs ? nil : .spring(response: 0.34, dampingFraction: 0.88), value: container.selectedTab)
                 .animation(isSwipingTabs ? nil : .spring(response: 0.34, dampingFraction: 0.88), value: tabSwipeOffsetX)
                 .background(tabSwipeInstaller(tabs: tabs, pageWidth: pageWidth))
-                .onAppear { viewportWidth = pageWidth }
-                .onChange(of: geo.size.width) { _, newWidth in
-                    if newWidth > 0 { viewportWidth = newWidth }
-                }
             }
             .clipped()
             .environment(\.bottomScrollClearance, legacyBottomScrollClearance)
@@ -462,7 +353,7 @@ struct RootTabView: View {
     private func selectTab(_ tab: AppTabID, in tabs: [AppTabID]) {
         if container.selectedTab == tab {
             if activePathCount > 0 {
-                tabPaths[tab] = NavigationPath()
+                navRouter.tabPaths[tab] = NavigationPath()
             }
             return
         }
@@ -616,77 +507,41 @@ struct RootTabView: View {
             hasCurrentTrack: hasCurrentTrack,
             container: container,
             onChanged: { dx in
-                let currentTab = container.selectedTab
-                if !isSwipingTabs {
-                    transitionID += 1
-                    outgoingSnapshot = nil
-                    outgoingSnapshotOffset = 0
-                    tabSlideOffsets[currentTab] = 0
-                    transitionCache.prepareForDrag(tab: currentTab)
-                    isSwipingTabs = true
-                }
-
-                let currentIdx = tabs.firstIndex(of: currentTab) ?? 0
+                isSwipingTabs = true
+                let currentIdx = tabs.firstIndex(of: container.selectedTab) ?? 0
                 let pushingLeft = (currentIdx == 0 && dx > 0)
                 let pushingRight = (currentIdx >= tabs.count - 1 && dx < 0)
-                let step = dx < 0 ? 1 : -1
-                let targetIdx = currentIdx + step
-
-                if abs(dx) > 0.5, tabs.indices.contains(targetIdx) {
-                    swipePreviewTab = tabs[targetIdx]
-                    swipePreviewDirection = CGFloat(step)
-                } else {
-                    swipePreviewTab = nil
-                }
-
                 tabSwipeOffsetX = (pushingLeft || pushingRight)
                     ? dx * 0.18
                     : max(min(dx, pageWidth), -pageWidth)
             },
             onEnded: { dx, vx in
                 isSwipingTabs = false
-                let currentTab = container.selectedTab
-                let currentIdx = tabs.firstIndex(of: currentTab) ?? 0
+                let currentIdx = tabs.firstIndex(of: container.selectedTab) ?? 0
                 let shouldAdvance = abs(dx) > 55 || abs(vx) > 320
                 let step = dx < 0 ? 1 : -1
                 let targetIdx = currentIdx + step
-                let currentOffset = tabSwipeOffsetX
 
                 if shouldAdvance && tabs.indices.contains(targetIdx) {
                     let targetTab = tabs[targetIdx]
-                    let incomingStart = CGFloat(step) * pageWidth + currentOffset
-                    let preCaptured = transitionCache.consumeDragSnapshot(fallbackFor: currentTab)
-                    switchToTab(
-                        targetTab,
-                        in: tabs,
-                        pageWidth: pageWidth,
-                        incomingStartOffset: incomingStart,
-                        outgoingStartOffset: currentOffset,
-                        preCapturedOutgoing: preCaptured
-                    )
+                    visitedTabs.insert(targetTab)
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                        tabSwipeOffsetX = 0
+                        container.selectedTab = targetTab
+                    }
                 } else {
-                    snapBackTabSwipe()
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                        tabSwipeOffsetX = 0
+                    }
                 }
             },
             onCancelled: {
                 isSwipingTabs = false
-                snapBackTabSwipe()
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                    tabSwipeOffsetX = 0
+                }
             }
         )
-    }
-
-    private func snapBackTabSwipe() {
-        transitionCache.clearDragSnapshot()
-        transitionID += 1
-        let activeID = transitionID
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-            tabSwipeOffsetX = 0
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            if transitionID == activeID && !isSwipingTabs {
-                swipePreviewTab = nil
-            }
-        }
     }
 }
 
@@ -917,147 +772,537 @@ private struct TabSwipeGestureInstaller: UIViewRepresentable {
     }
 }
 
-@MainActor
-private final class TabTransitionCache: ObservableObject {
-    private final class WeakViewBox {
-        weak var view: UIView?
-        init(_ view: UIView? = nil) { self.view = view }
-    }
+// MARK: - Native UIKit UIScrollView Horizontal Tab Pager (iOS 26+ Live 60 FPS Paging)
 
-    private var hostViews: [AppTabID: WeakViewBox] = [:]
-    var snapshots: [AppTabID: UIView] = [:]
-    private var cachedDragSnapshot: UIView?
+private struct TabPagerDependencies {
+    let container: AppContainer
+    let player: AudioPlayerManager
+    let downloads: DownloadManager
+    let effects: AudioEffectsEngine
+    let theme: ThemeManager
+    let navRouter: AppNavigationRouter
+    let searchSession: SearchSessionState
+}
 
-    func registerHostView(_ view: UIView, for tab: AppTabID) {
-        if hostViews[tab]?.view === view { return }
-        hostViews[tab] = WeakViewBox(view)
-    }
+private struct TabPageRootWrapper: View {
+    let tab: AppTabID
+    let searchSession: SearchSessionState
+    @ObservedObject var theme: ThemeManager
+    @EnvironmentObject private var navRouter: AppNavigationRouter
 
-    func prepareForDrag(tab: AppTabID) {
-        guard let hostView = hostViews[tab]?.view, hostView.window != nil else {
-            cachedDragSnapshot = snapshots[tab]?.snapshotView(afterScreenUpdates: false)
-            return
-        }
-        cachedDragSnapshot = hostView.snapshotView(afterScreenUpdates: false)
-        if let cachedCopy = hostView.snapshotView(afterScreenUpdates: false) {
-            snapshots[tab] = cachedCopy
-        }
-    }
+    var body: some View {
+        let pathBinding = Binding<NavigationPath>(
+            get: { navRouter.tabPaths[tab] ?? NavigationPath() },
+            set: { navRouter.tabPaths[tab] = $0 }
+        )
 
-    func consumeDragSnapshot(fallbackFor tab: AppTabID) -> UIView? {
-        if let dragSnap = cachedDragSnapshot {
-            cachedDragSnapshot = nil
-            return dragSnap
-        }
-        return bestSnapshot(for: tab)
-    }
-
-    func clearDragSnapshot() {
-        cachedDragSnapshot = nil
-    }
-
-    func captureOutgoingAndCache(for tab: AppTabID, canCaptureLiveHost: Bool) -> UIView? {
-        if canCaptureLiveHost,
-           let hostView = hostViews[tab]?.view,
-           hostView.window != nil,
-           let fresh = hostView.snapshotView(afterScreenUpdates: false) {
-            if let cachedCopy = hostView.snapshotView(afterScreenUpdates: false) {
-                snapshots[tab] = cachedCopy
+        Group {
+            switch tab {
+            case .listen:
+                HomeView(path: pathBinding)
+            case .library:
+                LibraryView(path: pathBinding)
+            case .search:
+                SearchView(path: pathBinding, session: searchSession)
+            case .downloads:
+                DownloadsView(path: pathBinding)
+            case .settings:
+                SettingsView(path: pathBinding)
             }
-            return fresh
         }
-        return snapshots[tab]?.snapshotView(afterScreenUpdates: false) ?? snapshots[tab]
-    }
-
-    func bestSnapshot(for tab: AppTabID) -> UIView? {
-        captureOutgoingAndCache(for: tab, canCaptureLiveHost: true)
+        .environment(\.bottomScrollClearance, 0)
+        .preferredColorScheme(theme.isLightBackground ? .light : .dark)
+        .tint(theme.accentColor)
+        .fontDesign(theme.config.fontDesign.swiftUIDesign)
     }
 }
 
-private struct TabHostAnchorInstaller: UIViewRepresentable {
-    let tab: AppTabID
-    let cache: TabTransitionCache
+private final class TabPagingScrollView: UIScrollView {
+    var isSwipeEnabled: Bool = true
+    var hasCurrentTrack: Bool = false
+    var suppressSwipeUntil: Date = .distantPast
 
-    func makeUIView(context: Context) -> AnchorView {
-        let view = AnchorView()
-        view.isUserInteractionEnabled = false
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === panGestureRecognizer else {
+            return super.gestureRecognizerShouldBegin(gestureRecognizer)
+        }
+        guard isSwipeEnabled, Date() >= suppressSwipeUntil else {
+            return false
+        }
+
+        let location = panGestureRecognizer.location(in: self)
+        let screenX = location.x - bounds.origin.x
+        let screenY = location.y - bounds.origin.y
+
+        guard screenX >= 24 else { return false }
+
+        let bottomExclusion: CGFloat = (hasCurrentTrack ? 150 : 88) + safeAreaInsets.bottom
+        guard screenY < bounds.height - bottomExclusion else {
+            return false
+        }
+
+        let velocity = panGestureRecognizer.velocity(in: self)
+        guard abs(velocity.x) > abs(velocity.y) * 1.4, abs(velocity.x) > 15 else {
+            return false
+        }
+
+        if let hitView = hitTest(location, with: nil) {
+            var current: UIView? = hitView
+            while let view = current {
+                if view === self { break }
+                if view is UISlider || view is UITextField || view is UITextView || view is UISwitch {
+                    return false
+                }
+                let typeName = String(describing: type(of: view))
+                if typeName.contains("SwipeAction") {
+                    return false
+                }
+                if let innerScroll = view as? UIScrollView, innerScroll.isScrollEnabled {
+                    let isHorizontal = innerScroll.contentSize.width > innerScroll.bounds.width + 1
+                        || (innerScroll.alwaysBounceHorizontal && !innerScroll.alwaysBounceVertical)
+                    if isHorizontal {
+                        return false
+                    }
+                    if Self.hasOpenSwipeAction(in: innerScroll, depth: 0) {
+                        return false
+                    }
+                }
+                current = view.superview
+            }
+        }
+
+        return true
+    }
+
+    private static func hasOpenSwipeAction(in view: UIView, depth: Int) -> Bool {
+        guard depth <= 4 else { return false }
+        for subview in view.subviews {
+            guard !subview.isHidden, subview.alpha > 0.01, subview.bounds.width > 1 else { continue }
+            let typeName = String(describing: type(of: subview))
+            if typeName.contains("SwipeAction") {
+                return true
+            }
+            if hasOpenSwipeAction(in: subview, depth: depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+@MainActor
+private final class TabPagerViewController: UIViewController {
+    let scrollView = TabPagingScrollView()
+
+    var tabs: [AppTabID] = [] {
+        didSet {
+            if tabs != oldValue {
+                needsLayoutSync = true
+                view.setNeedsLayout()
+            }
+        }
+    }
+
+    var pageControllers: [AppTabID: UIHostingController<AnyView>] = [:]
+    var currentSelectedTab: AppTabID = .listen
+    var targetSafeArea: UIEdgeInsets = .zero
+    var onLayoutCompleted: (() -> Void)?
+
+    private var lastLayoutSize: CGSize = .zero
+    private var needsLayoutSync = true
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+        view.clipsToBounds = true
+
+        scrollView.isPagingEnabled = true
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.bounces = true
+        scrollView.alwaysBounceHorizontal = true
+        scrollView.alwaysBounceVertical = false
+        scrollView.isDirectionalLockEnabled = true
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.delaysContentTouches = false
+        scrollView.canCancelContentTouches = true
+        scrollView.backgroundColor = .clear
+        scrollView.frame = view.bounds
+        scrollView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(scrollView)
+    }
+
+    func updateTargetSafeArea(_ insets: UIEdgeInsets) {
+        targetSafeArea = insets
+        syncSafeAreaIfNeeded()
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        syncSafeAreaIfNeeded()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        syncSafeAreaIfNeeded()
+
+        let size = view.bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+
+        if scrollView.frame != view.bounds {
+            scrollView.frame = view.bounds
+        }
+
+        let sizeChanged = abs(size.width - lastLayoutSize.width) > 0.5
+            || abs(size.height - lastLayoutSize.height) > 0.5
+
+        if sizeChanged || needsLayoutSync {
+            lastLayoutSize = size
+            needsLayoutSync = false
+            layoutPages(in: size, snapToCurrent: true)
+            onLayoutCompleted?()
+        } else {
+            layoutPages(in: size, snapToCurrent: false)
+        }
+    }
+
+    func layoutPages(in size: CGSize, snapToCurrent: Bool) {
+        let width = size.width
+        let height = size.height
+        let expectedContentWidth = width * CGFloat(max(tabs.count, 1))
+        if abs(scrollView.contentSize.width - expectedContentWidth) > 0.5
+            || abs(scrollView.contentSize.height - height) > 0.5 {
+            scrollView.contentSize = CGSize(width: expectedContentWidth, height: height)
+        }
+
+        for (index, tab) in tabs.enumerated() {
+            guard let hc = pageControllers[tab] else { continue }
+            let expectedFrame = CGRect(x: CGFloat(index) * width, y: 0, width: width, height: height)
+            if hc.view.superview !== scrollView {
+                scrollView.addSubview(hc.view)
+            }
+            if hc.view.frame != expectedFrame {
+                hc.view.frame = expectedFrame
+            }
+        }
+
+        if snapToCurrent, let idx = tabs.firstIndex(of: currentSelectedTab) {
+            let targetX = CGFloat(idx) * width
+            if abs(scrollView.contentOffset.x - targetX) > 1 {
+                scrollView.setContentOffset(CGPoint(x: targetX, y: 0), animated: false)
+            }
+        }
+    }
+
+    private func syncSafeAreaIfNeeded() {
+        guard isViewLoaded else { return }
+        let current = view.safeAreaInsets
+        let baseTop = max(0, current.top - additionalSafeAreaInsets.top)
+        let baseBottom = max(0, current.bottom - additionalSafeAreaInsets.bottom)
+        let desiredExtraTop = max(0, targetSafeArea.top - baseTop)
+        let desiredExtraBottom = max(0, targetSafeArea.bottom - baseBottom)
+
+        if abs(additionalSafeAreaInsets.top - desiredExtraTop) > 0.5
+            || abs(additionalSafeAreaInsets.bottom - desiredExtraBottom) > 0.5 {
+            additionalSafeAreaInsets = UIEdgeInsets(
+                top: desiredExtraTop,
+                left: 0,
+                bottom: desiredExtraBottom,
+                right: 0
+            )
+        }
+    }
+}
+
+@MainActor
+private final class TabPagerCoordinator: NSObject, ObservableObject, UIScrollViewDelegate {
+    let pagerVC = TabPagerViewController()
+
+    private var dependencies: TabPagerDependencies?
+    private var isProgrammaticScroll = false
+    private var isSyncingSelectionFromScroll = false
+    private var didScheduleWarmup = false
+
+    override init() {
+        super.init()
+        pagerVC.scrollView.delegate = self
+    }
+
+    func updateTargetSafeArea(_ edgeInsets: EdgeInsets) {
+        let uiInsets = UIEdgeInsets(
+            top: edgeInsets.top,
+            left: edgeInsets.leading,
+            bottom: edgeInsets.bottom,
+            right: edgeInsets.trailing
+        )
+        pagerVC.updateTargetSafeArea(uiInsets)
+    }
+
+    func attach(
+        tab: AppTabID,
+        to slotView: UIView,
+        hostVC: UIViewController,
+        tabs: [AppTabID],
+        canSwipeTabs: Bool,
+        hasCurrentTrack: Bool,
+        suppressSwipeUntil: Date,
+        dependencies: TabPagerDependencies
+    ) {
+        self.dependencies = dependencies
+        pagerVC.tabs = tabs
+        pagerVC.currentSelectedTab = dependencies.container.selectedTab
+        pagerVC.scrollView.isSwipeEnabled = canSwipeTabs
+        pagerVC.scrollView.hasCurrentTrack = hasCurrentTrack
+        pagerVC.scrollView.suppressSwipeUntil = suppressSwipeUntil
+
+        if let currentIdx = tabs.firstIndex(of: tab) {
+            ensureMounted(indices: [currentIdx - 1, currentIdx, currentIdx + 1], in: tabs, dependencies: dependencies)
+        }
+
+        if pagerVC.parent !== hostVC {
+            if pagerVC.parent != nil {
+                pagerVC.willMove(toParent: nil)
+                pagerVC.view.removeFromSuperview()
+                pagerVC.removeFromParent()
+            }
+            hostVC.addChild(pagerVC)
+            if pagerVC.view.frame != slotView.bounds {
+                pagerVC.view.frame = slotView.bounds
+            }
+            pagerVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            slotView.addSubview(pagerVC.view)
+            pagerVC.didMove(toParent: hostVC)
+        } else if pagerVC.view.superview !== slotView {
+            if pagerVC.view.frame != slotView.bounds {
+                pagerVC.view.frame = slotView.bounds
+            }
+            pagerVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            slotView.addSubview(pagerVC.view)
+        }
+
+        let size = slotView.bounds.size
+        if size.width > 0 && size.height > 0 {
+            pagerVC.layoutPages(in: size, snapToCurrent: false)
+        }
+
+        if !didScheduleWarmup {
+            didScheduleWarmup = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self, let deps = self.dependencies else { return }
+                let allIndices = Array(self.pagerVC.tabs.indices)
+                self.ensureMounted(indices: allIndices, in: self.pagerVC.tabs, dependencies: deps)
+                let currentSize = self.pagerVC.view.bounds.size
+                if currentSize.width > 0 && currentSize.height > 0 {
+                    self.pagerVC.layoutPages(in: currentSize, snapToCurrent: false)
+                }
+            }
+        }
+    }
+
+    func updateInteractionFlags(
+        tabs: [AppTabID],
+        canSwipeTabs: Bool,
+        hasCurrentTrack: Bool,
+        suppressSwipeUntil: Date
+    ) {
+        pagerVC.tabs = tabs
+        pagerVC.scrollView.isSwipeEnabled = canSwipeTabs
+        pagerVC.scrollView.hasCurrentTrack = hasCurrentTrack
+        pagerVC.scrollView.suppressSwipeUntil = suppressSwipeUntil
+    }
+
+    func syncSelectedTab(to newTab: AppTabID, animated: Bool) {
+        pagerVC.currentSelectedTab = newTab
+        guard !isSyncingSelectionFromScroll else { return }
+        guard let targetIdx = pagerVC.tabs.firstIndex(of: newTab) else { return }
+
+        let scrollView = pagerVC.scrollView
+        guard !scrollView.isDragging, !scrollView.isDecelerating else { return }
+
+        let width = scrollView.bounds.width
+        guard width > 0 else { return }
+
+        let targetX = CGFloat(targetIdx) * width
+        guard abs(scrollView.contentOffset.x - targetX) > 1 else { return }
+
+        if let deps = dependencies {
+            let currentIdx = max(0, min(pagerVC.tabs.count - 1, Int(round(scrollView.contentOffset.x / width))))
+            let low = min(currentIdx, targetIdx)
+            let high = max(currentIdx, targetIdx)
+            ensureMounted(indices: Array(low...high) + [targetIdx - 1, targetIdx + 1], in: pagerVC.tabs, dependencies: deps)
+            let size = pagerVC.view.bounds.size
+            if size.width > 0 && size.height > 0 {
+                pagerVC.layoutPages(in: size, snapToCurrent: false)
+            }
+        }
+
+        isProgrammaticScroll = animated
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let sv = self.pagerVC.scrollView
+            let w = sv.bounds.width
+            guard w > 0 else { return }
+            let tx = CGFloat(targetIdx) * w
+            if abs(sv.contentOffset.x - tx) > 1 {
+                sv.setContentOffset(CGPoint(x: tx, y: 0), animated: animated)
+                if !animated {
+                    self.isProgrammaticScroll = false
+                }
+            } else {
+                self.isProgrammaticScroll = false
+            }
+        }
+    }
+
+    private func ensureMounted(indices: [Int], in tabs: [AppTabID], dependencies: TabPagerDependencies) {
+        for index in indices where tabs.indices.contains(index) {
+            let tab = tabs[index]
+            if pagerVC.pageControllers[tab] != nil { continue }
+
+            let wrapper = TabPageRootWrapper(
+                tab: tab,
+                searchSession: dependencies.searchSession,
+                theme: dependencies.theme
+            )
+            let root = AnyView(
+                wrapper
+                    .environmentObject(dependencies.container)
+                    .environmentObject(dependencies.player)
+                    .environmentObject(dependencies.player.progressStore)
+                    .environmentObject(dependencies.downloads)
+                    .environmentObject(dependencies.downloads.progressStore)
+                    .environmentObject(dependencies.container.network)
+                    .environmentObject(dependencies.effects)
+                    .environmentObject(dependencies.theme)
+                    .environmentObject(dependencies.navRouter)
+            )
+            let hc = UIHostingController(rootView: root)
+            hc.view.backgroundColor = .clear
+            pagerVC.addChild(hc)
+            pagerVC.scrollView.addSubview(hc.view)
+            hc.didMove(toParent: pagerVC)
+            pagerVC.pageControllers[tab] = hc
+        }
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        isProgrammaticScroll = false
+        guard let deps = dependencies else { return }
+        let width = max(scrollView.bounds.width, 1)
+        let idx = max(0, min(pagerVC.tabs.count - 1, Int(round(scrollView.contentOffset.x / width))))
+        ensureMounted(indices: [idx - 1, idx, idx + 1], in: pagerVC.tabs, dependencies: deps)
+        let size = pagerVC.view.bounds.size
+        if size.width > 0 && size.height > 0 {
+            pagerVC.layoutPages(in: size, snapToCurrent: false)
+        }
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate && !isProgrammaticScroll {
+            commitSettledPage(scrollView)
+        }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        if !isProgrammaticScroll {
+            commitSettledPage(scrollView)
+        }
+    }
+
+    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        isProgrammaticScroll = false
+    }
+
+    private func commitSettledPage(_ scrollView: UIScrollView) {
+        let width = scrollView.bounds.width
+        guard width > 0, !pagerVC.tabs.isEmpty else { return }
+        let pageIdx = max(0, min(pagerVC.tabs.count - 1, Int(round(scrollView.contentOffset.x / width))))
+        let targetTab = pagerVC.tabs[pageIdx]
+        guard let deps = dependencies else { return }
+
+        ensureMounted(indices: [pageIdx - 1, pageIdx, pageIdx + 1], in: pagerVC.tabs, dependencies: deps)
+        pagerVC.currentSelectedTab = targetTab
+
+        if deps.container.selectedTab != targetTab {
+            isSyncingSelectionFromScroll = true
+            deps.container.selectedTab = targetTab
+            DispatchQueue.main.async {
+                self.isSyncingSelectionFromScroll = false
+            }
+        }
+    }
+}
+
+private struct TabPagerSlotView: UIViewRepresentable {
+    let tab: AppTabID
+    let isSelectedTab: Bool
+    let tabs: [AppTabID]
+    let canSwipeTabs: Bool
+    let hasCurrentTrack: Bool
+    let suppressSwipeUntil: Date
+    let dependencies: TabPagerDependencies
+    let coordinator: TabPagerCoordinator
+
+    func makeUIView(context: Context) -> SlotUIView {
+        let view = SlotUIView()
         view.backgroundColor = .clear
         view.isOpaque = false
-        view.onResolve = { hostView in
-            cache.registerHostView(hostView, for: tab)
-        }
+        syncState(view)
         return view
     }
 
-    func updateUIView(_ uiView: AnchorView, context: Context) {
-        uiView.onResolve = { hostView in
-            cache.registerHostView(hostView, for: tab)
+    func updateUIView(_ uiView: SlotUIView, context: Context) {
+        syncState(uiView)
+        if isSelectedTab {
+            uiView.attachIfReady()
         }
-        uiView.resolveIfNeeded()
     }
 
-    final class AnchorView: UIView {
-        var onResolve: ((UIView) -> Void)?
-        private weak var lastReported: UIView?
+    private func syncState(_ view: SlotUIView) {
+        view.onAttachNeeded = { [weak view] hostVC in
+            guard let view, isSelectedTab else { return }
+            coordinator.attach(
+                tab: tab,
+                to: view,
+                hostVC: hostVC,
+                tabs: tabs,
+                canSwipeTabs: canSwipeTabs,
+                hasCurrentTrack: hasCurrentTrack,
+                suppressSwipeUntil: suppressSwipeUntil,
+                dependencies: dependencies
+            )
+            coordinator.updateInteractionFlags(
+                tabs: tabs,
+                canSwipeTabs: canSwipeTabs,
+                hasCurrentTrack: hasCurrentTrack,
+                suppressSwipeUntil: suppressSwipeUntil
+            )
+        }
+    }
+
+    final class SlotUIView: UIView {
+        var onAttachNeeded: ((UIViewController) -> Void)?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            resolveIfNeeded()
+            attachIfReady()
         }
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            resolveIfNeeded()
+            attachIfReady()
         }
 
-        func resolveIfNeeded() {
+        func attachIfReady() {
             guard window != nil else { return }
             var responder: UIResponder? = self
             while let next = responder?.next {
                 if let vc = next as? UIViewController, !(vc is UITabBarController) {
-                    if let hostView = vc.view, hostView !== lastReported {
-                        lastReported = hostView
-                        let callback = onResolve
-                        DispatchQueue.main.async {
-                            callback?(hostView)
-                        }
-                    }
+                    onAttachNeeded?(vc)
                     return
                 }
                 responder = next
             }
         }
-    }
-}
-
-private struct SnapshotContainerView: UIViewRepresentable {
-    let snapshot: UIView
-
-    func makeUIView(context: Context) -> UIView {
-        let container = UIView()
-        container.backgroundColor = .clear
-        container.isOpaque = false
-        container.isUserInteractionEnabled = false
-        container.clipsToBounds = false
-        attach(snapshot, to: container)
-        return container
-    }
-
-    func updateUIView(_ uiView: UIView, context: Context) {
-        if snapshot.superview !== uiView {
-            uiView.subviews.forEach { $0.removeFromSuperview() }
-            attach(snapshot, to: uiView)
-        }
-    }
-
-    private func attach(_ snap: UIView, to container: UIView) {
-        snap.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(snap)
-        NSLayoutConstraint.activate([
-            snap.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            snap.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            snap.topAnchor.constraint(equalTo: container.topAnchor),
-            snap.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-        ])
     }
 }
