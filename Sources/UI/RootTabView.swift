@@ -117,7 +117,6 @@ final class SearchSessionState: ObservableObject {
 // MARK: - Root Tab View
 
 struct RootTabView: View {
-    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadManager
@@ -127,18 +126,9 @@ struct RootTabView: View {
     @Namespace private var tabPillNamespace
     @StateObject private var searchSession = SearchSessionState()
     @StateObject private var navRouter = AppNavigationRouter()
-    @StateObject private var screenCache = TabScreenImageCache()
     @State private var visitedTabs: Set<AppTabID> = [.listen]
     @State private var tabSwipeOffsetX: CGFloat = 0
     @State private var isSwipingTabs: Bool = false
-    @State private var tabSlideOffsets: [AppTabID: CGFloat] = [:]
-    @State private var lastAnimatedTab: AppTabID = .listen
-    @State private var viewportWidth: CGFloat = UIScreen.main.bounds.width
-    @State private var outgoingImage: UIImage?
-    @State private var outgoingImageOffset: CGFloat = 0
-    @State private var swipePreviewTab: AppTabID?
-    @State private var swipePreviewDirection: CGFloat = 0
-    @State private var transitionID: Int = 0
 
     private var pendingDownloadsCount: Int {
         container.pendingDownloadsCount
@@ -189,37 +179,10 @@ struct RootTabView: View {
         .environmentObject(navRouter)
         .onAppear {
             visitedTabs.insert(container.selectedTab)
-            lastAnimatedTab = container.selectedTab
         }
-        .onChange(of: scenePhase) { _, newPhase in
-            if newPhase != .active {
-                forceResetSwipeOffsets()
-            }
-        }
-        .onChange(of: canSwipeTabs) { _, allowed in
-            if !allowed && (isSwipingTabs || tabSwipeOffsetX != 0) {
-                forceResetSwipeOffsets()
-            }
-        }
-        .onChange(of: container.selectedTab) { oldTab, newTab in
+        .onChange(of: container.selectedTab) { _, newTab in
             visitedTabs.insert(newTab)
             theme.triggerHaptic(.light)
-            if #available(iOS 26.0, *), lastAnimatedTab != newTab {
-                let tabs = theme.visibleTabs
-                let oldIdx = tabs.firstIndex(of: oldTab) ?? 0
-                let newIdx = tabs.firstIndex(of: newTab) ?? 0
-                let direction: CGFloat = newIdx > oldIdx ? 1 : -1
-                let pageW = max(viewportWidth, 320)
-                lastAnimatedTab = newTab
-                runSlideTransition(from: oldTab, to: newTab, direction: direction, pageWidth: pageW)
-            } else {
-                lastAnimatedTab = newTab
-            }
-            if tabSwipeOffsetX != 0 || isSwipingTabs {
-                isSwipingTabs = false
-                tabSwipeOffsetX = 0
-                swipePreviewTab = nil
-            }
         }
         .onChange(of: navRouter.pendingArtistRoute) { _, targetGroup in
             guard let targetGroup else { return }
@@ -262,29 +225,21 @@ struct RootTabView: View {
         ZStack(alignment: .bottom) {
             theme.backgroundColor.ignoresSafeArea()
 
-            GeometryReader { geo in
-                let pageWidth = max(geo.size.width, 320)
-
-                TabView(selection: animatedTabSelection(tabs: tabs, pageWidth: pageWidth)) {
-                    ForEach(tabs) { tab in
-                        Tab(tab.rawValue, systemImage: tab.systemImage, value: tab) {
-                            tabDestinationWithSlide(for: tab, pageWidth: pageWidth)
-                        }
-                        .badge(tab == .downloads ? pendingDownloadsCount : 0)
+            TabView(selection: $container.selectedTab) {
+                ForEach(tabs) { tab in
+                    Tab(tab.rawValue, systemImage: tab.systemImage, value: tab) {
+                        tabDestination(for: tab)
                     }
-                }
-                .tabViewBottomAccessory {
-                    if hasCurrentTrack {
-                        MiniPlayerBar(isSystemAccessory: true)
-                    }
-                }
-                .environment(\.bottomScrollClearance, 0)
-                .background(tabSwipeInstaller(tabs: tabs, pageWidth: pageWidth))
-                .onAppear { viewportWidth = pageWidth }
-                .onChange(of: geo.size.width) { _, newWidth in
-                    if newWidth > 0 { viewportWidth = newWidth }
+                    .badge(tab == .downloads ? pendingDownloadsCount : 0)
                 }
             }
+            .tabViewBottomAccessory {
+                if hasCurrentTrack {
+                    MiniPlayerBar(isSystemAccessory: true)
+                }
+            }
+            .environment(\.bottomScrollClearance, 0)
+            .background(nativeTabSwipeInstaller(tabs: tabs))
 
             if let toast = container.toastMessage {
                 toastPill(toast)
@@ -292,158 +247,6 @@ struct RootTabView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .zIndex(100)
             }
-        }
-    }
-
-    @ViewBuilder
-    private func tabDestinationWithSlide(for tab: AppTabID, pageWidth: CGFloat) -> some View {
-        ZStack {
-            Color.clear
-                .overlay {
-                    if let outgoingImage, container.selectedTab == tab {
-                        Image(uiImage: outgoingImage)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: pageWidth)
-                            .ignoresSafeArea()
-                            .offset(x: outgoingImageOffset)
-                    }
-
-                    if let previewTab = swipePreviewTab, container.selectedTab == tab, previewTab != tab {
-                        adjacentPreviewView(for: previewTab)
-                            .frame(width: pageWidth)
-                            .offset(x: tabSwipeOffsetX + swipePreviewDirection * pageWidth)
-                    }
-                }
-                .allowsHitTesting(false)
-
-            tabDestination(for: tab)
-                .background(TabHostAnchorInstaller(tab: tab, cache: screenCache))
-                .offset(x: tabContentOffset(for: tab))
-        }
-    }
-
-    @ViewBuilder
-    private func adjacentPreviewView(for tab: AppTabID) -> some View {
-        if let cached = screenCache.images[tab] {
-            Image(uiImage: cached)
-                .resizable()
-                .scaledToFill()
-                .ignoresSafeArea()
-        } else {
-            ZStack(alignment: .topLeading) {
-                AppAmbientBackdrop(intensity: 1.0)
-                HStack(spacing: 10) {
-                    Image(systemName: tab.systemImage)
-                        .font(.system(size: 24, weight: .semibold))
-                        .foregroundStyle(theme.accentColor)
-                    Text(tab.rawValue)
-                        .font(.system(size: 32, weight: .bold))
-                        .foregroundStyle(LplayPalette.primaryText)
-                }
-                .padding(.top, 64)
-                .padding(.horizontal, 18)
-            }
-            .ignoresSafeArea()
-        }
-    }
-
-    private func animatedTabSelection(tabs: [AppTabID], pageWidth: CGFloat) -> Binding<AppTabID> {
-        Binding(
-            get: { container.selectedTab },
-            set: { newTab in
-                switchToTab(newTab, in: tabs, pageWidth: pageWidth)
-            }
-        )
-    }
-
-    private func tabContentOffset(for tab: AppTabID) -> CGFloat {
-        (tabSlideOffsets[tab] ?? 0) + (container.selectedTab == tab ? tabSwipeOffsetX : 0)
-    }
-
-    private func switchToTab(
-        _ newTab: AppTabID,
-        in tabs: [AppTabID],
-        pageWidth: CGFloat,
-        incomingStartOffset: CGFloat? = nil,
-        outgoingStartOffset: CGFloat = 0,
-        preCapturedOutgoing: UIImage? = nil
-    ) {
-        let oldTab = container.selectedTab
-        guard newTab != oldTab else { return }
-
-        let oldIdx = tabs.firstIndex(of: oldTab) ?? 0
-        let newIdx = tabs.firstIndex(of: newTab) ?? 0
-        let direction: CGFloat = newIdx > oldIdx ? 1 : -1
-
-        visitedTabs.insert(newTab)
-        lastAnimatedTab = newTab
-
-        if #available(iOS 26.0, *) {
-            runSlideTransition(
-                from: oldTab,
-                to: newTab,
-                direction: direction,
-                pageWidth: pageWidth,
-                incomingStartOffset: incomingStartOffset,
-                outgoingStartOffset: outgoingStartOffset,
-                preCapturedOutgoing: preCapturedOutgoing
-            )
-            tabSwipeOffsetX = 0
-            container.selectedTab = newTab
-        } else {
-            tabSwipeOffsetX = 0
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                container.selectedTab = newTab
-            }
-        }
-    }
-
-    private func runSlideTransition(
-        from oldTab: AppTabID,
-        to newTab: AppTabID,
-        direction: CGFloat,
-        pageWidth: CGFloat,
-        incomingStartOffset: CGFloat? = nil,
-        outgoingStartOffset: CGFloat = 0,
-        preCapturedOutgoing: UIImage? = nil
-    ) {
-        transitionID += 1
-        let activeID = transitionID
-        let outImg = preCapturedOutgoing ?? screenCache.captureOutgoing(
-            for: oldTab,
-            canCaptureLiveHost: outgoingImage == nil && abs(tabContentOffset(for: oldTab)) < 0.5
-        )
-        outgoingImage = outImg
-        outgoingImageOffset = outgoingStartOffset
-        swipePreviewTab = nil
-        tabSlideOffsets[newTab] = incomingStartOffset ?? (direction * pageWidth)
-
-        DispatchQueue.main.async {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                outgoingImageOffset = -direction * pageWidth
-                tabSlideOffsets[newTab] = 0
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) {
-            if transitionID == activeID {
-                outgoingImage = nil
-                outgoingImageOffset = 0
-                screenCache.refreshIfIdle(for: newTab)
-            }
-        }
-    }
-
-    private func forceResetSwipeOffsets() {
-        transitionID += 1
-        isSwipingTabs = false
-        tabSwipeOffsetX = 0
-        swipePreviewTab = nil
-        outgoingImage = nil
-        outgoingImageOffset = 0
-        screenCache.clearDragImage()
-        for tab in AppTabID.allCases {
-            tabSlideOffsets[tab] = 0
         }
     }
 
@@ -656,84 +459,67 @@ struct RootTabView: View {
         .padding(.horizontal, 12)
     }
 
+    private func nativeTabSwipeInstaller(tabs: [AppTabID]) -> some View {
+        TabSwipeGestureInstaller(
+            isEnabled: canSwipeTabs,
+            hasCurrentTrack: hasCurrentTrack,
+            container: container,
+            onChanged: { _ in },
+            onEnded: { dx, dy, _ in
+                guard abs(dx) > 55 && abs(dx) > abs(dy) * 1.8 else { return }
+                let currentIdx = tabs.firstIndex(of: container.selectedTab) ?? 0
+                let step = dx < 0 ? 1 : -1
+                let targetIdx = currentIdx + step
+                guard tabs.indices.contains(targetIdx) else { return }
+                let targetTab = tabs[targetIdx]
+                visitedTabs.insert(targetTab)
+                container.selectedTab = targetTab
+            },
+            onCancelled: {}
+        )
+    }
+
     private func tabSwipeInstaller(tabs: [AppTabID], pageWidth: CGFloat) -> some View {
         TabSwipeGestureInstaller(
             isEnabled: canSwipeTabs,
             hasCurrentTrack: hasCurrentTrack,
             container: container,
             onChanged: { dx in
-                let currentTab = container.selectedTab
-                if !isSwipingTabs {
-                    transitionID += 1
-                    outgoingImage = nil
-                    outgoingImageOffset = 0
-                    tabSlideOffsets[currentTab] = 0
-                    screenCache.prepareForDrag(tab: currentTab)
-                    isSwipingTabs = true
-                }
-
-                let currentIdx = tabs.firstIndex(of: currentTab) ?? 0
+                isSwipingTabs = true
+                let currentIdx = tabs.firstIndex(of: container.selectedTab) ?? 0
                 let pushingLeft = (currentIdx == 0 && dx > 0)
                 let pushingRight = (currentIdx >= tabs.count - 1 && dx < 0)
-                let step = dx < 0 ? 1 : -1
-                let targetIdx = currentIdx + step
-
-                if abs(dx) > 0.5, tabs.indices.contains(targetIdx) {
-                    swipePreviewTab = tabs[targetIdx]
-                    swipePreviewDirection = CGFloat(step)
-                } else {
-                    swipePreviewTab = nil
-                }
-
                 tabSwipeOffsetX = (pushingLeft || pushingRight)
                     ? dx * 0.18
                     : max(min(dx, pageWidth), -pageWidth)
             },
-            onEnded: { dx, vx in
+            onEnded: { dx, dy, vx in
                 isSwipingTabs = false
-                let currentTab = container.selectedTab
-                let currentIdx = tabs.firstIndex(of: currentTab) ?? 0
-                let effectiveDelta = dx + vx * 0.14
-                let shouldAdvance = abs(effectiveDelta) > 60
-                let step = effectiveDelta < 0 ? 1 : -1
+                let currentIdx = tabs.firstIndex(of: container.selectedTab) ?? 0
+                let shouldAdvance = (abs(dx) > 55 && abs(dx) > abs(dy) * 1.8) || (abs(vx) > 320 && abs(dx) > abs(dy) * 1.5)
+                let step = dx < 0 ? 1 : -1
                 let targetIdx = currentIdx + step
-                let currentOffset = tabSwipeOffsetX
 
                 if shouldAdvance && tabs.indices.contains(targetIdx) {
                     let targetTab = tabs[targetIdx]
-                    let incomingStart = CGFloat(step) * pageWidth + currentOffset
-                    let preCaptured = screenCache.consumeDragImage(fallbackFor: currentTab)
-                    switchToTab(
-                        targetTab,
-                        in: tabs,
-                        pageWidth: pageWidth,
-                        incomingStartOffset: incomingStart,
-                        outgoingStartOffset: currentOffset,
-                        preCapturedOutgoing: preCaptured
-                    )
+                    visitedTabs.insert(targetTab)
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        tabSwipeOffsetX = 0
+                        container.selectedTab = targetTab
+                    }
                 } else {
-                    snapBackTabSwipe()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        tabSwipeOffsetX = 0
+                    }
                 }
             },
             onCancelled: {
                 isSwipingTabs = false
-                snapBackTabSwipe()
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    tabSwipeOffsetX = 0
+                }
             }
         )
-    }
-
-    private func snapBackTabSwipe() {
-        screenCache.clearDragImage()
-        transitionID += 1
-        let activeID = transitionID
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-            tabSwipeOffsetX = 0
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
-            if transitionID == activeID && !isSwipingTabs {
-                swipePreviewTab = nil
-            }
-        }
     }
 }
 
@@ -744,7 +530,7 @@ private struct TabSwipeGestureInstaller: UIViewRepresentable {
     let hasCurrentTrack: Bool
     let container: AppContainer
     let onChanged: (CGFloat) -> Void
-    let onEnded: (CGFloat, CGFloat) -> Void
+    let onEnded: (CGFloat, CGFloat, CGFloat) -> Void
     let onCancelled: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -842,7 +628,7 @@ private struct TabSwipeGestureInstaller: UIViewRepresentable {
         var hasCurrentTrack: Bool
         var container: AppContainer
         var onChanged: (CGFloat) -> Void
-        var onEnded: (CGFloat, CGFloat) -> Void
+        var onEnded: (CGFloat, CGFloat, CGFloat) -> Void
         var onCancelled: () -> Void
         weak var anchorView: UIView?
 
@@ -860,7 +646,7 @@ private struct TabSwipeGestureInstaller: UIViewRepresentable {
             hasCurrentTrack: Bool,
             container: AppContainer,
             onChanged: @escaping (CGFloat) -> Void,
-            onEnded: @escaping (CGFloat, CGFloat) -> Void,
+            onEnded: @escaping (CGFloat, CGFloat, CGFloat) -> Void,
             onCancelled: @escaping () -> Void
         ) {
             self.isEnabled = isEnabled
@@ -881,7 +667,7 @@ private struct TabSwipeGestureInstaller: UIViewRepresentable {
             case .began, .changed:
                 onChanged(translation.x)
             case .ended:
-                onEnded(translation.x, velocity.x)
+                onEnded(translation.x, translation.y, velocity.x)
             case .cancelled, .failed:
                 onCancelled()
             default:
@@ -907,7 +693,7 @@ private struct TabSwipeGestureInstaller: UIViewRepresentable {
             }
 
             let velocity = pan.velocity(in: hostView)
-            guard abs(velocity.x) > abs(velocity.y) * 1.6, abs(velocity.x) > 15 else {
+            guard abs(velocity.x) > abs(velocity.y) * 1.8, abs(velocity.x) > 15 else {
                 return false
             }
 
@@ -974,130 +760,6 @@ private struct TabSwipeGestureInstaller: UIViewRepresentable {
                 }
             }
             return false
-        }
-    }
-}
-
-// MARK: - Concrete UIImage Cache for Side-by-Side Tab Transitions
-
-@MainActor
-private final class TabScreenImageCache: ObservableObject {
-    private final class WeakViewBox {
-        weak var view: UIView?
-        init(_ view: UIView? = nil) { self.view = view }
-    }
-
-    private var hostViews: [AppTabID: WeakViewBox] = [:]
-    var images: [AppTabID: UIImage] = [:]
-    private var dragImage: UIImage?
-
-    func registerHostView(_ view: UIView, for tab: AppTabID) {
-        if hostViews[tab]?.view === view { return }
-        hostViews[tab] = WeakViewBox(view)
-    }
-
-    func prepareForDrag(tab: AppTabID) {
-        dragImage = captureImage(from: tab) ?? images[tab]
-        if let dragImage {
-            images[tab] = dragImage
-        }
-    }
-
-    func consumeDragImage(fallbackFor tab: AppTabID) -> UIImage? {
-        if let img = dragImage {
-            dragImage = nil
-            return img
-        }
-        return captureOutgoing(for: tab, canCaptureLiveHost: true)
-    }
-
-    func clearDragImage() {
-        dragImage = nil
-    }
-
-    func captureOutgoing(for tab: AppTabID, canCaptureLiveHost: Bool) -> UIImage? {
-        if canCaptureLiveHost, let fresh = captureImage(from: tab) {
-            images[tab] = fresh
-            return fresh
-        }
-        return images[tab]
-    }
-
-    func refreshIfIdle(for tab: AppTabID) {
-        if let fresh = captureImage(from: tab) {
-            images[tab] = fresh
-        }
-    }
-
-    private func captureImage(from tab: AppTabID) -> UIImage? {
-        guard let hostView = hostViews[tab]?.view,
-              hostView.window != nil,
-              hostView.bounds.width > 1,
-              hostView.bounds.height > 1 else {
-            return nil
-        }
-        let format = UIGraphicsImageRendererFormat()
-        format.opaque = true
-        format.scale = min(UIScreen.main.scale, 2.0)
-        let renderer = UIGraphicsImageRenderer(bounds: hostView.bounds, format: format)
-        return renderer.image { _ in
-            hostView.drawHierarchy(in: hostView.bounds, afterScreenUpdates: false)
-        }
-    }
-}
-
-private struct TabHostAnchorInstaller: UIViewRepresentable {
-    let tab: AppTabID
-    let cache: TabScreenImageCache
-
-    func makeUIView(context: Context) -> AnchorView {
-        let view = AnchorView()
-        view.isUserInteractionEnabled = false
-        view.backgroundColor = .clear
-        view.isOpaque = false
-        view.onResolve = { hostView in
-            cache.registerHostView(hostView, for: tab)
-        }
-        return view
-    }
-
-    func updateUIView(_ uiView: AnchorView, context: Context) {
-        uiView.onResolve = { hostView in
-            cache.registerHostView(hostView, for: tab)
-        }
-        uiView.resolveIfNeeded()
-    }
-
-    final class AnchorView: UIView {
-        var onResolve: ((UIView) -> Void)?
-        private weak var lastReported: UIView?
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            resolveIfNeeded()
-        }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            resolveIfNeeded()
-        }
-
-        func resolveIfNeeded() {
-            guard window != nil else { return }
-            var responder: UIResponder? = self
-            while let next = responder?.next {
-                if let vc = next as? UIViewController, !(vc is UITabBarController) {
-                    if let hostView = vc.view, hostView !== lastReported {
-                        lastReported = hostView
-                        let callback = onResolve
-                        DispatchQueue.main.async {
-                            callback?(hostView)
-                        }
-                    }
-                    return
-                }
-                responder = next
-            }
         }
     }
 }
