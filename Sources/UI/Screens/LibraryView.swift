@@ -132,7 +132,7 @@ struct LibraryView: View {
                             }
                         }
 
-                        if !container.playlists.isEmpty {
+                        if !container.playlists.isEmpty || !container.favoriteTracks.isEmpty {
                             playlistsSection
                         }
 
@@ -197,7 +197,7 @@ struct LibraryView: View {
         case .downloaded:
             if container.tracks.isEmpty { return "" }
             return "\(container.downloadedTracks.count) из \(container.tracks.count) треков"
-        case .liked: return container.likedTracks.isEmpty ? "" : "\(container.likedTracks.count)"
+        case .liked: return container.favoriteTracks.isEmpty ? "" : "\(container.favoriteTracks.count)"
         }
     }
 
@@ -218,6 +218,15 @@ struct LibraryView: View {
             .buttonStyle(.pressScale)
 
             VStack(spacing: 0) {
+                pinnedFavoritesRow
+
+                if !preview.isEmpty {
+                    Rectangle()
+                        .fill(LplayPalette.separator)
+                        .frame(height: 0.5)
+                        .padding(.leading, 66)
+                }
+
                 ForEach(Array(preview.enumerated()), id: \.element.id) { idx, playlist in
                     HStack(spacing: 12) {
                         NavigationLink(value: AppNavRoute.playlistDetail(playlist)) {
@@ -282,6 +291,75 @@ struct LibraryView: View {
         }
     }
 
+    private var pinnedFavoritesRow: some View {
+        let favTracks = container.favoriteTracks
+        let offlineFavCount = favTracks.filter(\.isAvailableOffline).count
+        return HStack(spacing: 12) {
+            NavigationLink(value: AppNavRoute.favorites) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [theme.accentColor.opacity(0.85), theme.accentDeepColor.opacity(0.95)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .frame(width: 54, height: 54)
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 21, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Text("Избранное")
+                                .font(.system(size: 15.5, weight: .semibold))
+                                .foregroundStyle(LplayPalette.primaryText)
+                                .lineLimit(1)
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(theme.accentColor)
+                        }
+                        HStack(spacing: 6) {
+                            Text("\(favTracks.count) треков")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(LplayPalette.secondaryText)
+                            if offlineFavCount > 0 {
+                                Circle()
+                                    .fill(theme.offlineGreen)
+                                    .frame(width: 5, height: 5)
+                                Text("Офлайн: \(offlineFavCount)")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(LplayPalette.secondaryText)
+                            }
+                        }
+                        .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                theme.triggerHaptic(.light)
+                guard !favTracks.isEmpty else { return }
+                player.playQueue(favTracks, startIndex: 0)
+            } label: {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(LplayPalette.primaryText)
+                    .frame(width: 34, height: 34)
+                    .background(Color.white.opacity(0.08), in: Circle())
+            }
+            .buttonStyle(.pressScale)
+            .disabled(favTracks.isEmpty)
+        }
+        .padding(.vertical, 9)
+    }
+
     private func route(for category: LibraryCategoryID) -> AppNavRoute {
         switch category {
         case .playlists: return .playlistsList
@@ -289,7 +367,7 @@ struct LibraryView: View {
         case .albums: return .albumsList
         case .songs: return .songsCollection(title: "Песни", mode: .all)
         case .downloaded: return .songsCollection(title: "Загруженная музыка", mode: .downloaded)
-        case .liked: return .songsCollection(title: "Избранное", mode: .liked)
+        case .liked: return .favorites
         }
     }
 
@@ -390,7 +468,7 @@ struct SongsCollectionView: View {
         switch sourceMode {
         case .all: return container.tracks
         case .downloaded: return container.downloadedTracks
-        case .liked: return container.likedTracks
+        case .liked: return container.favoriteTracks
         }
     }
 
@@ -481,9 +559,208 @@ struct SongsCollectionView: View {
         .onChange(of: container.downloadedTracks) { _, _ in
             if sourceMode == .downloaded { updateFilteredTracks(query: query) }
         }
-        .onChange(of: container.likedTracks) { _, _ in
+        .onChange(of: container.favoriteTracks) { _, _ in
             if sourceMode == .liked { updateFilteredTracks(query: query) }
         }
+    }
+}
+
+// MARK: - Pinned Favorites Playlist View
+
+struct FavoritesPlaylistView: View {
+    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
+    @EnvironmentObject private var container: AppContainer
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var theme: ThemeManager
+
+    @State private var query: String = ""
+    @State private var filteredTracks: [Track] = []
+    @State private var indexByID: [String: Int] = [:]
+
+    private var tracks: [Track] {
+        container.favoriteTracks
+    }
+
+    private var offlineCount: Int {
+        tracks.filter(\.isAvailableOffline).count
+    }
+
+    private var totalDurationText: String {
+        let totalSec = tracks.reduce(0.0) { $0 + $1.duration }
+        let mins = Int(totalSec) / 60
+        if mins >= 60 {
+            return "\(mins / 60) ч \(mins % 60) мин"
+        }
+        return "\(mins) мин"
+    }
+
+    private func updateFilter() {
+        var map: [String: Int] = [:]
+        map.reserveCapacity(tracks.count)
+        for (i, t) in tracks.enumerated() {
+            map[t.id] = i
+        }
+        indexByID = map
+
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            filteredTracks = tracks
+            return
+        }
+        filteredTracks = tracks.filter {
+            $0.title.localizedCaseInsensitiveContains(q) ||
+            $0.artist.localizedCaseInsensitiveContains(q) ||
+            $0.displayTitle.localizedCaseInsensitiveContains(q) ||
+            $0.displayArtist.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            AppAmbientBackdrop(intensity: 0.7)
+
+            List {
+                VStack(spacing: 14) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [theme.accentColor.opacity(0.85), theme.accentDeepColor],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .frame(width: 190, height: 190)
+                            .shadow(color: .black.opacity(0.5), radius: 20, y: 10)
+
+                        if let first = tracks.first, (first.relativeArtworkPath != nil || first.artworkRemoteURL != nil) {
+                            ArtworkView(track: first, cornerRadius: 16, size: 190)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .fill(Color.black.opacity(0.32))
+                                )
+                        }
+
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 54, weight: .bold))
+                            .foregroundStyle(.white)
+                            .shadow(color: .black.opacity(0.55), radius: 10)
+                    }
+
+                    VStack(spacing: 4) {
+                        Text("Избранное")
+                            .font(.system(size: 23, weight: .bold))
+                            .foregroundStyle(theme.primaryTextColor)
+
+                        Text("\(tracks.count) треков • \(totalDurationText) • Офлайн: \(offlineCount)")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(theme.secondaryTextColor)
+                    }
+
+                    HStack(spacing: 12) {
+                        Button {
+                            player.playQueue(tracks, startIndex: 0)
+                        } label: {
+                            Label("Слушать", systemImage: "play.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(theme.elevatedColor)
+                                .foregroundStyle(theme.accentColor)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.pressScale)
+                        .disabled(tracks.isEmpty)
+
+                        Button {
+                            player.playQueue(tracks, startIndex: 0, shuffled: true)
+                        } label: {
+                            Label("Перемешать", systemImage: "shuffle")
+                                .font(.system(size: 15, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(theme.elevatedColor)
+                                .foregroundStyle(theme.accentColor)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.pressScale)
+                        .disabled(tracks.isEmpty)
+                    }
+
+                    if tracks.contains(where: { !$0.isAvailableOffline && $0.canStream }) {
+                        Button {
+                            downloads.enqueue(tracks)
+                            container.showToast("Поставлено в очередь загрузки")
+                        } label: {
+                            Label("Скачать всё офлайн (\(tracks.count - offlineCount))", systemImage: "arrow.down.circle.fill")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(theme.accentColor.opacity(0.16))
+                                .foregroundStyle(theme.accentColor)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.pressScale)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+
+                if filteredTracks.isEmpty {
+                    VStack(spacing: 8) {
+                        Text(tracks.isEmpty ? "В Избранном пока пусто" : "Ничего не найдено")
+                            .font(.headline)
+                            .foregroundStyle(theme.primaryTextColor)
+                        Text(tracks.isEmpty ? "Нажмите ★ в плеере или меню трека, чтобы добавить сюда" : "Попробуйте изменить поисковый запрос")
+                            .font(.caption)
+                            .foregroundStyle(theme.secondaryTextColor)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 28)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                } else {
+                    ForEach(Array(filteredTracks.enumerated()), id: \.element.id) { idx, track in
+                        let realIdx = indexByID[track.id] ?? idx
+                        TrackRowView(track: track, trackNumber: realIdx + 1) {
+                            player.playQueue(tracks, startIndex: realIdx)
+                        }
+                        .listRowBackground(Color.clear)
+                        .listRowSeparatorTint(Color.white.opacity(0.08))
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                container.toggleFavorite(track)
+                            } label: {
+                                Label("Убрать", systemImage: "star.slash")
+                            }
+
+                            if track.isAvailableOffline && track.canStream {
+                                Button {
+                                    downloads.removeOfflineCopy(for: track)
+                                } label: {
+                                    Label("Удалить загрузку", systemImage: "arrow.down.circle.dotted")
+                                }
+                                .tint(.orange)
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
+        }
+        .navigationTitle("Избранное")
+        .navigationBarTitleDisplayMode(.inline)
+        .hideLegacyFloatingTabBarIfNeeded(theme: theme)
+        .searchable(text: $query, prompt: "Поиск в Избранном")
+        .trackPushedDetail(container)
+        .onAppear { updateFilter() }
+        .onChange(of: query) { _, _ in updateFilter() }
+        .onChange(of: container.favoriteTracks) { _, _ in updateFilter() }
     }
 }
 

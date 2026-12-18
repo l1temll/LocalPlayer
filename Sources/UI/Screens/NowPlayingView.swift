@@ -30,6 +30,10 @@ struct NowPlayingView: View {
     @State private var lyricsPickerTrack: Track?
     @State private var artworkDragX: CGFloat = 0
     @State private var isViewVisible = false
+    @State private var shareItem: ShareSheetItem?
+    @State private var shareFallbackURL: URL?
+    @State private var showShareFallbackAlert = false
+    @State private var isPreparingShare = false
 
     private var cfg: ThemeConfig { theme.config }
 
@@ -185,8 +189,29 @@ struct NowPlayingView: View {
             }
             .environmentObject(theme)
         }
+        .sheet(item: $shareItem) { item in
+            ShareActivitySheet(activityItems: item.activityItems)
+        }
+        .confirmationDialog(
+            "Трек не скачан на устройство",
+            isPresented: $showShareFallbackAlert,
+            titleVisibility: .visible
+        ) {
+            if let fallbackURL = shareFallbackURL {
+                Button("Поделиться ссылкой") {
+                    shareItem = ShareSheetItem(activityItems: [fallbackURL])
+                    shareFallbackURL = nil
+                }
+            }
+            Button("Отмена", role: .cancel) {
+                shareFallbackURL = nil
+            }
+        } message: {
+            Text("Сначала скачайте трек для отправки аудиофайлом, либо отправьте ссылку.")
+        }
         .onAppear {
             isViewVisible = true
+            AudioBeatStore.shared.setSensitivity(cfg.nowPlayingPulseSensitivity)
             syncBeatStore()
         }
         .onDisappear {
@@ -196,6 +221,9 @@ struct NowPlayingView: View {
         .onChange(of: player.isPlaying) { _, _ in syncBeatStore() }
         .onChange(of: scenePhase) { _, _ in syncBeatStore() }
         .onChange(of: cfg.nowPlayingPulseToBeat) { _, _ in syncBeatStore() }
+        .onChange(of: cfg.nowPlayingPulseSensitivity) { _, newVal in
+            AudioBeatStore.shared.setSensitivity(newVal)
+        }
         .onChange(of: cfg.nowPlayingShowGlow) { _, _ in syncBeatStore() }
         .onChange(of: cfg.nowPlayingCoverBorderEqualizer) { _, _ in syncBeatStore() }
         .onChange(of: cfg.nowPlayingBackground) { _, _ in syncBeatStore() }
@@ -262,18 +290,41 @@ struct NowPlayingView: View {
 
             Spacer(minLength: 8)
 
-            Button {
-                theme.triggerHaptic(.light)
-                showPlayerSettings = true
-            } label: {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(LplayPalette.primaryText.opacity(0.92))
+            HStack(spacing: 8) {
+                Button {
+                    theme.triggerHaptic(.light)
+                    showPlayerSettings = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(LplayPalette.primaryText.opacity(0.92))
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Настройки плеера")
+                .buttonStyle(.pressScale)
+
+                Button {
+                    shareTrack(track)
+                } label: {
+                    Group {
+                        if isPreparingShare {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 15.5, weight: .semibold))
+                                .foregroundStyle(LplayPalette.primaryText.opacity(0.94))
+                        }
+                    }
                     .frame(width: 36, height: 36)
-                    .contentShape(Rectangle())
+                    .lplayGlassCircle(interactive: true)
+                }
+                .accessibilityLabel("Поделиться треком")
+                .buttonStyle(.pressScale)
+                .disabled(isPreparingShare)
             }
-            .accessibilityLabel("Настройки плеера")
-            .buttonStyle(.pressScale)
         }
     }
 
@@ -339,10 +390,11 @@ struct NowPlayingView: View {
 
             ZStack {
                 if effectiveGlowIntensity > 0.01 {
-                    CoverGlowHaloView(
+                    CoverBeatGlowView(
                         primaryColor: haloPrimary,
                         secondaryColor: haloSecondary,
                         artworkSize: artworkSize,
+                        cornerRadius: cornerRadius,
                         intensity: effectiveGlowIntensity,
                         spread: effectiveGlowSpread,
                         pulseEnabled: cfg.nowPlayingPulseToBeat,
@@ -358,8 +410,8 @@ struct NowPlayingView: View {
                     .overlay(
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                             .stroke(
-                                cfg.nowPlayingCoverBorderEqualizer ? haloPrimary.opacity(0.55) : Color.white.opacity(0.09),
-                                lineWidth: cfg.nowPlayingCoverBorderEqualizer ? 1.0 : 0.5
+                                cfg.nowPlayingCoverBorderEqualizer ? haloPrimary.opacity(0.45) : Color.white.opacity(0.09),
+                                lineWidth: cfg.nowPlayingCoverBorderEqualizer ? 0.8 : 0.5
                             )
                     )
                     .overlay {
@@ -376,9 +428,9 @@ struct NowPlayingView: View {
                     }
                     .scaleEffect(shouldShrink ? 0.90 : 1.0)
                     .shadow(
-                        color: .black.opacity(shouldShrink ? 0.26 : 0.46),
-                        radius: shouldShrink ? 10 : 20,
-                        y: shouldShrink ? 5 : 10
+                        color: .black.opacity(shouldShrink ? 0.24 : 0.42),
+                        radius: shouldShrink ? 10 : 18,
+                        y: shouldShrink ? 5 : 8
                     )
                     .animation(.spring(response: 0.38, dampingFraction: 0.80), value: player.isPlaying)
                     .offset(x: artworkDragX)
@@ -455,13 +507,13 @@ struct NowPlayingView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    container.toggleLike(trackID: track.id)
+                    container.toggleFavorite(track)
                 } label: {
-                    let liked = container.feedback(for: track.id) == .liked
-                    Image(systemName: liked ? "star.fill" : "star")
+                    let isFav = container.isFavorite(track.id)
+                    Image(systemName: isFav ? "star.fill" : "star")
                         .font(.system(size: 16, weight: .semibold))
-                        .symbolEffect(.bounce, value: liked)
-                        .foregroundStyle(liked ? theme.accentColor : LplayPalette.primaryText.opacity(0.88))
+                        .symbolEffect(.bounce, value: isFav)
+                        .foregroundStyle(isFav ? theme.accentColor : LplayPalette.primaryText.opacity(0.88))
                         .frame(width: 34, height: 34)
                         .background(Color.white.opacity(0.08), in: Circle())
                         .overlay(Circle().strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5))
@@ -514,6 +566,19 @@ struct NowPlayingView: View {
         Divider()
 
         Button {
+            container.toggleFavorite(track)
+        } label: {
+            let isFav = container.isFavorite(track.id)
+            Label(isFav ? "Убрать из Избранного" : "В Избранное", systemImage: isFav ? "star.slash" : "star")
+        }
+
+        Button {
+            shareTrack(track)
+        } label: {
+            Label("Поделиться файлом", systemImage: "square.and.arrow.up")
+        }
+
+        Button {
             addToPlaylistTrack = track
         } label: {
             Label("Добавить в плейлист...", systemImage: "text.badge.plus")
@@ -535,10 +600,17 @@ struct NowPlayingView: View {
         }
 
         if cfg.showFeedbackButtons {
+            let fb = container.feedback(for: track.id)
+            Button {
+                container.toggleLike(trackID: track.id)
+            } label: {
+                Label(fb == .liked ? "Убрать «Нравится»" : "Нравится", systemImage: fb == .liked ? "hand.thumbsup.fill" : "hand.thumbsup")
+            }
+
             Button {
                 container.toggleDislike(trackID: track.id)
             } label: {
-                Label("Меньше такого", systemImage: "hand.thumbsdown")
+                Label(fb == .disliked ? "Убрать «Не нравится»" : "Не нравится", systemImage: fb == .disliked ? "hand.thumbsdown.fill" : "hand.thumbsdown")
             }
         }
 
@@ -570,7 +642,28 @@ struct NowPlayingView: View {
     // MARK: - 5. Transport Controls (Open White Icons, No Circle Around Pause)
 
     private var transportControls: some View {
-        HStack(spacing: 46) {
+        let currentID = player.currentTrack?.id
+        let fb = currentID.map { container.feedback(for: $0) } ?? .neutral
+
+        return HStack(spacing: 0) {
+            if cfg.showFeedbackButtons, let trackID = currentID {
+                Button {
+                    container.toggleDislike(trackID: trackID)
+                } label: {
+                    Image(systemName: fb == .disliked ? "hand.thumbsdown.fill" : "hand.thumbsdown")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(fb == .disliked ? theme.dangerColor : Color.white.opacity(0.48))
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.pressScale)
+                .accessibilityLabel("Не нравится")
+
+                Spacer(minLength: 8)
+            } else {
+                Spacer(minLength: 8)
+            }
+
             Button {
                 player.previousTrack()
             } label: {
@@ -581,6 +674,8 @@ struct NowPlayingView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.pressScale)
+
+            Spacer(minLength: 14)
 
             Button {
                 player.togglePlayPause()
@@ -601,6 +696,8 @@ struct NowPlayingView: View {
             }
             .buttonStyle(.pressScale)
 
+            Spacer(minLength: 14)
+
             Button {
                 player.nextTrack(userInitiated: true)
             } label: {
@@ -611,6 +708,25 @@ struct NowPlayingView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.pressScale)
+
+            if cfg.showFeedbackButtons, let trackID = currentID {
+                Spacer(minLength: 8)
+
+                Button {
+                    container.toggleLike(trackID: trackID)
+                } label: {
+                    Image(systemName: fb == .liked ? "hand.thumbsup.fill" : "hand.thumbsup")
+                        .font(.system(size: 19, weight: .semibold))
+                        .symbolEffect(.bounce, value: fb == .liked)
+                        .foregroundStyle(fb == .liked ? theme.accentColor : Color.white.opacity(0.48))
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.pressScale)
+                .accessibilityLabel("Нравится")
+            } else {
+                Spacer(minLength: 8)
+            }
         }
     }
 
@@ -706,6 +822,28 @@ struct NowPlayingView: View {
     }
 
     // MARK: - Helpers
+
+    private func shareTrack(_ track: Track) {
+        guard !isPreparingShare else { return }
+        theme.triggerHaptic(.light)
+        isPreparingShare = true
+        Task { [track] in
+            let result = await TrackShareService.shared.prepareShareItem(for: track)
+            await MainActor.run {
+                isPreparingShare = false
+                switch result {
+                case .file(let url):
+                    shareItem = ShareSheetItem(activityItems: [url])
+                case .notDownloaded(let fallbackURL):
+                    container.showToast("Сначала скачайте трек для отправки файлом")
+                    if let fallbackURL {
+                        shareFallbackURL = fallbackURL
+                        showShareFallbackAlert = true
+                    }
+                }
+            }
+        }
+    }
 
     private func beginTrackReplacement(for track: Track) {
         let activePlaylistID = player.currentPlaylistID
@@ -872,21 +1010,15 @@ private struct PlayerSettingsSheet: View {
     }
 }
 
-// MARK: - Isolated Beat-Reactive Cover Halo (Observes AudioBeatStore Only, GPU Cached)
+// MARK: - Isolated Two-Layer Beat-Reactive Cover Glow (Real FFT Kick/Bass Onset)
 
-private func shapedBeatIntensity(_ raw: CGFloat, sensitivity: Double) -> Double {
-    let clamped = min(max(Double(raw), 0), 1)
-    guard clamped > 0.001 else { return 0 }
-    let sens = min(max(sensitivity, 0.3), 2.0)
-    return min(max(pow(clamped, 1.0 / sens) * sens, 0.0), 1.35)
-}
-
-private struct CoverGlowHaloView: View {
+private struct CoverBeatGlowView: View {
     @ObservedObject private var beatStore = AudioBeatStore.shared
 
     let primaryColor: Color
     let secondaryColor: Color
     let artworkSize: CGFloat
+    let cornerRadius: CGFloat
     let intensity: Double
     let spread: Double
     let pulseEnabled: Bool
@@ -896,47 +1028,73 @@ private struct CoverGlowHaloView: View {
     let trackID: String
 
     var body: some View {
-        let haloScale = 1.48 + 0.42 * spread
-        let haloSize = artworkSize * haloScale
-        let beat = (pulseEnabled && isPlaying)
-            ? shapedBeatIntensity(beatStore.beatIntensity, sensitivity: pulseSensitivity)
-            : 0
-        let pulseScale: CGFloat = 1.0 + CGFloat(beat) * 0.16
-        let baseOpacity = shouldShrink ? 0.52 : (pulseEnabled && isPlaying ? 0.72 + beat * 0.36 : 1.0)
+        let activePulse = pulseEnabled && isPlaying
+        let punch = activePulse ? Double(beatStore.beatPunch) : 0
+        let bass = activePulse ? Double(beatStore.bassLevel) : 0
+        let energy = min(1.0, bass * 0.65 + punch * 0.55)
+
+        let ambientScale = 1.0 + CGFloat(energy) * 0.26
+        let coreScale = (shouldShrink ? 0.90 : 1.0) * (1.0 + CGFloat(punch) * 0.18)
+
+        let ambientOpacity = shouldShrink
+            ? 0.28
+            : min(1.0, (0.38 + energy * 0.40) * min(max(intensity, 0.2), 1.45))
+        let coreOpacity = shouldShrink
+            ? 0.42
+            : min(1.0, (0.60 + punch * 0.40) * min(max(intensity, 0.2), 1.35))
+
+        let ambientSize = artworkSize * (1.72 + 0.42 * spread)
+        let coreHaloSize = artworkSize * 1.18
 
         ZStack {
+            // Layer 1: Wide Atmospheric Ambient Bloom around upper half of player
             Circle()
                 .fill(
                     RadialGradient(
                         stops: [
-                            .init(color: primaryColor.opacity(min(0.66 * intensity, 0.90)), location: 0.0),
-                            .init(color: secondaryColor.opacity(min(0.46 * intensity, 0.70)), location: 0.38),
-                            .init(color: primaryColor.opacity(min(0.22 * intensity, 0.40)), location: 0.68),
+                            .init(color: primaryColor.opacity(0.68), location: 0.0),
+                            .init(color: secondaryColor.opacity(0.46), location: 0.38),
+                            .init(color: primaryColor.opacity(0.18), location: 0.68),
                             .init(color: .clear, location: 1.0)
                         ],
                         center: .center,
-                        startRadius: artworkSize * 0.26,
-                        endRadius: artworkSize * (0.68 + 0.25 * spread)
+                        startRadius: artworkSize * 0.18,
+                        endRadius: ambientSize * 0.50
                     )
                 )
-                .frame(width: haloSize, height: haloSize)
+                .frame(width: ambientSize, height: ambientSize)
+                .scaleEffect(ambientScale)
+                .opacity(ambientOpacity)
 
-            // Crisp luminous rim right behind cover edges so halo stays distinct even on cover-colored backgrounds
-            RoundedRectangle(cornerRadius: min(artworkSize * 0.14, 28), style: .continuous)
-                .fill(primaryColor.opacity(min(0.42 * intensity, 0.65)))
-                .frame(width: artworkSize * 1.04, height: artworkSize * 1.04)
-                .blur(radius: 18)
+            // Layer 2: Crisp Core Halo directly behind cover edges — flashes brightly on every kick beat
+            RoundedRectangle(cornerRadius: cornerRadius + 10, style: .continuous)
+                .fill(
+                    RadialGradient(
+                        stops: [
+                            .init(color: primaryColor.opacity(0.95), location: 0.0),
+                            .init(color: secondaryColor.opacity(0.72), location: 0.52),
+                            .init(color: primaryColor.opacity(0.24), location: 0.82),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        center: .center,
+                        startRadius: artworkSize * 0.22,
+                        endRadius: coreHaloSize * 0.56
+                    )
+                )
+                .frame(width: coreHaloSize, height: coreHaloSize)
+                .scaleEffect(coreScale)
+                .opacity(coreOpacity)
+                .shadow(
+                    color: primaryColor.opacity(0.45 + 0.45 * punch),
+                    radius: 26 + 18 * CGFloat(punch)
+                )
         }
-        .drawingGroup()
-        .scaleEffect(pulseScale)
-        .opacity(min(baseOpacity, 1.0))
-        .animation(pulseEnabled && isPlaying ? .easeOut(duration: 0.13) : .easeOut(duration: 0.32), value: beat)
         .animation(.easeInOut(duration: 0.45), value: trackID)
         .allowsHitTesting(false)
     }
 }
 
-// MARK: - Cover Border Perimeter Equalizer (Single-Pass Canvas, Observes AudioBeatStore Only)
+// MARK: - Smooth Liquid Spectrum Aura Around Rounded Artwork (2-3 Batched Paths, 60 FPS)
 
 private struct CoverBorderEqualizerView: View {
     @ObservedObject private var beatStore = AudioBeatStore.shared
@@ -948,68 +1106,134 @@ private struct CoverBorderEqualizerView: View {
     let sensitivity: Double
     let isPlaying: Bool
 
-    private let barCount = 68
-    private let outerMargin: CGFloat = 18
+    private let sampleCount = 112
+    private let outerMargin: CGFloat = 24
 
     var body: some View {
-        let beat = isPlaying ? shapedBeatIntensity(beatStore.beatIntensity, sensitivity: sensitivity) : 0
         let totalSize = size + outerMargin * 2
+        let punch = isPlaying ? Double(beatStore.beatPunch) : 0
+        let bass = isPlaying ? Double(beatStore.bassLevel) : 0
+        let rawBands = beatStore.bands
 
         Canvas { context, _ in
             let r = min(max(cornerRadius, 0), size * 0.5)
             let straight = max(0, size - 2 * r)
             let arcLen = (.pi * 0.5) * r
             let perimeter = max(4.0 * straight + 4.0 * arcLen, 1)
-            let step = perimeter / Double(barCount)
+            let step = perimeter / Double(sampleCount)
             let inset = outerMargin
 
-            var primaryPath = Path()
-            var secondaryPath = Path()
+            // Build smoothed symmetric band profile around perimeter
+            var rawAmps = [CGFloat](repeating: 0, count: sampleCount)
+            if isPlaying && !rawBands.isEmpty {
+                let bandCount = rawBands.count
+                let halfSamples = sampleCount / 2
+                for i in 0..<sampleCount {
+                    // Symmetric mirror left/right: 0 at top-center, mid at sides, half at bottom-center
+                    let distFromTop = i <= halfSamples ? i : (sampleCount - i)
+                    let normPos = Double(distFromTop) / Double(max(halfSamples, 1))
+                    // Bass concentrated at bottom/lower sides, mids/highs along sides and top
+                    let bandFloat = (1.0 - normPos) * Double(bandCount - 1)
+                    let b0 = max(0, min(bandCount - 1, Int(floor(bandFloat))))
+                    let b1 = max(0, min(bandCount - 1, b0 + 1))
+                    let frac = CGFloat(bandFloat - Double(b0))
+                    let val = rawBands[b0] * (1.0 - frac) + rawBands[b1] * frac
+                    let beatLift = CGFloat(punch * 0.28 + bass * 0.14)
+                    rawAmps[i] = min(1.0, val * 0.85 + beatLift)
+                }
+            }
 
-            for i in 0..<barCount {
+            // 3-pass Gaussian smoothing along circular perimeter for silky liquid contour (no spiky sticks)
+            var smoothAmps = rawAmps
+            if isPlaying {
+                var scratch = smoothAmps
+                for _ in 0..<2 {
+                    for i in 0..<sampleCount {
+                        let prev = smoothAmps[(i - 1 + sampleCount) % sampleCount]
+                        let curr = smoothAmps[i]
+                        let next = smoothAmps[(i + 1) % sampleCount]
+                        scratch[i] = prev * 0.25 + curr * 0.50 + next * 0.25
+                    }
+                    smoothAmps = scratch
+                }
+            }
+
+            var outerPoints: [CGPoint] = []
+            var corePoints: [CGPoint] = []
+            outerPoints.reserveCapacity(sampleCount)
+            corePoints.reserveCapacity(sampleCount)
+
+            let baseGap: CGFloat = 2.0
+            let maxWaveHeight: CGFloat = 14.5
+
+            for i in 0..<sampleCount {
                 let d = Double(i) * step
                 let (pt, normal) = perimeterSample(distance: d, size: size, radius: r, straight: straight, arcLen: arcLen)
                 let origin = CGPoint(x: pt.x + inset, y: pt.y + inset)
 
-                let barLen: CGFloat
-                if isPlaying {
-                    let theta = (Double(i) / Double(barCount)) * .pi * 2.0
-                    let harmonic1 = 0.5 + 0.5 * sin(theta * 4.0 + beat * 5.0)
-                    let harmonic2 = 0.5 + 0.5 * cos(theta * 7.0 - beat * 6.4)
-                    let sideWeight = 0.66 + 0.34 * cos(theta * 2.0)
-                    let energy = min(1.35, beat * (0.42 + 0.34 * harmonic1 + 0.24 * harmonic2) * sideWeight)
-                    barLen = 2.4 + CGFloat(energy) * 12.5
-                } else {
-                    barLen = 2.0
-                }
+                let amp = isPlaying ? smoothAmps[i] : 0
+                let offsetOuter = baseGap + amp * maxWaveHeight
+                let offsetCore = baseGap + amp * (maxWaveHeight * 0.72)
 
-                let startPt = CGPoint(x: origin.x + normal.x * 1.6, y: origin.y + normal.y * 1.6)
-                let endPt = CGPoint(x: origin.x + normal.x * (1.6 + barLen), y: origin.y + normal.y * (1.6 + barLen))
-
-                if i % 2 == 1 {
-                    secondaryPath.move(to: startPt)
-                    secondaryPath.addLine(to: endPt)
-                } else {
-                    primaryPath.move(to: startPt)
-                    primaryPath.addLine(to: endPt)
-                }
+                outerPoints.append(CGPoint(x: origin.x + normal.x * offsetOuter, y: origin.y + normal.y * offsetOuter))
+                corePoints.append(CGPoint(x: origin.x + normal.x * offsetCore, y: origin.y + normal.y * offsetCore))
             }
 
-            let alpha = isPlaying ? min(0.55 + beat * 0.42, 0.96) : 0.34
-            let strokeStyle = StrokeStyle(lineWidth: 2.5, lineCap: .round)
+            if !isPlaying {
+                let restingPath = buildClosedSmoothPath(points: corePoints)
+                context.stroke(
+                    restingPath,
+                    with: .color(primaryColor.opacity(0.15)),
+                    style: StrokeStyle(lineWidth: 1.2, lineCap: .round, lineJoin: .round)
+                )
+                return
+            }
+
+            let outerPath = buildClosedSmoothPath(points: outerPoints)
+            let corePath = buildClosedSmoothPath(points: corePoints)
+
+            // Pass 1: Soft outer luminous glow aura
             context.stroke(
-                primaryPath,
-                with: .color(primaryColor.opacity(alpha)),
-                style: strokeStyle
+                outerPath,
+                with: .color(primaryColor.opacity(0.24 + punch * 0.36)),
+                style: StrokeStyle(lineWidth: 6.5, lineCap: .round, lineJoin: .round)
             )
+
+            // Pass 2: Main vivid spectrum wave contour
             context.stroke(
-                secondaryPath,
-                with: .color(secondaryColor.opacity(alpha)),
-                style: strokeStyle
+                outerPath,
+                with: .color(secondaryColor.opacity(0.72 + punch * 0.28)),
+                style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round)
+            )
+
+            // Pass 3: Luminous bright inner core reacting to beatPunch
+            context.stroke(
+                corePath,
+                with: .color(Color.white.opacity(0.22 + punch * 0.62)),
+                style: StrokeStyle(lineWidth: 1.2, lineCap: .round, lineJoin: .round)
             )
         }
         .frame(width: totalSize, height: totalSize)
         .allowsHitTesting(false)
+    }
+
+    private func buildClosedSmoothPath(points: [CGPoint]) -> Path {
+        var path = Path()
+        let count = points.count
+        guard count >= 3 else { return path }
+
+        let last = points[count - 1]
+        let first = points[0]
+        path.move(to: CGPoint(x: (last.x + first.x) * 0.5, y: (last.y + first.y) * 0.5))
+
+        for i in 0..<count {
+            let curr = points[i]
+            let next = points[(i + 1) % count]
+            let mid = CGPoint(x: (curr.x + next.x) * 0.5, y: (curr.y + next.y) * 0.5)
+            path.addQuadCurve(to: mid, control: curr)
+        }
+        path.closeSubpath()
+        return path
     }
 
     private func perimeterSample(

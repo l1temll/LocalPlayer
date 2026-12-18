@@ -44,7 +44,8 @@ final class AppContainer: ObservableObject {
     @Published private(set) var offlineTracksCount: Int = 0
     @Published private(set) var offlineSourcePairs: Set<String> = []
     @Published private(set) var pendingDownloadsCount: Int = 0
-    @Published private(set) var likedTracks: [Track] = []
+    @Published private(set) var favoriteTracks: [Track] = []
+    @Published private(set) var favoriteTrackIDs: Set<String> = []
     @Published private(set) var downloadedTracks: [Track] = []
     @Published private(set) var groupedArtists: [ArtistGroup] = []
     @Published private(set) var favoriteArtists: [ArtistGroup] = []
@@ -75,6 +76,9 @@ final class AppContainer: ObservableObject {
     @Published var isShowingCustomization: Bool = false
     @Published var inspectingTrack: Track?
     @Published var addToPlaylistTrack: Track?
+    @Published var shareSheetItem: ShareSheetItem?
+    @Published var shareFallbackURL: URL?
+    @Published var showShareFallbackAlert: Bool = false
     @Published var toastMessage: String?
 
     var suppressTabSwipeUntil: Date = .distantPast
@@ -102,6 +106,7 @@ final class AppContainer: ObservableObject {
     let player = AudioPlayerManager.shared
     let downloads = DownloadManager.shared
     let network = NetworkMonitor.shared
+    let networkQuality = NetworkQualityMonitor.shared
     let theme = ThemeManager.shared
 
     private var toastTask: Task<Void, Never>?
@@ -129,6 +134,9 @@ final class AppContainer: ObservableObject {
         player.onLibraryDiscoveredTracks = { [weak self] in
             self?.reloadLibrary()
         }
+        player.onShowToast = { [weak self] msg in
+            self?.showToast(msg)
+        }
 
         Task { [weak self] in
             guard let self = self else { return }
@@ -147,6 +155,11 @@ final class AppContainer: ObservableObject {
             }
             await self.network.waitForInitialPath()
             self.downloads.pumpQueue()
+            LoudnessAnalyzer.shared.startBackgroundQueueAnalysisIfNeeded { [weak self] tid, ldb, peak in
+                Task { @MainActor [weak self] in
+                    self?.applyAnalyzedLoudnessInMemory(trackID: tid, loudnessDB: ldb, peakLinear: peak)
+                }
+            }
             await MainActor.run { [weak self] in
                 guard let self = self, !self.didPrefetchTopAvatars, !self.favoriteArtists.isEmpty else { return }
                 self.didPrefetchTopAvatars = true
@@ -158,7 +171,7 @@ final class AppContainer: ObservableObject {
     private struct DerivedLibraryCaches: Sendable {
         let offline: [Track]
         let offlineSourcePairs: Set<String>
-        let liked: [Track]
+        let favorites: [Track]
         let pending: Int
         let activeDownloads: [Track]
         let queuedDownloads: [Track]
@@ -193,7 +206,7 @@ final class AppContainer: ObservableObject {
     ) -> DerivedLibraryCaches {
         var offline: [Track] = []
         var offlinePairs = Set<String>()
-        var liked: [Track] = []
+        var favorites: [Track] = []
         var activeDownloads: [Track] = []
         var queuedDownloads: [Track] = []
         var failedDownloads: [Track] = []
@@ -226,16 +239,17 @@ final class AppContainer: ObservableObject {
             case .downloaded, .notDownloaded:
                 break
             }
-            if feedbackMap[t.id] == .liked {
-                liked.append(t)
+            if t.isFavorite {
+                favorites.append(t)
             }
         }
+        favorites.sort { ($0.favoritedAt ?? $0.dateAdded) > ($1.favoritedAt ?? $1.dateAdded) }
 
         guard includeGroups else {
             return DerivedLibraryCaches(
                 offline: offline,
                 offlineSourcePairs: offlinePairs,
-                liked: liked,
+                favorites: favorites,
                 pending: pending,
                 activeDownloads: activeDownloads,
                 queuedDownloads: queuedDownloads,
@@ -349,7 +363,7 @@ final class AppContainer: ObservableObject {
         return DerivedLibraryCaches(
             offline: offline,
             offlineSourcePairs: offlinePairs,
-            liked: liked,
+            favorites: favorites,
             pending: pending,
             activeDownloads: activeDownloads,
             queuedDownloads: queuedDownloads,
@@ -368,7 +382,10 @@ final class AppContainer: ObservableObject {
         if offlineTracksCount != derived.offline.count { offlineTracksCount = derived.offline.count }
         if offlineSourcePairs != derived.offlineSourcePairs { offlineSourcePairs = derived.offlineSourcePairs }
         if pendingDownloadsCount != derived.pending { pendingDownloadsCount = derived.pending }
-        if likedTracks != derived.liked { likedTracks = derived.liked }
+        if favoriteTracks != derived.favorites {
+            favoriteTracks = derived.favorites
+            favoriteTrackIDs = Set(derived.favorites.map(\.id))
+        }
         if downloadActiveTracks != derived.activeDownloads { downloadActiveTracks = derived.activeDownloads }
         if downloadQueuedTracks != derived.queuedDownloads { downloadQueuedTracks = derived.queuedDownloads }
         if downloadFailedTracks != derived.failedDownloads { downloadFailedTracks = derived.failedDownloads }
@@ -389,7 +406,7 @@ final class AppContainer: ObservableObject {
                 let derived = Self.buildDerivedCaches(from: tracksSnapshot, feedbackMap: feedbackSnapshot, includeGroups: false)
                 let counts = Self.computeSmartPlaylistCounts(
                     tracks: tracksSnapshot,
-                    likedCount: derived.liked.count,
+                    likedCount: derived.favorites.count,
                     topMonthIDs: topMonthSnapshot,
                     playedTrackIDs: playedSnapshot
                 )
@@ -433,7 +450,7 @@ final class AppContainer: ObservableObject {
                 )
                 let smartCounts = Self.computeSmartPlaylistCounts(
                     tracks: fetchedTracks,
-                    likedCount: derived.liked.count,
+                    likedCount: derived.favorites.count,
                     topMonthIDs: topIDs,
                     playedTrackIDs: playedIDs
                 )
@@ -582,6 +599,99 @@ final class AppContainer: ObservableObject {
         feedbackMap[trackID] ?? .neutral
     }
 
+    func isFavorite(_ trackID: String) -> Bool {
+        favoriteTrackIDs.contains(trackID)
+    }
+
+    func toggleFavorite(trackID: String) {
+        if let found = tracks.first(where: { $0.id == trackID })
+            ?? recentlyPlayed.first(where: { $0.id == trackID })
+            ?? favoriteTracks.first(where: { $0.id == trackID })
+            ?? player.queueItems.first(where: { $0.track.id == trackID })?.track {
+            toggleFavorite(found)
+            return
+        }
+        theme.triggerHaptic(.light)
+        let next = !isFavorite(trackID)
+        let now = Date().timeIntervalSince1970
+        if next {
+            favoriteTrackIDs.insert(trackID)
+        } else {
+            favoriteTrackIDs.remove(trackID)
+            favoriteTracks.removeAll { $0.id == trackID }
+        }
+        smartPlaylistCounts[.liked] = favoriteTracks.count
+        showToast(next ? "Добавлено в Избранное" : "Убрано из Избранного")
+
+        Task.detached(priority: .utility) { [weak self] in
+            DatabaseManager.shared.setFavorite(trackID: trackID, isFavorite: next, favoritedAt: now)
+            if next,
+               UserDefaults.standard.bool(forKey: "lp_auto_download_liked"),
+               let dbTrack = DatabaseManager.shared.fetchTrack(id: trackID),
+               dbTrack.canStream && !dbTrack.isAvailableOffline {
+                await MainActor.run { [weak self] in
+                    self?.downloads.enqueue([dbTrack])
+                }
+            }
+            await MainActor.run { [weak self] in
+                self?.reloadLibrary()
+            }
+        }
+    }
+
+    func toggleFavorite(_ track: Track) {
+        theme.triggerHaptic(.light)
+        let trackID = track.id
+        let next = !(isFavorite(trackID) || track.isFavorite)
+        let now = Date().timeIntervalSince1970
+
+        var updatedTrack = track
+        updatedTrack.isFavorite = next
+        updatedTrack.favoritedAt = next ? now : nil
+        if next {
+            updatedTrack.isDiscovery = false
+        }
+
+        if let idx = tracks.firstIndex(where: { $0.id == trackID }) {
+            tracks[idx].isFavorite = next
+            tracks[idx].favoritedAt = updatedTrack.favoritedAt
+            if next { tracks[idx].isDiscovery = false }
+        }
+        if let rIdx = recentlyPlayed.firstIndex(where: { $0.id == trackID }) {
+            recentlyPlayed[rIdx].isFavorite = next
+            recentlyPlayed[rIdx].favoritedAt = updatedTrack.favoritedAt
+        }
+        if let dIdx = downloadedTracks.firstIndex(where: { $0.id == trackID }) {
+            downloadedTracks[dIdx].isFavorite = next
+            downloadedTracks[dIdx].favoritedAt = updatedTrack.favoritedAt
+        }
+
+        if next {
+            favoriteTrackIDs.insert(trackID)
+            favoriteTracks.removeAll { $0.id == trackID }
+            favoriteTracks.insert(updatedTrack, at: 0)
+        } else {
+            favoriteTrackIDs.remove(trackID)
+            favoriteTracks.removeAll { $0.id == trackID }
+        }
+        smartPlaylistCounts[.liked] = favoriteTracks.count
+        showToast(next ? "Добавлено в Избранное" : "Убрано из Избранного")
+
+        if next,
+           UserDefaults.standard.bool(forKey: "lp_auto_download_liked"),
+           updatedTrack.canStream && !updatedTrack.isAvailableOffline {
+            downloads.enqueue([updatedTrack])
+        }
+
+        let trackToPersist = updatedTrack
+        Task.detached(priority: .utility) {
+            if DatabaseManager.shared.fetchTrack(id: trackID) == nil {
+                _ = DatabaseManager.shared.upsertTrack(trackToPersist)
+            }
+            DatabaseManager.shared.setFavorite(trackID: trackID, isFavorite: next, favoritedAt: now)
+        }
+    }
+
     func toggleLike(trackID: String) {
         theme.triggerHaptic(.light)
         let current = feedback(for: trackID)
@@ -599,41 +709,14 @@ final class AppContainer: ObservableObject {
                 ?? player.queueItems.first(where: { $0.track.id == trackID })?.track
         }
 
-        if next == .liked {
-            if let track = matchedTrack {
-                if let existingIdx = likedTracks.firstIndex(where: { $0.id == trackID }) {
-                    likedTracks[existingIdx] = track
-                } else {
-                    likedTracks.insert(track, at: 0)
-                }
-            }
-        } else {
-            likedTracks.removeAll { $0.id == trackID }
-        }
-        smartPlaylistCounts[.liked] = likedTracks.count
-        showToast(next == .liked ? "Добавлено в избранное" : "Убрано из избранного")
+        showToast(next == .liked ? "Отмечено «Нравится»" : "Оценка снята")
 
         if next == .liked, let matchedTrack {
             player.notifyTrackLiked(matchedTrack)
-            if UserDefaults.standard.bool(forKey: "lp_auto_download_liked"),
-               matchedTrack.canStream && !matchedTrack.isAvailableOffline {
-                downloads.enqueue([matchedTrack])
-            }
         }
 
-        let shouldAutoDownload = (next == .liked)
-            && (matchedTrack == nil)
-            && UserDefaults.standard.bool(forKey: "lp_auto_download_liked")
-
-        Task.detached(priority: .utility) { [weak self] in
+        Task.detached(priority: .utility) {
             DatabaseManager.shared.setFeedback(trackID: trackID, status: next)
-            if shouldAutoDownload, let dbTrack = DatabaseManager.shared.fetchTrack(id: trackID),
-               dbTrack.canStream && !dbTrack.isAvailableOffline {
-                await MainActor.run { [weak self] in
-                    self?.player.notifyTrackLiked(dbTrack)
-                    self?.downloads.enqueue([dbTrack])
-                }
-            }
         }
     }
 
@@ -642,10 +725,7 @@ final class AppContainer: ObservableObject {
         let current = feedback(for: trackID)
         let next: TrackFeedbackStatus = (current == .disliked) ? .neutral : .disliked
         feedbackMap[trackID] = next
-        if current == .liked {
-            likedTracks.removeAll { $0.id == trackID }
-            smartPlaylistCounts[.liked] = likedTracks.count
-        }
+
         if next == .disliked {
             if let matchedTrack = tracks.first(where: { $0.id == trackID })
                 ?? player.queueItems.first(where: { $0.track.id == trackID })?.track {
@@ -654,20 +734,66 @@ final class AppContainer: ObservableObject {
             if player.currentTrack?.id == trackID {
                 player.nextTrack(userInitiated: true)
             }
+            showToast("Меньше такого")
+        } else {
+            showToast("Оценка снята")
         }
         Task.detached(priority: .utility) {
             DatabaseManager.shared.setFeedback(trackID: trackID, status: next)
         }
     }
 
+    func requestShareTrack(_ track: Track) {
+        theme.triggerHaptic(.light)
+        Task { [weak self] in
+            let result = await TrackShareService.shared.prepareShareItem(for: track)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                switch result {
+                case .file(let url):
+                    self.shareSheetItem = ShareSheetItem(activityItems: [url])
+                case .notDownloaded(let fallbackURL):
+                    self.showToast("Сначала скачайте трек для отправки файлом")
+                    if let fallbackURL {
+                        self.shareFallbackURL = fallbackURL
+                        self.showShareFallbackAlert = true
+                    }
+                }
+            }
+        }
+    }
+
+    private func applyAnalyzedLoudnessInMemory(trackID: String, loudnessDB: Double, peakLinear: Double) {
+        if let idx = tracks.firstIndex(where: { $0.id == trackID }) {
+            tracks[idx].loudnessDB = loudnessDB
+            tracks[idx].peakLinear = peakLinear
+        }
+        if let idx = downloadedTracks.firstIndex(where: { $0.id == trackID }) {
+            downloadedTracks[idx].loudnessDB = loudnessDB
+            downloadedTracks[idx].peakLinear = peakLinear
+        }
+        if let idx = favoriteTracks.firstIndex(where: { $0.id == trackID }) {
+            favoriteTracks[idx].loudnessDB = loudnessDB
+            favoriteTracks[idx].peakLinear = peakLinear
+        }
+    }
+
     func startWave(mode: WaveMode, seedTrack: Track? = nil, moreDiscovery: Bool = false) {
-        let offlineOnly = !network.isConnected
+        let offlineOnly = (networkQuality.mode == .offlineOnly)
         let allTracksSnapshot = tracks
         let effectiveSeed = seedTrack ?? player.currentTrack
         Task.detached(priority: .utility) { [weak self] in
+            let poolForQueue: [Track]
+            if offlineOnly {
+                poolForQueue = allTracksSnapshot.filter {
+                    $0.isAvailableOffline && StorageManager.shared.verifyAudioExistsOnDisk(for: $0)
+                }
+            } else {
+                poolForQueue = allTracksSnapshot
+            }
             let waveQueue = RecommendationEngine.shared.buildQueue(
                 mode: mode,
-                allTracks: allTracksSnapshot,
+                allTracks: poolForQueue,
                 seedTrack: effectiveSeed,
                 offlineOnly: offlineOnly,
                 limit: 60,
@@ -680,7 +806,11 @@ final class AppContainer: ObservableObject {
                     return
                 }
                 self.player.playQueue(waveQueue, startIndex: 0, waveMode: mode, moreDiscovery: moreDiscovery)
-                self.showToast(moreDiscovery && mode == .myWave ? "Запущена «Моя волна» (больше нового)" : "Запущена «\(mode.rawValue)»")
+                if offlineOnly && mode == .myWave {
+                    self.showToast("Нет сети / EDGE — играем офлайн-треки")
+                } else {
+                    self.showToast(moreDiscovery && mode == .myWave ? "Запущена «Моя волна» (больше нового)" : "Запущена «\(mode.rawValue)»")
+                }
             }
         }
     }
@@ -719,8 +849,8 @@ final class AppContainer: ObservableObject {
         if let rIdx = recentlyPlayed.firstIndex(where: { $0.id == trackID }) {
             applyOptimistic(&recentlyPlayed[rIdx])
         }
-        if let lIdx = likedTracks.firstIndex(where: { $0.id == trackID }) {
-            applyOptimistic(&likedTracks[lIdx])
+        if let lIdx = favoriteTracks.firstIndex(where: { $0.id == trackID }) {
+            applyOptimistic(&favoriteTracks[lIdx])
         }
         if let dIdx = downloadedTracks.firstIndex(where: { $0.id == trackID }) {
             applyOptimistic(&downloadedTracks[dIdx])
@@ -1216,7 +1346,7 @@ final class AppContainer: ObservableObject {
         case .recentlyAdded:
             return Array(tracks.prefix(40))
         case .liked:
-            return likedTracks
+            return favoriteTracks
         case .soundCloud:
             return tracks.filter { $0.sourceID == "soundcloud" }
         case .youtubeMusic:
@@ -1297,7 +1427,8 @@ final class AppContainer: ObservableObject {
         let tid = track.id
         tracks.removeAll { $0.id == tid }
         recentlyPlayed.removeAll { $0.id == tid }
-        likedTracks.removeAll { $0.id == tid }
+        favoriteTracks.removeAll { $0.id == tid }
+        favoriteTrackIDs.remove(tid)
         downloadedTracks.removeAll { $0.id == tid }
         downloadActiveTracks.removeAll { $0.id == tid }
         downloadQueuedTracks.removeAll { $0.id == tid }

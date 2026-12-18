@@ -1346,6 +1346,7 @@ final class DownloadManager: ObservableObject {
                 fileSize: fileSize,
                 error: nil
             )
+            LoudnessAnalyzer.shared.analyzeTrackIfNeeded(trackID: trackID, relativeAudioPath: relativePath)
             await MainActor.run { [weak self] in
                 guard let self = self else { return }
                 self.validatingTasks.removeValue(forKey: trackID)

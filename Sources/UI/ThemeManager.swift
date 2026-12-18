@@ -632,15 +632,15 @@ enum ArtworkColorExtractor {
             return cached
         }
 
-        // Noble cool lavender-silvery-violet halo for bright/white/grayscale covers
+        // Noble bright lavender-silvery-indigo halo for bright/white/grayscale covers
         let neutralSlate = [
-            Color(red: 0.48, green: 0.42, blue: 0.72),
-            Color(red: 0.30, green: 0.24, blue: 0.56),
-            Color(red: 0.16, green: 0.14, blue: 0.32)
+            Color(red: 0.62, green: 0.56, blue: 0.96),
+            Color(red: 0.42, green: 0.34, blue: 0.84),
+            Color(red: 0.24, green: 0.18, blue: 0.58)
         ]
 
         guard let cgImage = image?.cgImage else {
-            return [fallbackAccent.opacity(0.68), fallbackAccent.opacity(0.45), fallbackAccent.opacity(0.28)]
+            return [fallbackAccent.opacity(0.88), fallbackAccent.opacity(0.62), fallbackAccent.opacity(0.36)]
         }
 
         let width = 12
@@ -678,30 +678,30 @@ enum ArtworkColorExtractor {
             totalLum += lum
             pixelCount += 1
 
-            if maxC > 0.10 && minC < 0.90 && sat >= 0.14 {
+            if maxC > 0.08 && minC < 0.92 && sat >= 0.14 {
                 colorfulSamples.append((r, g, b, sat, lum))
             }
         }
 
         let result: [Color]
         if colorfulSamples.count >= 3 {
-            let sorted = colorfulSamples.sorted { ($0.sat * (0.4 + 0.6 * $0.lum)) > ($1.sat * (0.4 + 0.6 * $1.lum)) }
-            let primary = normalizeGlowRGB(sorted[0], targetMin: 0.38, targetMax: 0.88)
+            let sorted = colorfulSamples.sorted { ($0.sat * (0.35 + 0.65 * $0.lum)) > ($1.sat * (0.35 + 0.65 * $0.lum)) }
+            let primary = normalizeGlowRGB(sorted[0], minSaturation: 0.72, minBrightness: 0.80, maxBrightness: 0.98)
             let secondaryRaw = sorted[min(sorted.count / 3, sorted.count - 1)]
-            let secondary = normalizeGlowRGB(secondaryRaw, targetMin: 0.28, targetMax: 0.72)
+            let secondary = normalizeGlowRGB(secondaryRaw, minSaturation: 0.68, minBrightness: 0.72, maxBrightness: 0.92)
             let tertiaryRaw = sorted[min((sorted.count * 2) / 3, sorted.count - 1)]
-            let tertiary = normalizeGlowRGB(tertiaryRaw, targetMin: 0.18, targetMax: 0.54)
+            let tertiary = normalizeGlowRGB(tertiaryRaw, minSaturation: 0.62, minBrightness: 0.56, maxBrightness: 0.82)
             result = [primary, secondary, tertiary]
         } else {
-            // Bright/white/grayscale cover art -> luminous cool lavender-silvery / deep violet halo
+            // Bright/white/grayscale cover art -> luminous cool lavender-silvery / deep indigo halo
             let avgLum = pixelCount > 0 ? totalLum / Double(pixelCount) : 0.5
-            if avgLum > 0.62 {
+            if avgLum > 0.55 {
                 result = neutralSlate
             } else {
                 result = [
-                    Color(red: 0.36, green: 0.32, blue: 0.58),
-                    Color(red: 0.22, green: 0.19, blue: 0.42),
-                    Color(red: 0.12, green: 0.11, blue: 0.24)
+                    Color(red: 0.54, green: 0.46, blue: 0.90),
+                    Color(red: 0.36, green: 0.28, blue: 0.74),
+                    Color(red: 0.20, green: 0.16, blue: 0.46)
                 ]
             }
         }
@@ -719,30 +719,20 @@ enum ArtworkColorExtractor {
 
     private static func normalizeGlowRGB(
         _ sample: (r: Double, g: Double, b: Double, sat: Double, lum: Double),
-        targetMin: Double,
-        targetMax: Double
+        minSaturation: Double,
+        minBrightness: Double,
+        maxBrightness: Double
     ) -> Color {
-        let avg = (sample.r + sample.g + sample.b) / 3.0
-        // Slight saturation boost while clamping luminance to prevent over-exposure on OLED
-        let satBoost = 1.15
-        let rBoost = avg + (sample.r - avg) * satBoost
-        let gBoost = avg + (sample.g - avg) * satBoost
-        let bBoost = avg + (sample.b - avg) * satBoost
-
-        let maxChannel = max(rBoost, max(gBoost, bBoost), 0.001)
-        let scale: Double
-        if maxChannel > targetMax {
-            scale = targetMax / maxChannel
-        } else if maxChannel < targetMin {
-            scale = targetMin / maxChannel
-        } else {
-            scale = 1.0
+        var h: CGFloat = 0
+        var s: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 1
+        let uiColor = UIColor(red: sample.r, green: sample.g, blue: sample.b, alpha: 1.0)
+        if uiColor.getHue(&h, saturation: &s, brightness: &b, alpha: &a) {
+            let boostedSat = min(max(Double(s), minSaturation), 0.96)
+            let boostedBright = min(max(Double(b), minBrightness), maxBrightness)
+            return Color(UIColor(hue: h, saturation: boostedSat, brightness: boostedBright, alpha: 1.0))
         }
-
-        return Color(
-            red: min(max(rBoost * scale, 0), 1),
-            green: min(max(gBoost * scale, 0), 1),
-            blue: min(max(bBoost * scale, 0), 1)
-        )
+        return Color(red: sample.r, green: sample.g, blue: sample.b)
     }
 }

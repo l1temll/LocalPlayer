@@ -170,29 +170,16 @@ final class AudioEffectsEngine: ObservableObject {
     private func installBeatTapIfNeeded() {
         guard !hasBeatTap else { return }
         hasBeatTap = true
-        reverb.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
+        timePitch.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
             guard AudioBeatStore.shared.shouldProcessAudioTap,
-                  AudioBeatStore.shared.canDispatchAudioTapSample(now: CACurrentMediaTime()),
                   let channelData = buffer.floatChannelData else { return }
             let frameCount = Int(buffer.frameLength)
             guard frameCount > 0 else { return }
-            let samples = channelData[0]
-            var lp: Float = 0
-            var sumSq: Float = 0
-            let strideStep = max(1, frameCount / 256)
-            var count = 0
-            var idx = 0
-            while idx < frameCount {
-                let s = samples[idx]
-                lp += 0.18 * (s - lp)
-                sumSq += lp * lp
-                count += 1
-                idx += strideStep
-            }
-            guard count > 0 else { return }
-            let rms = sqrtf(sumSq / Float(count))
-            let normalized = Double(min(max(rms * 5.2, 0), 1))
-            AudioBeatStore.shared.pushAudioEngineLevel(normalized)
+            AudioBeatStore.shared.processAudioThreadSamples(
+                channelData[0],
+                frameCount: frameCount,
+                sampleRate: buffer.format.sampleRate
+            )
         }
     }
 
@@ -486,6 +473,10 @@ final class AudioEffectsEngine: ObservableObject {
 
     func setMasterVolume(_ vol: Float) {
         subMixer.outputVolume = min(max(vol, 0), 1)
+    }
+
+    func setNormalizationGainDB(_ gainDB: Float) {
+        eq.globalGain = min(max(gainDB, -24.0), 12.0)
     }
 
     func seek(to seconds: Double) {

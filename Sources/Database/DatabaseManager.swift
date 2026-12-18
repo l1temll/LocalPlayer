@@ -100,12 +100,17 @@ final class DatabaseManager: @unchecked Sendable {
             artist_key TEXT,
             featured_artist_keys TEXT,
             version_tag TEXT,
+            loudness_db REAL,
+            peak_linear REAL,
+            is_favorite INTEGER NOT NULL DEFAULT 0,
+            favorited_at REAL,
             UNIQUE(source_id, remote_id)
         );
         CREATE INDEX IF NOT EXISTS idx_tracks_source ON tracks(source_id, remote_id);
         CREATE INDEX IF NOT EXISTS idx_tracks_hash ON tracks(content_hash);
         CREATE INDEX IF NOT EXISTS idx_tracks_state ON tracks(download_state);
         CREATE INDEX IF NOT EXISTS idx_tracks_artist_key ON tracks(artist_key);
+        CREATE INDEX IF NOT EXISTS idx_tracks_favorites ON tracks(is_favorite, favorited_at DESC);
 
         CREATE TABLE IF NOT EXISTS playlists (
             id TEXT PRIMARY KEY,
@@ -289,6 +294,29 @@ final class DatabaseManager: @unchecked Sendable {
             """)
             executeUnsafe("PRAGMA user_version = 5;")
         }
+        if version < 6 {
+            let newCols: [(String, String)] = [
+                ("loudness_db", "REAL"),
+                ("peak_linear", "REAL"),
+                ("is_favorite", "INTEGER NOT NULL DEFAULT 0"),
+                ("favorited_at", "REAL")
+            ]
+            for (col, type) in newCols where !columnExistsUnsafe(table: "tracks", column: col) {
+                executeUnsafe("ALTER TABLE tracks ADD COLUMN \(col) \(type);")
+            }
+            executeUnsafe("CREATE INDEX IF NOT EXISTS idx_tracks_favorites ON tracks(is_favorite, favorited_at DESC);")
+            executeUnsafe("""
+                UPDATE tracks
+                SET is_favorite = 1,
+                    favorited_at = COALESCE(
+                        (SELECT tf.updated_at FROM track_feedback tf WHERE tf.track_id = tracks.id AND tf.status = 1),
+                        date_added
+                    )
+                WHERE id IN (SELECT track_id FROM track_feedback WHERE status = 1)
+                  AND is_favorite = 0;
+            """)
+            executeUnsafe("PRAGMA user_version = 6;")
+        }
     }
 
     // MARK: - Binding Helpers
@@ -314,6 +342,19 @@ final class DatabaseManager: @unchecked Sendable {
     private func colText(_ stmt: OpaquePointer?, _ index: Int32) -> String? {
         guard let cStr = sqlite3_column_text(stmt, index) else { return nil }
         return String(cString: cStr)
+    }
+
+    private func colDoubleOptional(_ stmt: OpaquePointer?, _ index: Int32) -> Double? {
+        guard sqlite3_column_type(stmt, index) != SQLITE_NULL else { return nil }
+        return sqlite3_column_double(stmt, index)
+    }
+
+    private func bindDoubleOptional(_ stmt: OpaquePointer?, _ index: Int32, _ value: Double?) {
+        if let v = value, v.isFinite {
+            sqlite3_bind_double(stmt, index, v)
+        } else {
+            sqlite3_bind_null(stmt, index)
+        }
     }
 
     private func colBlob(_ stmt: OpaquePointer?, _ index: Int32) -> Data? {
@@ -377,7 +418,11 @@ final class DatabaseManager: @unchecked Sendable {
             cleanTitle: cleanTitle?.isEmpty == false ? cleanTitle : nil,
             artistKey: artistKey?.isEmpty == false ? artistKey : nil,
             featuredArtistKeys: decodeFeaturedKeys(colText(stmt, 25)),
-            versionTag: colText(stmt, 26)
+            versionTag: colText(stmt, 26),
+            loudnessDB: colDoubleOptional(stmt, 27),
+            peakLinear: colDoubleOptional(stmt, 28),
+            isFavorite: sqlite3_column_int(stmt, 29) == 1,
+            favoritedAt: colDoubleOptional(stmt, 30)
         )
     }
 
@@ -386,7 +431,8 @@ final class DatabaseManager: @unchecked Sendable {
         remote_url, artwork_remote_url, relative_artwork_path, relative_audio_path,
         hls_bookmark_data, hls_relative_path, content_hash, format, file_size,
         download_state, download_error, date_added, is_discovery,
-        canonical_artist, clean_title, artist_key, featured_artist_keys, version_tag
+        canonical_artist, clean_title, artist_key, featured_artist_keys, version_tag,
+        loudness_db, peak_linear, is_favorite, favorited_at
     """
 
     // MARK: - Tracks CRUD
@@ -509,7 +555,7 @@ final class DatabaseManager: @unchecked Sendable {
 
         let insertSQL = """
         INSERT INTO tracks (\(Self.trackColumns))
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
         if sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil) == SQLITE_OK {
@@ -540,6 +586,10 @@ final class DatabaseManager: @unchecked Sendable {
             bindText(stmt, 25, meta.artistKey)
             bindText(stmt, 26, featuredJSON)
             bindText(stmt, 27, meta.versionTag)
+            bindDoubleOptional(stmt, 28, track.loudnessDB)
+            bindDoubleOptional(stmt, 29, track.peakLinear)
+            sqlite3_bind_int(stmt, 30, track.isFavorite ? 1 : 0)
+            bindDoubleOptional(stmt, 31, track.favoritedAt)
             stepWriteUnsafe(stmt, context: "upsertTrack.insert")
         }
         sqlite3_finalize(stmt)
@@ -1363,6 +1413,108 @@ final class DatabaseManager: @unchecked Sendable {
             if status == .liked {
                 clearDiscoveryFlagUnsafe(trackID: trackID)
             }
+        }
+    }
+
+    func setFavorite(trackID: String, isFavorite: Bool, favoritedAt: TimeInterval = Date().timeIntervalSince1970) {
+        queue.sync {
+            guard let db = db else { return }
+            let sql = """
+            UPDATE tracks
+            SET is_favorite = ?,
+                favorited_at = ?\(isFavorite ? ", is_discovery = 0" : "")
+            WHERE id = ?;
+            """
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                sqlite3_bind_int(stmt, 1, isFavorite ? 1 : 0)
+                if isFavorite {
+                    sqlite3_bind_double(stmt, 2, favoritedAt)
+                } else {
+                    sqlite3_bind_null(stmt, 2)
+                }
+                bindText(stmt, 3, trackID)
+                stepWriteUnsafe(stmt, context: "setFavorite")
+            }
+            sqlite3_finalize(stmt)
+        }
+    }
+
+    func fetchFavoriteTracks() -> [Track] {
+        queue.sync {
+            guard let db = db else { return [] }
+            let sql = """
+            SELECT \(Self.trackColumns)
+            FROM tracks
+            WHERE is_favorite = 1
+            ORDER BY COALESCE(favorited_at, date_added) DESC;
+            """
+            var stmt: OpaquePointer?
+            var list: [Track] = []
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    list.append(readTrack(stmt))
+                }
+            }
+            sqlite3_finalize(stmt)
+            return list
+        }
+    }
+
+    func updateTrackLoudness(trackID: String, loudnessDB: Double, peakLinear: Double) {
+        queue.sync {
+            guard let db = db else { return }
+            let sql = "UPDATE tracks SET loudness_db = ?, peak_linear = ? WHERE id = ?;"
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                sqlite3_bind_double(stmt, 1, loudnessDB)
+                sqlite3_bind_double(stmt, 2, peakLinear)
+                bindText(stmt, 3, trackID)
+                stepWriteUnsafe(stmt, context: "updateTrackLoudness")
+            }
+            sqlite3_finalize(stmt)
+        }
+    }
+
+    func fetchNextTrackNeedingLoudnessAnalysis(excludingIDs: Set<String> = []) -> Track? {
+        queue.sync {
+            guard let db = db else { return nil }
+            let sql: String
+            if excludingIDs.isEmpty {
+                sql = """
+                SELECT \(Self.trackColumns)
+                FROM tracks
+                WHERE download_state = 'downloaded'
+                  AND relative_audio_path IS NOT NULL
+                  AND loudness_db IS NULL
+                ORDER BY date_added DESC
+                LIMIT 1;
+                """
+            } else {
+                let placeholders = Array(repeating: "?", count: excludingIDs.count).joined(separator: ",")
+                sql = """
+                SELECT \(Self.trackColumns)
+                FROM tracks
+                WHERE download_state = 'downloaded'
+                  AND relative_audio_path IS NOT NULL
+                  AND loudness_db IS NULL
+                  AND id NOT IN (\(placeholders))
+                ORDER BY date_added DESC
+                LIMIT 1;
+                """
+            }
+            var stmt: OpaquePointer?
+            var result: Track?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                for (idx, eid) in excludingIDs.enumerated() {
+                    bindText(stmt, Int32(idx + 1), eid)
+                }
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    result = readTrack(stmt)
+                }
+            }
+            sqlite3_finalize(stmt)
+            return result
         }
     }
 

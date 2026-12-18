@@ -99,7 +99,7 @@ enum SmartPlaylistKind: String, CaseIterable, Identifiable, Sendable {
         case .topMonth: return "Самые прослушиваемые за 30 дней"
         case .neverPlayed: return "Ещё не звучали в плеере"
         case .recentlyAdded: return "Последние 40 добавленных"
-        case .liked: return "Отмеченные звёздочкой"
+        case .liked: return "Добавленные звёздочкой ★"
         case .soundCloud: return "Треки из SoundCloud"
         case .youtubeMusic: return "Треки из YouTube Music"
         case .localFiles: return "Импортированные аудиофайлы"
@@ -174,6 +174,10 @@ struct Track: Identifiable, Hashable, Codable, Sendable {
     var artistKey: String? = nil
     var featuredArtistKeys: [String] = []
     var versionTag: String? = nil
+    var loudnessDB: Double? = nil
+    var peakLinear: Double? = nil
+    var isFavorite: Bool = false
+    var favoritedAt: TimeInterval? = nil
 
     init(
         id: String,
@@ -202,7 +206,11 @@ struct Track: Identifiable, Hashable, Codable, Sendable {
         cleanTitle: String? = nil,
         artistKey: String? = nil,
         featuredArtistKeys: [String] = [],
-        versionTag: String? = nil
+        versionTag: String? = nil,
+        loudnessDB: Double? = nil,
+        peakLinear: Double? = nil,
+        isFavorite: Bool = false,
+        favoritedAt: TimeInterval? = nil
     ) {
         self.id = id
         self.title = title
@@ -231,6 +239,10 @@ struct Track: Identifiable, Hashable, Codable, Sendable {
         self.artistKey = artistKey
         self.featuredArtistKeys = featuredArtistKeys
         self.versionTag = versionTag
+        self.loudnessDB = loudnessDB
+        self.peakLinear = peakLinear
+        self.isFavorite = isFavorite
+        self.favoritedAt = favoritedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -262,6 +274,10 @@ struct Track: Identifiable, Hashable, Codable, Sendable {
         artistKey = try c.decodeIfPresent(String.self, forKey: .artistKey)
         featuredArtistKeys = try c.decodeIfPresent([String].self, forKey: .featuredArtistKeys) ?? []
         versionTag = try c.decodeIfPresent(String.self, forKey: .versionTag)
+        loudnessDB = try c.decodeIfPresent(Double.self, forKey: .loudnessDB)
+        peakLinear = try c.decodeIfPresent(Double.self, forKey: .peakLinear)
+        isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
+        favoritedAt = try c.decodeIfPresent(TimeInterval.self, forKey: .favoritedAt)
     }
 
     var isAvailableOffline: Bool {

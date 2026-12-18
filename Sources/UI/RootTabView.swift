@@ -22,6 +22,7 @@ enum AppNavRoute: Hashable {
     case artistsList
     case albumsList
     case songsCollection(title: String, mode: SongsCollectionView.Mode)
+    case favorites
     case playlistDetail(Playlist)
     case smartPlaylist(SmartPlaylistKind)
     case artistDetail(ArtistGroup)
@@ -85,7 +86,13 @@ extension View {
             case .albumsList:
                 AlbumsListView()
             case .songsCollection(let title, let mode):
-                SongsCollectionView(title: title, sourceMode: mode)
+                if mode == .liked {
+                    FavoritesPlaylistView()
+                } else {
+                    SongsCollectionView(title: title, sourceMode: mode)
+                }
+            case .favorites:
+                FavoritesPlaylistView()
             case .playlistDetail(let playlist):
                 PlaylistDetailView(playlist: playlist)
             case .smartPlaylist(let kind):
@@ -210,6 +217,26 @@ struct RootTabView: View {
         }
         .sheet(item: $container.addToPlaylistTrack) { track in
             AddToPlaylistSheet(track: track)
+        }
+        .sheet(item: $container.shareSheetItem) { item in
+            ShareActivitySheet(activityItems: item.activityItems)
+        }
+        .confirmationDialog(
+            "Трек не скачан на устройство",
+            isPresented: $container.showShareFallbackAlert,
+            titleVisibility: .visible
+        ) {
+            if let fallbackURL = container.shareFallbackURL {
+                Button("Поделиться ссылкой") {
+                    container.shareSheetItem = ShareSheetItem(activityItems: [fallbackURL])
+                    container.shareFallbackURL = nil
+                }
+            }
+            Button("Отмена", role: .cancel) {
+                container.shareFallbackURL = nil
+            }
+        } message: {
+            Text("Сначала скачайте трек для отправки аудиофайлом, либо отправьте ссылку.")
         }
     }
 

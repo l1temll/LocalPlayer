@@ -50,7 +50,7 @@ struct TrackRowView: View {
 
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 5) {
-                            if container.feedback(for: track.id) == .liked {
+                            if container.isFavorite(track.id) {
                                 Image(systemName: "star.fill")
                                     .font(.system(size: 9))
                                     .foregroundStyle(theme.accentColor)
@@ -186,10 +186,29 @@ struct TrackRowView: View {
         }
 
         Button {
+            container.toggleFavorite(track)
+        } label: {
+            let fav = container.isFavorite(track.id)
+            Label(fav ? "Убрать из Избранного" : "В Избранное", systemImage: fav ? "star.slash" : "star")
+        }
+
+        let fb = container.feedback(for: track.id)
+        Button {
             container.toggleLike(trackID: track.id)
         } label: {
-            let liked = container.feedback(for: track.id) == .liked
-            Label(liked ? "Убрать из избранного" : "В избранное", systemImage: liked ? "star.slash" : "star")
+            Label(fb == .liked ? "Убрать «Нравится»" : "Нравится", systemImage: fb == .liked ? "hand.thumbsup.fill" : "hand.thumbsup")
+        }
+
+        Button {
+            container.toggleDislike(trackID: track.id)
+        } label: {
+            Label(fb == .disliked ? "Убрать «Не нравится»" : "Не нравится", systemImage: fb == .disliked ? "hand.thumbsdown.fill" : "hand.thumbsdown")
+        }
+
+        Button {
+            container.requestShareTrack(track)
+        } label: {
+            Label("Поделиться файлом", systemImage: "square.and.arrow.up")
         }
 
         Button {

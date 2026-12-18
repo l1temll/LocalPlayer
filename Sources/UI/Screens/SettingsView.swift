@@ -9,6 +9,7 @@ struct SettingsView: View {
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var effects: AudioEffectsEngine
     @EnvironmentObject private var theme: ThemeManager
+    @ObservedObject private var networkQuality = NetworkQualityMonitor.shared
 
     var path: Binding<NavigationPath>? = nil
     var isPresentedAsSheet: Bool = false
@@ -118,6 +119,15 @@ struct SettingsView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.pressScale)
+
+                            settingsDivider
+
+                            Toggle("Нормализация громкости", isOn: $player.soundCheckEnabled)
+                                .font(.system(size: 15.5, weight: .regular))
+                                .foregroundStyle(LplayPalette.primaryText)
+                                .tint(theme.accentColor)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 11)
 
                             settingsDivider
 
@@ -250,6 +260,15 @@ struct SettingsView: View {
                             settingsDivider
 
                             Toggle("Подмешивать похожие треки из сети в волну", isOn: $player.mixOnlineRecommendations)
+                                .font(.system(size: 15.5, weight: .regular))
+                                .foregroundStyle(LplayPalette.primaryText)
+                                .tint(theme.accentColor)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 11)
+
+                            settingsDivider
+
+                            Toggle("Авто-офлайн при EDGE и слабой сети", isOn: $networkQuality.autoOfflineOnPoorNetwork)
                                 .font(.system(size: 15.5, weight: .regular))
                                 .foregroundStyle(LplayPalette.primaryText)
                                 .tint(theme.accentColor)

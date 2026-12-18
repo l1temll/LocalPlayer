@@ -63,6 +63,12 @@ final class AudioPlayerManager: ObservableObject {
             activePlayer.currentItem?.preferredPeakBitRate = peak
         }
     }
+    @Published var soundCheckEnabled: Bool = true {
+        didSet {
+            UserDefaults.standard.set(soundCheckEnabled, forKey: "lp_sound_check_enabled")
+            applySoundCheckToCurrentTrack()
+        }
+    }
     @Published private(set) var playbackBadge: String = ""
     @Published private(set) var lastError: String?
     @Published private(set) var activeWaveMode: WaveMode?
@@ -82,6 +88,7 @@ final class AudioPlayerManager: ObservableObject {
 
     var onHistoryUpdated: (() -> Void)?
     var onLibraryDiscoveredTracks: (() -> Void)?
+    var onShowToast: ((String) -> Void)?
 
     // Dual AVPlayer architecture for seamless crossfade
     private let primaryPlayer = AVPlayer()
@@ -180,6 +187,10 @@ final class AudioPlayerManager: ObservableObject {
     private var networkInterfaceChangedAt: Date?
     private var lastKnownIsWiFi: Bool = NetworkMonitor.shared.isWiFi
     private var networkCancellable: AnyCancellable?
+    private var networkQualityCancellable: AnyCancellable?
+    private var streamReadyTimeoutTask: Task<Void, Never>?
+    private var currentTrackSoundCheckLinear: Float = 1.0
+    private var lastOfflineToastAt: Date = .distantPast
 
     private var trackStartedAt: TimeInterval = 0
     private var accumulatedListenTime: Double = 0
@@ -200,6 +211,9 @@ final class AudioPlayerManager: ObservableObject {
             let stored = UserDefaults.standard.double(forKey: "lp_crossfade_seconds")
             self.crossfadeSeconds = min(max(stored, 1.0), 10.0)
         }
+        if UserDefaults.standard.object(forKey: "lp_sound_check_enabled") != nil {
+            self.soundCheckEnabled = UserDefaults.standard.bool(forKey: "lp_sound_check_enabled")
+        }
 
         primaryPlayer.automaticallyWaitsToMinimizeStalling = true
         secondaryPlayer.automaticallyWaitsToMinimizeStalling = true
@@ -216,6 +230,7 @@ final class AudioPlayerManager: ObservableObject {
         observePeriodicTime()
         observeTimeControlStatus()
         observeNetworkInterfaceChanges()
+        observeNetworkQualityChanges()
         restoreSavedQueueAsync()
     }
 
@@ -437,7 +452,7 @@ final class AudioPlayerManager: ObservableObject {
         persistQueueState()
         loadAndPlayCurrent(autoPlay: true)
 
-        if waveMode == .myWave && NetworkMonitor.shared.isConnected && mixOnlineRecommendations {
+        if waveMode == .myWave && NetworkQualityMonitor.shared.mode == .online && mixOnlineRecommendations {
             enrichMyWaveOnline(generation: queueGeneration, seed: currentTrack, moreDiscovery: self.waveMoreDiscovery)
         }
     }
@@ -635,7 +650,8 @@ final class AudioPlayerManager: ObservableObject {
             return
         }
         activateAudioSession()
-        fadeAVPlayerVolume(activePlayer, from: 0.0, to: 1.0, duration: 0.25, pauseAfterFade: false)
+        let targetVol = currentTrackSoundCheckLinear
+        fadeAVPlayerVolume(activePlayer, from: 0.0, to: targetVol, duration: 0.25, pauseAfterFade: false)
         let targetRate = currentEffectiveAVPlayerRate()
         activePlayer.play()
         if targetRate != 1.0 {
@@ -650,6 +666,8 @@ final class AudioPlayerManager: ObservableObject {
 
     func pause() {
         autoSkipTask?.cancel()
+        streamReadyTimeoutTask?.cancel()
+        streamReadyTimeoutTask = nil
         cancelCrossfade()
         endResolveBackgroundTask()
         endTransitionBackgroundTask()
@@ -673,6 +691,8 @@ final class AudioPlayerManager: ObservableObject {
         queueGeneration = UUID()
         loadTask?.cancel()
         autoSkipTask?.cancel()
+        streamReadyTimeoutTask?.cancel()
+        streamReadyTimeoutTask = nil
         waveEnrichTask?.cancel()
         smartShuffleTask?.cancel()
         sessionAdaptTask?.cancel()
@@ -783,7 +803,50 @@ final class AudioPlayerManager: ObservableObject {
             player.volume = end
             if pauseAfterFade {
                 player.pause()
-                player.volume = 1.0
+                player.volume = self.currentTrackSoundCheckLinear
+            }
+        }
+    }
+
+    func applySoundCheckToCurrentTrack() {
+        guard let track = currentTrack else { return }
+        updateSoundCheckParameters(for: track, isStream: !currentLoadIsOffline)
+    }
+
+    private func updateSoundCheckParameters(for track: Track, isStream: Bool) {
+        let norm = LoudnessAnalyzer.normalizationGain(
+            loudnessDB: track.loudnessDB,
+            peakLinear: track.peakLinear,
+            enabled: soundCheckEnabled,
+            isStream: isStream
+        )
+        let avVol = min(max(norm.linear, 0.15), 1.0)
+        currentTrackSoundCheckLinear = avVol
+
+        if isUsingEffectsEngine {
+            effectsEngine.setNormalizationGainDB(norm.gainDB)
+        } else if !isCrossfading {
+            activePlayer.volume = avVol
+        }
+    }
+
+    private func scheduleLazyLoudnessAnalysisIfNeeded(for track: Track) {
+        guard track.loudnessDB == nil, let rel = track.relativeAudioPath else { return }
+        let trackID = track.id
+        LoudnessAnalyzer.shared.analyzeTrackIfNeeded(trackID: trackID, relativeAudioPath: rel) { [weak self] tid, ldb, peak in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for idx in self.queueItems.indices where self.queueItems[idx].track.id == tid {
+                    self.queueItems[idx].track.loudnessDB = ldb
+                    self.queueItems[idx].track.peakLinear = peak
+                }
+                for idx in self.originalQueue.indices where self.originalQueue[idx].track.id == tid {
+                    self.originalQueue[idx].track.loudnessDB = ldb
+                    self.originalQueue[idx].track.peakLinear = peak
+                }
+                if self.currentTrack?.id == tid {
+                    self.applySoundCheckToCurrentTrack()
+                }
             }
         }
     }
@@ -795,8 +858,8 @@ final class AudioPlayerManager: ObservableObject {
         crossfadeTask = nil
         isCrossfading = false
         crossfadedFromTrackID = nil
-        primaryPlayer.volume = 1.0
-        secondaryPlayer.volume = 1.0
+        primaryPlayer.volume = currentTrackSoundCheckLinear
+        secondaryPlayer.volume = currentTrackSoundCheckLinear
         effectsEngine.setMasterVolume(1.0)
     }
 
@@ -858,8 +921,10 @@ final class AudioPlayerManager: ObservableObject {
             playbackBadge = "Офлайн • \(fmt) • EQ"
 
             do {
+                updateSoundCheckParameters(for: nextTrack, isStream: false)
                 try effectsEngine.crossfadeTo(url: fileURL, duration: fadeDuration)
                 currentLoadIsOffline = true
+                scheduleLazyLoudnessAnalysisIfNeeded(for: nextTrack)
                 startWatchdogIfNeeded()
                 startEngineTimeTaskIfNeeded()
                 updateNowPlayingInfo()
@@ -921,9 +986,11 @@ final class AudioPlayerManager: ObservableObject {
             playbackBadge = "Офлайн • \(fmt) • EQ"
 
             do {
+                updateSoundCheckParameters(for: nextTrack, isStream: false)
                 try effectsEngine.loadAndPlay(url: fileURL, startTime: 0, autoPlay: true, fadeInDuration: fadeDuration)
                 isUsingEffectsEngine = true
                 currentLoadIsOffline = true
+                scheduleLazyLoudnessAnalysisIfNeeded(for: nextTrack)
                 startWatchdogIfNeeded()
                 startEngineTimeTaskIfNeeded()
                 updateNowPlayingInfo()
@@ -952,6 +1019,11 @@ final class AudioPlayerManager: ObservableObject {
         startTelemetry(for: nextTrack.id)
         playbackBadge = nextBadge
         currentLoadIsOffline = nextIsOffline
+        updateSoundCheckParameters(for: nextTrack, isStream: !nextIsOffline)
+        if nextIsOffline {
+            scheduleLazyLoudnessAnalysisIfNeeded(for: nextTrack)
+        }
+        AudioTapProcessor.attachTapIfSupported(to: incomingItem)
 
         incomingItem.preferredForwardBufferDuration = 15.0
         let rate = currentEffectiveAVPlayerRate()
@@ -969,6 +1041,7 @@ final class AudioPlayerManager: ObservableObject {
         if rate != 1.0 { incomingPlayer.rate = rate }
         updateNowPlayingInfo()
 
+        let targetIncomingVol = currentTrackSoundCheckLinear
         let steps = max(Int(fadeDuration * 20), 6)
         let stepNs = UInt64((fadeDuration / Double(steps)) * 1_000_000_000)
 
@@ -981,9 +1054,9 @@ final class AudioPlayerManager: ObservableObject {
                 if wasFromEngine {
                     self?.effectsEngine.setMasterVolume(1.0 - smooth)
                 } else {
-                    outgoingPlayer.volume = 1.0 - smooth
+                    outgoingPlayer.volume = targetIncomingVol * (1.0 - smooth)
                 }
-                incomingPlayer.volume = smooth
+                incomingPlayer.volume = targetIncomingVol * smooth
             }
             guard let self = self, !Task.isCancelled else { return }
             if wasFromEngine {
@@ -992,9 +1065,9 @@ final class AudioPlayerManager: ObservableObject {
             } else {
                 outgoingPlayer.pause()
                 outgoingPlayer.replaceCurrentItem(with: nil)
-                outgoingPlayer.volume = 1.0
+                outgoingPlayer.volume = self.currentTrackSoundCheckLinear
             }
-            incomingPlayer.volume = 1.0
+            incomingPlayer.volume = self.currentTrackSoundCheckLinear
             self.isCrossfading = false
             self.crossfadedFromTrackID = nil
             self.persistQueueState()
@@ -1058,6 +1131,20 @@ final class AudioPlayerManager: ObservableObject {
         if !userInitiated && repeatMode == .one {
             seek(to: 0)
             play()
+            return
+        }
+
+        if NetworkQualityMonitor.shared.mode == .offlineOnly && (activeWaveMode == .myWave || isAutoplayEnabled) {
+            if let offlineIdx = findNextOfflineIndex(after: currentIndex) {
+                currentIndex = offlineIdx
+                persistQueueState()
+                loadAndPlayCurrent(autoPlay: true)
+                if (queueItems.count - currentIndex) <= 4 {
+                    refillEndlessWave(advanceOnFinish: false)
+                }
+            } else {
+                refillEndlessWave(advanceOnFinish: true)
+            }
             return
         }
 
@@ -1440,10 +1527,12 @@ final class AudioPlayerManager: ObservableObject {
         let generation = queueGeneration
         let mode = activeWaveMode ?? .myWave
         let seed = currentTrack
-        let isOnline = NetworkMonitor.shared.isConnected
+        let isOnline = (NetworkQualityMonitor.shared.mode == .online)
         let allowMixOnline = mixOnlineRecommendations
         let moreDiscovery = waveMoreDiscovery
         let streamTier = ProviderRegistry.shared.audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi)
+        let recentQueueIDs = Set(queueItems.suffix(30).map(\.track.id))
+        let recentQueueDedupKeys = Set(queueItems.suffix(45).map(\.track.dedupKey))
 
         Task.detached(priority: .utility) { [weak self] in
             defer {
@@ -1499,9 +1588,17 @@ final class AudioPlayerManager: ObservableObject {
             }
 
             let allTracks = DatabaseManager.shared.fetchAllTracks()
+            let candidatePool: [Track]
+            if !isOnline {
+                candidatePool = allTracks.filter {
+                    $0.isAvailableOffline && StorageManager.shared.verifyAudioExistsOnDisk(for: $0)
+                }
+            } else {
+                candidatePool = allTracks
+            }
             let localFresh = RecommendationEngine.shared.buildQueue(
                 mode: mode,
-                allTracks: allTracks,
+                allTracks: candidatePool,
                 seedTrack: seed,
                 offlineOnly: !isOnline,
                 limit: 24,
@@ -1515,8 +1612,8 @@ final class AudioPlayerManager: ObservableObject {
                     self.prefetchedAssets[tid] = entry
                 }
 
-                let existingQueueIDs = Set(self.queueItems.suffix(30).map(\.track.id))
-                let existingQueueDedupKeys = Set(self.queueItems.suffix(45).map(\.track.dedupKey))
+                let existingQueueIDs = recentQueueIDs.union(self.queueItems.suffix(30).map(\.track.id))
+                let existingQueueDedupKeys = recentQueueDedupKeys.union(self.queueItems.suffix(45).map(\.track.dedupKey))
                 let onlineFiltered = storedOnline.filter { !existingQueueIDs.contains($0.id) && !existingQueueDedupKeys.contains($0.dedupKey) }
                 let localFiltered = localFresh.filter { !existingQueueIDs.contains($0.id) && !existingQueueDedupKeys.contains($0.dedupKey) }
 
@@ -2332,6 +2429,8 @@ final class AudioPlayerManager: ObservableObject {
 
     private func loadAndPlayCurrent(autoPlay: Bool = true, forceStream: Bool = false) {
         loadTask?.cancel()
+        streamReadyTimeoutTask?.cancel()
+        streamReadyTimeoutTask = nil
         prefetchDelayTask?.cancel()
         activePrefetchTask?.cancel()
         activePrefetchTask = nil
@@ -2460,7 +2559,9 @@ final class AudioPlayerManager: ObservableObject {
                     if autoPlay { activateAudioSession() }
                     let startAt = pendingRestoreTime ?? 0
                     pendingRestoreTime = nil
+                    updateSoundCheckParameters(for: track, isStream: false)
                     try effectsEngine.loadAndPlay(url: fileURL, startTime: startAt, autoPlay: autoPlay, fadeInDuration: autoPlay ? 0.2 : 0)
+                    scheduleLazyLoudnessAnalysisIfNeeded(for: track)
                     let dur = effectsEngine.duration > 0 ? effectsEngine.duration : track.duration
                     progressStore.setExact(currentTime: startAt, duration: dur)
                     isPlaying = autoPlay
@@ -2523,13 +2624,17 @@ final class AudioPlayerManager: ObservableObject {
             return
         }
 
-        guard NetworkMonitor.shared.isConnected else {
-            lastError = "Нет интернета и трек не скачан офлайн"
+        guard NetworkQualityMonitor.shared.mode == .online else {
+            lastError = NetworkQualityMonitor.shared.isEDGEOr2G
+                ? "EDGE / 2G — включаем офлайн-режим"
+                : "Нет интернета и трек не скачан офлайн"
             isPlaying = false
             stopWatchdog()
             stopEngineTimeTask()
             endTransitionBackgroundTask()
-            if autoPlay, let nextOffline = findNextOfflineIndex(after: currentIndex) {
+            if autoPlay && (activeWaveMode == .myWave || isAutoplayEnabled) {
+                switchMyWaveToOfflineFallback(showToast: true)
+            } else if autoPlay, let nextOffline = findNextOfflineIndex(after: currentIndex) {
                 currentIndex = nextOffline
                 loadAndPlayCurrent(autoPlay: true)
             }
@@ -2563,6 +2668,7 @@ final class AudioPlayerManager: ObservableObject {
         playbackBadge = "Загрузка потока..."
         updateNowPlayingInfo()
         beginResolveBackgroundTask()
+        startStreamReadyTimeoutIfNeeded(generation: generation, loadToken: loadToken)
 
         let streamTier = ProviderRegistry.shared.audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi)
         let remoteURL = track.remoteURL.flatMap { URL(string: $0) }
@@ -2660,6 +2766,11 @@ final class AudioPlayerManager: ObservableObject {
                           self.queueGeneration == generation,
                           self.activeLoadToken == loadToken else { return }
                     self.isLoadingStream = false
+                    if self.activeWaveMode == .myWave && self.isNetworkFailureError(error) {
+                        NetworkQualityMonitor.shared.reportStreamingTimeoutOrFailure(durationSeconds: 90)
+                        self.switchMyWaveToOfflineFallback(showToast: true)
+                        return
+                    }
                     if timeoutSeconds != nil {
                         self.jumpToNearestOfflineOrNext()
                     } else {
@@ -2705,6 +2816,141 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     // MARK: - Ultra-Lightweight Watchdog (2s interval, in-memory time comparison)
+
+    private func observeNetworkQualityChanges() {
+        networkQualityCancellable = NetworkQualityMonitor.shared.$mode
+            .dropFirst()
+            .sink { [weak self] newMode in
+                guard let self else { return }
+                if newMode == .offlineOnly {
+                    self.waveEnrichTask?.cancel()
+                    self.smartShuffleTask?.cancel()
+                    self.sessionAdaptTask?.cancel()
+                    self.prefetchDelayTask?.cancel()
+                    self.activePrefetchTask?.cancel()
+                    self.warmingTask?.cancel()
+
+                    if self.activeWaveMode == .myWave,
+                       !self.currentLoadIsOffline,
+                       (self.isLoadingStream || self.stalledSince != nil || self.lastError != nil) {
+                        self.switchMyWaveToOfflineFallback(showToast: true)
+                    }
+                } else if newMode == .online {
+                    if self.activeWaveMode == .myWave && self.isPlaying && (self.queueItems.count - self.currentIndex) <= 3 {
+                        self.refillEndlessWave(advanceOnFinish: false)
+                    }
+                }
+            }
+    }
+
+    private func isNetworkFailureError(_ error: Error?) -> Bool {
+        guard let nsErr = error as NSError? else { return false }
+        if nsErr.domain == NSURLErrorDomain {
+            return true
+        }
+        return nsErr.code == NSURLErrorTimedOut
+            || nsErr.code == NSURLErrorNotConnectedToInternet
+            || nsErr.code == NSURLErrorNetworkConnectionLost
+            || nsErr.code == NSURLErrorCannotConnectToHost
+            || nsErr.code == NSURLErrorDNSLookupFailed
+    }
+
+    private func startStreamReadyTimeoutIfNeeded(generation: UUID, loadToken: UUID) {
+        streamReadyTimeoutTask?.cancel()
+        streamReadyTimeoutTask = nil
+        guard activeWaveMode == .myWave,
+              !currentLoadIsOffline,
+              NetworkQualityMonitor.shared.autoOfflineOnPoorNetwork else { return }
+
+        streamReadyTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self,
+                      self.queueGeneration == generation,
+                      self.activeLoadToken == loadToken,
+                      self.activeWaveMode == .myWave,
+                      !self.currentLoadIsOffline else { return }
+                let isReady = (self.activePlayer.currentItem?.status == .readyToPlay)
+                    && (self.activePlayer.timeControlStatus == .playing)
+                guard !isReady else { return }
+
+                NetworkQualityMonitor.shared.reportStreamingTimeoutOrFailure(durationSeconds: 90)
+                self.switchMyWaveToOfflineFallback(showToast: true)
+            }
+        }
+    }
+
+    private func switchMyWaveToOfflineFallback(showToast: Bool) {
+        loadTask?.cancel()
+        streamReadyTimeoutTask?.cancel()
+        streamReadyTimeoutTask = nil
+        waveEnrichTask?.cancel()
+        isLoadingStream = false
+        endResolveBackgroundTask()
+
+        if showToast && Date().timeIntervalSince(lastOfflineToastAt) > 12.0 {
+            lastOfflineToastAt = Date()
+            onShowToast?("Нет сети / EDGE — играем офлайн-треки")
+        }
+
+        if let offlineIdx = findNextOfflineIndex(after: currentIndex) {
+            consecutiveErrors = 0
+            pendingRestoreTime = nil
+            currentIndex = offlineIdx
+            persistQueueState()
+            loadAndPlayCurrent(autoPlay: true)
+            return
+        }
+
+        let generation = queueGeneration
+        let seed = currentTrack
+        let recentIDs = Set(queueItems.suffix(25).map(\.track.id))
+        let recentDedupKeys = Set(queueItems.suffix(35).map(\.track.dedupKey))
+        let moreDiscovery = waveMoreDiscovery
+
+        Task.detached(priority: .utility) { [weak self] in
+            let allTracks = DatabaseManager.shared.fetchAllTracks()
+            let verifiedOffline = allTracks.filter {
+                $0.isAvailableOffline && StorageManager.shared.verifyAudioExistsOnDisk(for: $0)
+            }
+            guard !verifiedOffline.isEmpty else {
+                await MainActor.run { [weak self] in
+                    guard let self, self.queueGeneration == generation else { return }
+                    self.isPlaying = false
+                    self.lastError = "Нет сети и нет скачанных треков"
+                    self.stopWatchdog()
+                    self.stopEngineTimeTask()
+                    self.endTransitionBackgroundTask()
+                }
+                return
+            }
+
+            let recommended = RecommendationEngine.shared.buildQueue(
+                mode: .myWave,
+                allTracks: verifiedOffline,
+                seedTrack: seed,
+                offlineOnly: true,
+                limit: 30,
+                moreDiscovery: moreDiscovery
+            )
+            let nonRecent = recommended.filter { !recentIDs.contains($0.id) && !recentDedupKeys.contains($0.dedupKey) }
+            let picked = nonRecent.isEmpty ? (recommended.isEmpty ? verifiedOffline : recommended) : nonRecent
+
+            await MainActor.run { [weak self] in
+                guard let self, self.queueGeneration == generation else { return }
+                let additions = picked.map { QueueItem(track: $0) }
+                let startAt = self.queueItems.count
+                self.queueItems.append(contentsOf: additions)
+                self.originalQueue.append(contentsOf: additions)
+                self.consecutiveErrors = 0
+                self.pendingRestoreTime = nil
+                self.currentIndex = startAt
+                self.persistQueueState()
+                self.loadAndPlayCurrent(autoPlay: true)
+            }
+        }
+    }
 
     private func observeNetworkInterfaceChanges() {
         networkCancellable = NetworkMonitor.shared.$isWiFi
@@ -2945,6 +3191,8 @@ final class AudioPlayerManager: ObservableObject {
                 isLoadingStream = true
             }
         case .playing:
+            streamReadyTimeoutTask?.cancel()
+            streamReadyTimeoutTask = nil
             isLoadingStream = false
             lastError = nil
             consecutiveErrors = 0
@@ -2971,17 +3219,23 @@ final class AudioPlayerManager: ObservableObject {
         avFadeTask = nil
         fadeGeneration = UUID()
         stopEngineTimeTask()
+        updateSoundCheckParameters(for: track, isStream: !currentLoadIsOffline)
+        if currentLoadIsOffline {
+            scheduleLazyLoudnessAnalysisIfNeeded(for: track)
+        }
+        AudioTapProcessor.attachTapIfSupported(to: item)
         let rate = currentEffectiveAVPlayerRate()
         item.audioTimePitchAlgorithm = abs(rate - 1.0) > 0.01 ? .varispeed : .timeDomain
         attachItemObservers(to: item)
 
         inactivePlayer.pause()
         inactivePlayer.replaceCurrentItem(with: nil)
-        activePlayer.volume = 1.0
+        activePlayer.volume = currentTrackSoundCheckLinear
         activePlayer.replaceCurrentItem(with: item)
 
         if autoPlay {
             play()
+            startStreamReadyTimeoutIfNeeded(generation: queueGeneration, loadToken: activeLoadToken)
         } else {
             activePlayer.pause()
             isPlaying = false
@@ -3001,14 +3255,23 @@ final class AudioPlayerManager: ObservableObject {
                       !self.isUsingEffectsEngine,
                       self.activePlayer.currentItem === observedItem else { return }
                 if st == .failed {
+                    self.streamReadyTimeoutTask?.cancel()
+                    self.streamReadyTimeoutTask = nil
                     self.isLoadingStream = false
                     if self.recoverFromBrokenOfflineTrackIfNeeded() {
+                        return
+                    }
+                    if self.activeWaveMode == .myWave && !self.currentLoadIsOffline && self.isNetworkFailureError(itemErr) {
+                        NetworkQualityMonitor.shared.reportStreamingTimeoutOrFailure(durationSeconds: 90)
+                        self.switchMyWaveToOfflineFallback(showToast: true)
                         return
                     }
                     if !self.trySoundCloudFallbackAfterItemFailure(failedError: itemErr) {
                         self.handlePlaybackFailure(message: self.humanReadableItemError(itemErr, fallback: "Не удалось загрузить аудиопоток"))
                     }
                 } else if st == .readyToPlay {
+                    self.streamReadyTimeoutTask?.cancel()
+                    self.streamReadyTimeoutTask = nil
                     self.lastError = nil
                     if let restoreSec = self.pendingRestoreTime, restoreSec > 0.5 {
                         self.pendingRestoreTime = nil

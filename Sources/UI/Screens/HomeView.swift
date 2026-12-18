@@ -179,7 +179,7 @@ struct HomeView: View {
             quickActionsRow
                 .padding(.horizontal, 16)
         case .playlists:
-            if !container.playlists.isEmpty {
+            if !container.playlists.isEmpty || !container.favoriteTracks.isEmpty {
                 playlistsPreviewSection
                     .padding(.horizontal, 16)
             }
@@ -571,6 +571,15 @@ struct HomeView: View {
             .buttonStyle(.pressScale)
 
             VStack(spacing: 0) {
+                pinnedFavoritesHomeRow
+
+                if !previewPlaylists.isEmpty {
+                    Rectangle()
+                        .fill(LplayPalette.separator)
+                        .frame(height: 0.5)
+                        .padding(.leading, 64)
+                }
+
                 ForEach(Array(previewPlaylists.enumerated()), id: \.element.id) { idx, playlist in
                     HStack(spacing: 12) {
                         NavigationLink(value: AppNavRoute.playlistDetail(playlist)) {
@@ -636,6 +645,78 @@ struct HomeView: View {
                 }
             }
         }
+    }
+
+    private var pinnedFavoritesHomeRow: some View {
+        let favTracks = container.favoriteTracks
+        let offlineFavCount = favTracks.filter(\.isAvailableOffline).count
+        return HStack(spacing: 12) {
+            NavigationLink(value: AppNavRoute.favorites) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [theme.accentColor.opacity(0.85), theme.accentDeepColor.opacity(0.95)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .frame(width: 52, height: 52)
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 19, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Text("Избранное")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(LplayPalette.primaryText)
+                                .lineLimit(1)
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(theme.accentColor)
+                        }
+
+                        HStack(spacing: 6) {
+                            Text("\(favTracks.count) треков")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(LplayPalette.secondaryText)
+
+                            if offlineFavCount > 0 {
+                                Circle()
+                                    .fill(theme.offlineGreen)
+                                    .frame(width: 5, height: 5)
+                                Text("Офлайн: \(offlineFavCount)")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(LplayPalette.secondaryText)
+                            }
+                        }
+                        .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                theme.triggerHaptic(.light)
+                guard !favTracks.isEmpty else { return }
+                player.playQueue(favTracks, startIndex: 0)
+            } label: {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(LplayPalette.primaryText)
+                    .frame(width: 32, height: 32)
+                    .background(Color.white.opacity(0.08), in: Circle())
+            }
+            .buttonStyle(.pressScale)
+            .disabled(favTracks.isEmpty)
+        }
+        .padding(.vertical, 8)
     }
 
     private var emptyOnboardingCard: some View {

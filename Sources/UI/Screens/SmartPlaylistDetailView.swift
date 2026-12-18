@@ -175,7 +175,7 @@ struct SmartPlaylistDetailView: View {
         .onChange(of: container.tracks) { _, _ in
             refreshTracksAndFilter()
         }
-        .onChange(of: container.likedTracks) { _, _ in
+        .onChange(of: container.favoriteTracks) { _, _ in
             refreshTracksAndFilter()
         }
         .onChange(of: container.cachedTopMonthIDs) { _, _ in
