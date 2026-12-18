@@ -29,6 +29,7 @@ final class YouTubePoTokenService: NSObject, WKNavigationDelegate, WKScriptMessa
 
     private var activeWebView: WKWebView?
     private var activeContinuation: CheckedContinuation<SessionTokens?, Never>?
+    private var timeoutTask: Task<Void, Never>?
     private var latestVisitorData: String?
     private var lastAttemptAt: Date?
 
@@ -161,10 +162,14 @@ final class YouTubePoTokenService: NSObject, WKNavigationDelegate, WKScriptMessa
                 return
             }
 
-            Task { @MainActor [weak self] in
+            timeoutTask?.cancel()
+            timeoutTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 8_500_000_000)
-                guard let self = self, self.activeContinuation != nil else { return }
-                await self.pollResourcesFallback(webView: webView)
+                guard !Task.isCancelled,
+                      let self = self,
+                      self.activeContinuation != nil,
+                      let wv = self.activeWebView else { return }
+                await self.pollResourcesFallback(webView: wv)
                 if self.activeContinuation != nil {
                     self.finishCapture(with: nil)
                 }
@@ -222,13 +227,23 @@ final class YouTubePoTokenService: NSObject, WKNavigationDelegate, WKScriptMessa
         }
     }
 
+    nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        Task { @MainActor [weak self] in
+            self?.finishCapture(with: nil)
+        }
+    }
+
     private func finishCapture(with session: SessionTokens?) {
+        timeoutTask?.cancel()
+        timeoutTask = nil
         guard let cont = activeContinuation else { return }
         activeContinuation = nil
         cont.resume(returning: session)
     }
 
     private func cleanupWebView() {
+        timeoutTask?.cancel()
+        timeoutTask = nil
         if let webView = activeWebView {
             webView.stopLoading()
             webView.navigationDelegate = nil

@@ -139,7 +139,13 @@ struct TrackInspectorSheet: View {
                 }
             }
             .onAppear {
-                stats = DatabaseManager.shared.fetchTrackPlayStats(trackID: track.id)
+                let tid = track.id
+                Task {
+                    let loaded = await Task.detached(priority: .utility) {
+                        DatabaseManager.shared.fetchTrackPlayStats(trackID: tid)
+                    }.value
+                    stats = loaded
+                }
             }
         }
     }

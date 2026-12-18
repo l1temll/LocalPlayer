@@ -917,7 +917,7 @@ private struct PeriodicSineWavePath: Shape {
 // MARK: - 2x2 Artwork Collage for Playlist Cards (Cached in Memory)
 
 @MainActor
-private enum PlaylistCollageCache {
+enum PlaylistCollageCache {
     private static var cache: [String: [Track]] = [:]
 
     static func tracks(for playlistID: String) -> [Track]? {
@@ -929,6 +929,14 @@ private enum PlaylistCollageCache {
             cache.removeAll(keepingCapacity: true)
         }
         cache[playlistID] = tracks
+    }
+
+    static func invalidate(playlistID: String) {
+        cache.removeValue(forKey: playlistID)
+    }
+
+    static func invalidateAll() {
+        cache.removeAll(keepingCapacity: true)
     }
 }
 
@@ -942,7 +950,8 @@ struct PlaylistCollageArtworkView: View {
 
     var body: some View {
         let half = (size - 2) / 2
-        let displayTracks = collageTracks.isEmpty ? (PlaylistCollageCache.tracks(for: playlistID) ?? []) : collageTracks
+        let cached = PlaylistCollageCache.tracks(for: playlistID)
+        let displayTracks = cached ?? collageTracks
         Group {
             if displayTracks.count >= 4 {
                 VStack(spacing: 2) {
@@ -966,7 +975,7 @@ struct PlaylistCollageArtworkView: View {
                     .lplayIconGlassTile(cornerRadius: cornerRadius, size: size)
             }
         }
-        .task(id: playlistID) {
+        .task(id: "\(playlistID)|\(cached == nil)") {
             let pid = playlistID
             if PlaylistCollageCache.tracks(for: pid) != nil {
                 return

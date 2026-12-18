@@ -44,6 +44,41 @@ final class LyricsService: Sendable {
     private let memoryCache = LyricsMemoryCache()
     private let userAgent = "lplay/2.0 (https://github.com/l1temll/LocalPlayer)"
 
+    private static let lrcLineRegex = try? NSRegularExpression(pattern: #"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]"#)
+    private static let htmlDecimalEntityRegex = try? NSRegularExpression(pattern: #"&#(\d+);"#)
+    private static let whitespaceCollapseRegex = try? NSRegularExpression(pattern: #"\s+"#, options: [])
+    private static let excessNewlinesRegex = try? NSRegularExpression(pattern: #"\n{3,}"#, options: [])
+    private static let cBeforeEIRegex = try? NSRegularExpression(pattern: #"c(?=[ei])"#, options: [])
+    private static let geniusExcludeRegex = try? NSRegularExpression(pattern: #"<div[^>]*data-exclude-from-selection="true"[^>]*>.*?</div>"#, options: [.dotMatchesLineSeparators])
+    private static let geniusBrRegex = try? NSRegularExpression(pattern: #"<br\s*/?>"#, options: [.caseInsensitive])
+    private static let geniusBlockEndRegex = try? NSRegularExpression(pattern: #"</p>|</div>"#, options: [.caseInsensitive])
+    private static let geniusHTMLTagRegex = try? NSRegularExpression(pattern: #"<[^>]+>"#, options: [])
+
+    private static let metadataCleanRegexes: [NSRegularExpression] = [
+        #"https?://\S+"#,
+        #"(?:tg|telegram)\s*:\s*@?\S+"#,
+        #"(?:t\.me|vk\.com|soundcloud\.com|youtu\.be|youtube\.com)/\S+"#,
+        #"\(\s*(?:www\.|[a-z0-9-]+\.(?:ru|com|net|org|me|su|io|cc|gg|tv|info|biz|xyz))\b[^)]*\)"#,
+        #"\[\s*(?:www\.|[a-z0-9-]+\.(?:ru|com|net|org|me|su|io|cc|gg|tv|info|biz|xyz))\b[^\]]*\]"#,
+        #"(?:www\.[a-z0-9.-]+|(?<![\p{L}\p{N}.])[a-z0-9-]+\.(?:ru|com|net|org|me|su|io|cc|gg|tv)(?:/\S*)?)"#,
+        #"@[A-Za-z0-9_.\-]{2,}"#,
+        #"\(\s*(?:feat|ft|prod|with)\b[^)]*\)"#,
+        #"\[\s*(?:feat|ft|prod|with)\b[^\]]*\]"#,
+        #"\(\s*(?:official(?:\s+(?:audio|video|music\s*video|lyric\s*video|visualizer))?|lyrics?|lyric\s*video|audio|video|explicit|clean|remaster(?:ed)?(?:\s+\d{4})?|slowed(?:\s*[+&/]\s*reverb)?|reverb|sped\s*up|speed\s*up|nightcore|bass\s*boosted|reupload|перезалив\w*|слив\w*|full(?:\s+(?:version|ver|track|audio|трек|версия))?|hd|4k)\b[^)]*\)"#,
+        #"\[\s*(?:official(?:\s+(?:audio|video|music\s*video|lyric\s*video|visualizer))?|lyrics?|lyric\s*video|audio|video|explicit|clean|remaster(?:ed)?(?:\s+\d{4})?|slowed(?:\s*[+&/]\s*reverb)?|reverb|sped\s*up|speed\s*up|nightcore|bass\s*boosted|reupload|перезалив\w*|слив\w*|full(?:\s+(?:version|ver|track|audio|трек|версия))?|hd|4k)\b[^\]]*\]"#,
+        #"(?<![\p{L}\p{N}])(?:reupload|перезалив\w*|слив\w*)(?![\p{L}\p{N}])"#,
+        #"(?<![\p{L}\p{N}])(?:slowed(?:\s*[+&/]\s*reverb)?|reverb|sped\s*up|speed\s*up)(?![\p{L}\p{N}])"#,
+        #"(?<![\p{L}\p{N}])(?:official\s+(?:audio|video|music\s*video|lyric\s*video)|lyrics?|lyric\s*video)(?![\p{L}\p{N}])"#,
+        #"(?<![\p{L}\p{N}])prod\.?(?:\s+by)?\s+[^|\-–—(\[]+"#,
+        #"(?<![\p{L}\p{N}])(?:feat\.?|ft\.?)\s+[^|\-–—(\[]+"#,
+        #"(?<![\p{L}\p{N}])full\s+(?:version|ver|track|audio|версия|трек)(?![\p{L}\p{N}])"#,
+        #"(?:\s*[-|–—]\s*|\s+)full(?=\s*(?:$|[-|–—(\[]))"#,
+        #"\s*-\s*(?:remaster(?:ed)?|explicit|single version|radio edit|topic).*$"#,
+        #"\s*VEVO$"#,
+        #"\(\s*\)"#,
+        #"\[\s*\]"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
     private init() {}
 
     // MARK: - Public API
@@ -709,20 +744,29 @@ final class LyricsService: Sendable {
 
         let cleanedBlocks = containers.map { rawHTML -> String in
             var s = rawHTML
-            // Strip Genius header bars inside data-lyrics-container if present
-            s = s.replacingOccurrences(of: #"<div[^>]*data-exclude-from-selection="true"[^>]*>.*?</div>"#, with: "", options: .regularExpression)
-            s = s.replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: .regularExpression)
-            s = s.replacingOccurrences(of: #"</p>|</div>"#, with: "\n", options: .regularExpression)
-            s = s.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+            if let rx = Self.geniusExcludeRegex {
+                s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+            }
+            if let rx = Self.geniusBrRegex {
+                s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "\n")
+            }
+            if let rx = Self.geniusBlockEndRegex {
+                s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "\n")
+            }
+            if let rx = Self.geniusHTMLTagRegex {
+                s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+            }
             return decodeHTMLEntities(s)
         }
 
-        let joined = cleanedBlocks.joined(separator: "\n")
+        var joined = cleanedBlocks.joined(separator: "\n")
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .joined(separator: "\n")
-            .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rx = Self.excessNewlinesRegex {
+            joined = rx.stringByReplacingMatches(in: joined, range: NSRange(joined.startIndex..., in: joined), withTemplate: "\n\n")
+        }
+        joined = joined.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return joined.isEmpty ? nil : joined
     }
@@ -943,13 +987,15 @@ final class LyricsService: Sendable {
     }
 
     private func normalizeBasic(_ text: String) -> String {
-        text
+        var s = text
             .replacingOccurrences(of: "ё", with: "е")
             .replacingOccurrences(of: "Ё", with: "е")
             .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
             .lowercased()
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let ws = Self.whitespaceCollapseRegex {
+            s = ws.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: " ")
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func transliteratePhonetic(_ text: String) -> String {
@@ -1003,8 +1049,10 @@ final class LyricsService: Sendable {
             .replacingOccurrences(of: "y", with: "i")
             .replacingOccurrences(of: "j", with: "i")
 
-        s = s.replacingOccurrences(of: #"c(?=[ei])"#, with: "s", options: .regularExpression)
-            .replacingOccurrences(of: "c", with: "k")
+        if let rx = Self.cBeforeEIRegex {
+            s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "s")
+        }
+        s = s.replacingOccurrences(of: "c", with: "k")
 
         var finalOut = ""
         finalOut.reserveCapacity(s.count)
@@ -1068,8 +1116,7 @@ final class LyricsService: Sendable {
     }
 
     private func parseLRC(_ lrc: String) -> [LyricLine] {
-        let pattern = #"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        guard let regex = Self.lrcLineRegex else { return [] }
 
         var timed: [(Double, String)] = []
         for rawLine in lrc.components(separatedBy: .newlines) {
@@ -1116,46 +1163,14 @@ final class LyricsService: Sendable {
 
     func cleanMetadataText(_ raw: String) -> String {
         var result = raw
-        let patterns = [
-            // URLs, Telegram tags, usernames, domains
-            #"https?://\S+"#,
-            #"(?:tg|telegram)\s*:\s*@?\S+"#,
-            #"(?:t\.me|vk\.com|soundcloud\.com|youtu\.be|youtube\.com)/\S+"#,
-            #"\(\s*(?:www\.|[a-z0-9-]+\.(?:ru|com|net|org|me|su|io|cc|gg|tv|info|biz|xyz))\b[^)]*\)"#,
-            #"\[\s*(?:www\.|[a-z0-9-]+\.(?:ru|com|net|org|me|su|io|cc|gg|tv|info|biz|xyz))\b[^\]]*\]"#,
-            #"(?:www\.[a-z0-9.-]+|(?<![\p{L}\p{N}.])[a-z0-9-]+\.(?:ru|com|net|org|me|su|io|cc|gg|tv)(?:/\S*)?)"#,
-            #"@[A-Za-z0-9_.\-]{2,}"#,
-
-            // Parenthesized and bracketed tags
-            #"\(\s*(?:feat|ft|prod|with)\b[^)]*\)"#,
-            #"\[\s*(?:feat|ft|prod|with)\b[^\]]*\]"#,
-            #"\(\s*(?:official(?:\s+(?:audio|video|music\s*video|lyric\s*video|visualizer))?|lyrics?|lyric\s*video|audio|video|explicit|clean|remaster(?:ed)?(?:\s+\d{4})?|slowed(?:\s*[+&/]\s*reverb)?|reverb|sped\s*up|speed\s*up|nightcore|bass\s*boosted|reupload|перезалив\w*|слив\w*|full(?:\s+(?:version|ver|track|audio|трек|версия))?|hd|4k)\b[^)]*\)"#,
-            #"\[\s*(?:official(?:\s+(?:audio|video|music\s*video|lyric\s*video|visualizer))?|lyrics?|lyric\s*video|audio|video|explicit|clean|remaster(?:ed)?(?:\s+\d{4})?|slowed(?:\s*[+&/]\s*reverb)?|reverb|sped\s*up|speed\s*up|nightcore|bass\s*boosted|reupload|перезалив\w*|слив\w*|full(?:\s+(?:version|ver|track|audio|трек|версия))?|hd|4k)\b[^\]]*\]"#,
-
-            // Unbracketed reupload / production / feature junk
-            #"(?<![\p{L}\p{N}])(?:reupload|перезалив\w*|слив\w*)(?![\p{L}\p{N}])"#,
-            #"(?<![\p{L}\p{N}])(?:slowed(?:\s*[+&/]\s*reverb)?|reverb|sped\s*up|speed\s*up)(?![\p{L}\p{N}])"#,
-            #"(?<![\p{L}\p{N}])(?:official\s+(?:audio|video|music\s*video|lyric\s*video)|lyrics?|lyric\s*video)(?![\p{L}\p{N}])"#,
-            #"(?<![\p{L}\p{N}])prod\.?(?:\s+by)?\s+[^|\-–—(\[]+"#,
-            #"(?<![\p{L}\p{N}])(?:feat\.?|ft\.?)\s+[^|\-–—(\[]+"#,
-            #"(?<![\p{L}\p{N}])full\s+(?:version|ver|track|audio|версия|трек)(?![\p{L}\p{N}])"#,
-            #"(?:\s*[-|–—]\s*|\s+)full(?=\s*(?:$|[-|–—(\[]))"#,
-            #"\s*-\s*(?:remaster(?:ed)?|explicit|single version|radio edit|topic).*$"#,
-            #"\s*VEVO$"#,
-
-            // Empty leftover brackets
-            #"\(\s*\)"#,
-            #"\[\s*\]"#
-        ]
-        for p in patterns {
-            if let rx = try? NSRegularExpression(pattern: p, options: [.caseInsensitive]) {
-                let r = NSRange(result.startIndex..., in: result)
-                result = rx.stringByReplacingMatches(in: result, range: r, withTemplate: "")
-            }
+        for rx in Self.metadataCleanRegexes {
+            let r = NSRange(result.startIndex..., in: result)
+            result = rx.stringByReplacingMatches(in: result, range: r, withTemplate: "")
         }
-        result = result
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let ws = Self.whitespaceCollapseRegex {
+            result = ws.stringByReplacingMatches(in: result, range: NSRange(result.startIndex..., in: result), withTemplate: " ")
+        }
+        result = result.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let edgeSeparators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-–—|•·"))
         return result.trimmingCharacters(in: edgeSeparators)
@@ -1183,7 +1198,7 @@ final class LyricsService: Sendable {
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&nbsp;", with: " ")
 
-        if let decRx = try? NSRegularExpression(pattern: #"&#(\d+);"#) {
+        if let decRx = Self.htmlDecimalEntityRegex {
             let matches = decRx.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed()
             for m in matches {
                 if let rFull = Range(m.range, in: s),

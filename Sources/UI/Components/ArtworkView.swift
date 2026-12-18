@@ -33,30 +33,34 @@ actor ArtworkDownloadCoordinator {
 }
 
 struct ArtworkView: View {
-    @EnvironmentObject private var theme: ThemeManager
-
     let track: Track?
     var cornerRadius: CGFloat = 8
     var size: CGFloat = 50
     var height: CGFloat? = nil
     var showBorder: Bool = true
 
-    @State private var loadedImage: UIImage?
+    @State private var loadedArtwork: (trackID: String, image: UIImage)?
+
+    private var targetPixelSize: Int {
+        max(size, height ?? size) <= 64 ? 160 : 500
+    }
 
     private var syncCachedImage: UIImage? {
         guard let rel = track?.relativeArtworkPath else { return nil }
-        return StorageManager.shared.cachedArtwork(relativePath: rel)
+        return StorageManager.shared.cachedArtwork(relativePath: rel, maxPixelSize: targetPixelSize)
     }
 
     var body: some View {
         let targetHeight = height ?? size
-        let displayImage = loadedImage ?? syncCachedImage
+        let currentTrackID = track?.id ?? ""
+        let matchedLoaded = (loadedArtwork?.trackID == currentTrackID) ? loadedArtwork?.image : nil
+        let displayImage = matchedLoaded ?? syncCachedImage
         ZStack {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(
                     LinearGradient(
                         colors: [
-                            theme.accentColor.opacity(0.32),
+                            LplayPalette.primaryPurple.opacity(0.26),
                             Color(red: 0.12, green: 0.12, blue: 0.15)
                         ],
                         startPoint: .topLeading,
@@ -80,8 +84,11 @@ struct ArtworkView: View {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .stroke(Color.white.opacity(showBorder ? 0.09 : 0), lineWidth: 0.5)
         )
-        .task(id: "\(track?.id ?? "")|\(track?.relativeArtworkPath ?? "")|\(track?.artworkRemoteURL ?? "")") {
-            if syncCachedImage != nil { return }
+        .task(id: "\(currentTrackID)|\(track?.relativeArtworkPath ?? "")|\(track?.artworkRemoteURL ?? "")|\(targetPixelSize)") {
+            if let syncCached = syncCachedImage {
+                loadedArtwork = (trackID: currentTrackID, image: syncCached)
+                return
+            }
             await loadImage()
         }
     }
@@ -89,36 +96,41 @@ struct ArtworkView: View {
     @MainActor
     private func loadImage() async {
         guard let track = track else {
-            loadedImage = nil
+            loadedArtwork = nil
             return
         }
+        let pixelSize = targetPixelSize
         if let rel = track.relativeArtworkPath {
-            if let cached = StorageManager.shared.cachedArtwork(relativePath: rel) {
-                loadedImage = cached
+            if let cached = StorageManager.shared.cachedArtwork(relativePath: rel, maxPixelSize: pixelSize) {
+                loadedArtwork = (trackID: track.id, image: cached)
                 return
             }
             let diskImg = await Task.detached(priority: .utility) {
-                StorageManager.shared.loadArtwork(relativePath: rel)
+                StorageManager.shared.loadArtwork(relativePath: rel, maxPixelSize: pixelSize)
             }.value
             guard !Task.isCancelled else { return }
             if let diskImg {
-                loadedImage = diskImg
+                loadedArtwork = (trackID: track.id, image: diskImg)
                 return
             }
         }
         guard let remoteStr = track.artworkRemoteURL,
               let url = URL(string: remoteStr),
               NetworkMonitor.shared.isConnected else {
-            loadedImage = nil
+            loadedArtwork = nil
             return
         }
         if let relPath = await ArtworkDownloadCoordinator.shared.fetchAndCache(trackID: track.id, url: url) {
             guard !Task.isCancelled else { return }
             let fetchedImg = await Task.detached(priority: .utility) {
-                StorageManager.shared.loadArtwork(relativePath: relPath)
+                StorageManager.shared.loadArtwork(relativePath: relPath, maxPixelSize: pixelSize)
             }.value
             guard !Task.isCancelled else { return }
-            loadedImage = fetchedImg
+            if let fetchedImg {
+                loadedArtwork = (trackID: track.id, image: fetchedImg)
+            } else {
+                loadedArtwork = nil
+            }
         }
     }
 }

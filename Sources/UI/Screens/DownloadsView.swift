@@ -298,8 +298,10 @@ struct DownloadsView: View {
                     .padding(.leading, 16)
 
                 Button {
-                    let count = downloads.requeueLegacyHLSTracks()
-                    container.showToast("Поставлено в перекачку в M4A: \(count)")
+                    Task {
+                        let count = await downloads.requeueLegacyHLSTracks()
+                        container.showToast("Поставлено в перекачку в M4A: \(count)")
+                    }
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "arrow.triangle.2.circlepath")

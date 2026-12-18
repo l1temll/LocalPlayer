@@ -377,6 +377,10 @@ final class ThemeManager: ObservableObject {
     private let storageKey = "lp_theme_config_v2"
     private let v5MigrationKey = "lp_theme_v5_liquid_glass_migrated"
     private let v5CoverGlowMigrationKey = "lp_theme_v5_cover_glow_default_v1"
+    private var persistTask: Task<Void, Never>?
+    private let lightImpactGenerator = UIImpactFeedbackGenerator(style: .light)
+    private let mediumImpactGenerator = UIImpactFeedbackGenerator(style: .medium)
+    private let heavyImpactGenerator = UIImpactFeedbackGenerator(style: .heavy)
 
     private init() {
         if let data = UserDefaults.standard.data(forKey: storageKey),
@@ -406,8 +410,15 @@ final class ThemeManager: ObservableObject {
     }
 
     private func persist() {
-        if let data = try? JSONEncoder().encode(config) {
-            UserDefaults.standard.set(data, forKey: storageKey)
+        persistTask?.cancel()
+        let snapshot = config
+        let key = storageKey
+        persistTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, self != nil else { return }
+            if let data = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: key)
+            }
         }
     }
 
@@ -479,7 +490,15 @@ final class ThemeManager: ObservableObject {
 
     func triggerHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .light) {
         guard config.hapticsEnabled else { return }
-        let generator = UIImpactFeedbackGenerator(style: style)
+        let generator: UIImpactFeedbackGenerator
+        switch style {
+        case .light: generator = lightImpactGenerator
+        case .medium: generator = mediumImpactGenerator
+        case .heavy: generator = heavyImpactGenerator
+        case .soft: generator = lightImpactGenerator
+        case .rigid: generator = mediumImpactGenerator
+        @unknown default: generator = lightImpactGenerator
+        }
         generator.impactOccurred()
     }
 

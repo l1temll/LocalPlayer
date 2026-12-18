@@ -42,6 +42,7 @@ final class AppContainer: ObservableObject {
     @Published var feedbackMap: [String: TrackFeedbackStatus] = [:]
 
     @Published private(set) var offlineTracksCount: Int = 0
+    @Published private(set) var offlineSourcePairs: Set<String> = []
     @Published private(set) var pendingDownloadsCount: Int = 0
     @Published private(set) var likedTracks: [Track] = []
     @Published private(set) var downloadedTracks: [Track] = []
@@ -109,6 +110,7 @@ final class AppContainer: ObservableObject {
     private var groupingDebounceTask: Task<Void, Never>?
     private var derivedBucketsTask: Task<Void, Never>?
     private var pendingGroupingNeedsFullReload = false
+    private var artistNameByKey: [String: String] = [:]
     private let dbWriteQueue = DispatchQueue(label: "dev.localplayer.app.dbwrite", qos: .utility)
     private var didPrefetchTopAvatars = false
 
@@ -155,6 +157,7 @@ final class AppContainer: ObservableObject {
 
     private struct DerivedLibraryCaches: Sendable {
         let offline: [Track]
+        let offlineSourcePairs: Set<String>
         let liked: [Track]
         let pending: Int
         let activeDownloads: [Track]
@@ -189,6 +192,7 @@ final class AppContainer: ObservableObject {
         followedArtists: Set<String> = []
     ) -> DerivedLibraryCaches {
         var offline: [Track] = []
+        var offlinePairs = Set<String>()
         var liked: [Track] = []
         var activeDownloads: [Track] = []
         var queuedDownloads: [Track] = []
@@ -200,6 +204,7 @@ final class AppContainer: ObservableObject {
         for t in tracks {
             if t.isAvailableOffline {
                 offline.append(t)
+                offlinePairs.insert("\(t.sourceID)::\(t.remoteID)")
                 if t.sourceID != "local" {
                     hasRemovableOffline = true
                 }
@@ -229,6 +234,7 @@ final class AppContainer: ObservableObject {
         guard includeGroups else {
             return DerivedLibraryCaches(
                 offline: offline,
+                offlineSourcePairs: offlinePairs,
                 liked: liked,
                 pending: pending,
                 activeDownloads: activeDownloads,
@@ -342,6 +348,7 @@ final class AppContainer: ObservableObject {
 
         return DerivedLibraryCaches(
             offline: offline,
+            offlineSourcePairs: offlinePairs,
             liked: liked,
             pending: pending,
             activeDownloads: activeDownloads,
@@ -359,6 +366,7 @@ final class AppContainer: ObservableObject {
     private func applyDerivedDownloadBuckets(_ derived: DerivedLibraryCaches) {
         if downloadedTracks != derived.offline { downloadedTracks = derived.offline }
         if offlineTracksCount != derived.offline.count { offlineTracksCount = derived.offline.count }
+        if offlineSourcePairs != derived.offlineSourcePairs { offlineSourcePairs = derived.offlineSourcePairs }
         if pendingDownloadsCount != derived.pending { pendingDownloadsCount = derived.pending }
         if likedTracks != derived.liked { likedTracks = derived.liked }
         if downloadActiveTracks != derived.activeDownloads { downloadActiveTracks = derived.activeDownloads }
@@ -442,7 +450,11 @@ final class AppContainer: ObservableObject {
             }.value
             guard !Task.isCancelled, let self = self else { return }
             if self.tracks != snapshot.tracks { self.tracks = snapshot.tracks }
-            if self.playlists != snapshot.playlists { self.playlists = snapshot.playlists }
+            let playlistsChanged = self.playlists != snapshot.playlists
+            if playlistsChanged {
+                self.playlists = snapshot.playlists
+                PlaylistCollageCache.invalidateAll()
+            }
             if self.feedbackMap != snapshot.feedbackMap { self.feedbackMap = snapshot.feedbackMap }
             if self.recentlyPlayed != snapshot.recentlyPlayed { self.recentlyPlayed = snapshot.recentlyPlayed }
             if self.cachedTopMonthIDs != snapshot.topMonthIDs { self.cachedTopMonthIDs = snapshot.topMonthIDs }
@@ -450,6 +462,7 @@ final class AppContainer: ObservableObject {
             self.applyDerivedDownloadBuckets(snapshot.derived)
             if let artists = snapshot.derived.artists, self.groupedArtists != artists {
                 self.groupedArtists = artists
+                self.artistNameByKey = Dictionary(uniqueKeysWithValues: artists.map { ($0.artistKey, $0.name) })
             }
             if let favorites = snapshot.derived.favoriteArtists {
                 if self.favoriteArtists != favorites {
@@ -745,6 +758,7 @@ final class AppContainer: ObservableObject {
             DatabaseManager.shared.upsertTrack(nonDiscoveryTrack)
             DatabaseManager.shared.addTrackToPlaylist(playlistID: playlist.id, trackID: track.id)
             Task { @MainActor [weak self] in
+                PlaylistCollageCache.invalidate(playlistID: playlist.id)
                 self?.reloadLibrary()
             }
         }
@@ -912,6 +926,7 @@ final class AppContainer: ObservableObject {
         }.value
 
         let newlyAdded = storedTracks.filter { !existingPairSet.contains("\($0.sourceID)::\($0.remoteID)") }
+        PlaylistCollageCache.invalidate(playlistID: playlist.id)
         reloadLibrary()
 
         if hadOffline && !newlyAdded.isEmpty {
@@ -939,6 +954,7 @@ final class AppContainer: ObservableObject {
         Task.detached(priority: .utility) { [weak self] in
             DatabaseManager.shared.removeTrackFromPlaylist(playlistID: playlistID, trackID: trackID)
             await MainActor.run { [weak self] in
+                PlaylistCollageCache.invalidate(playlistID: playlistID)
                 self?.reloadLibrary()
             }
         }
@@ -984,6 +1000,7 @@ final class AppContainer: ObservableObject {
         }.value
 
         guard let track = savedTrack else { return nil }
+        PlaylistCollageCache.invalidate(playlistID: playlist.id)
         reloadLibrary()
         if shouldAutoDownload && track.canStream && !track.isAvailableOffline {
             downloads.enqueue([track])
@@ -1025,6 +1042,9 @@ final class AppContainer: ObservableObject {
 
         guard let newTrack = savedTrack else { return nil }
         player.replaceTrackInLiveQueue(oldTrackID: oldTrack.id, with: newTrack)
+        for pl in playlists {
+            PlaylistCollageCache.invalidate(playlistID: pl.id)
+        }
         reloadLibrary()
         if shouldAutoDownload && newTrack.canStream && !newTrack.isAvailableOffline {
             downloads.enqueue([newTrack])
@@ -1042,25 +1062,38 @@ final class AppContainer: ObservableObject {
     }
 
     func artistChoices(for track: Track) -> [ArtistChoice] {
-        let resolved = ArtistResolver.resolve(track: track)
         var choices: [ArtistChoice] = []
         var seen = Set<String>()
 
+        if let storedKey = track.artistKey, !storedKey.isEmpty,
+           let storedCanonical = track.canonicalArtist, !storedCanonical.isEmpty {
+            if seen.insert(storedKey).inserted {
+                let groupName = artistNameByKey[storedKey] ?? storedCanonical
+                choices.append(ArtistChoice(key: storedKey, name: groupName))
+            }
+            for fKey in track.featuredArtistKeys where !fKey.isEmpty && seen.insert(fKey).inserted {
+                let groupName = artistNameByKey[fKey] ?? fKey
+                choices.append(ArtistChoice(key: fKey, name: groupName))
+            }
+            return choices
+        }
+
+        let resolved = ArtistResolver.resolve(track: track)
         let primaryKey = track.effectiveArtistKey.isEmpty ? resolved.artistKey : track.effectiveArtistKey
-        let primaryName = track.displayArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let primaryName = track.displayArtist
         if !primaryKey.isEmpty && seen.insert(primaryKey).inserted {
-            let groupName = groupedArtists.first(where: { $0.artistKey == primaryKey })?.name ?? (primaryName.isEmpty ? resolved.canonicalArtist : primaryName)
+            let groupName = artistNameByKey[primaryKey] ?? (primaryName.isEmpty ? resolved.canonicalArtist : primaryName)
             choices.append(ArtistChoice(key: primaryKey, name: groupName))
         }
 
         for (idx, fKey) in resolved.featuredArtistKeys.enumerated() where !fKey.isEmpty && seen.insert(fKey).inserted {
             let fallbackName = resolved.featuredArtists.indices.contains(idx) ? resolved.featuredArtists[idx] : fKey
-            let groupName = groupedArtists.first(where: { $0.artistKey == fKey })?.name ?? fallbackName
+            let groupName = artistNameByKey[fKey] ?? fallbackName
             choices.append(ArtistChoice(key: fKey, name: groupName))
         }
 
         for fKey in track.featuredArtistKeys where !fKey.isEmpty && seen.insert(fKey).inserted {
-            let groupName = groupedArtists.first(where: { $0.artistKey == fKey })?.name ?? fKey
+            let groupName = artistNameByKey[fKey] ?? fKey
             choices.append(ArtistChoice(key: fKey, name: groupName))
         }
 
@@ -1073,12 +1106,12 @@ final class AppContainer: ObservableObject {
         var seen = Set<String>()
 
         if !resolved.artistKey.isEmpty && seen.insert(resolved.artistKey).inserted {
-            let name = groupedArtists.first(where: { $0.artistKey == resolved.artistKey })?.name ?? resolved.canonicalArtist
+            let name = artistNameByKey[resolved.artistKey] ?? resolved.canonicalArtist
             choices.append(ArtistChoice(key: resolved.artistKey, name: name))
         }
         for (idx, fKey) in resolved.featuredArtistKeys.enumerated() where !fKey.isEmpty && seen.insert(fKey).inserted {
             let fallbackName = resolved.featuredArtists.indices.contains(idx) ? resolved.featuredArtists[idx] : fKey
-            let name = groupedArtists.first(where: { $0.artistKey == fKey })?.name ?? fallbackName
+            let name = artistNameByKey[fKey] ?? fallbackName
             choices.append(ArtistChoice(key: fKey, name: name))
         }
         return choices
@@ -1247,6 +1280,7 @@ final class AppContainer: ObservableObject {
 
     func deletePlaylist(_ playlist: Playlist) {
         playlists.removeAll { $0.id == playlist.id }
+        PlaylistCollageCache.invalidate(playlistID: playlist.id)
         let playlistID = playlist.id
         Task.detached(priority: .utility) { [weak self] in
             DatabaseManager.shared.deletePlaylist(id: playlistID)
@@ -1271,6 +1305,8 @@ final class AppContainer: ObservableObject {
         cachedTopMonthIDs.removeAll { $0 == tid }
         cachedPlayedTrackIDs.remove(tid)
         feedbackMap.removeValue(forKey: tid)
+        offlineSourcePairs.remove("\(track.sourceID)::\(track.remoteID)")
+        PlaylistCollageCache.invalidateAll()
         scheduleDerivedBucketsRefresh()
 
         Task.detached(priority: .utility) { [weak self] in

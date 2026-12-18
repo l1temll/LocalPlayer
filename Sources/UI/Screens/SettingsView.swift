@@ -319,11 +319,15 @@ struct SettingsView: View {
                             settingsDivider
 
                             Button {
-                                StorageManager.shared.clearArtworkCache()
-                                DatabaseManager.shared.clearAllArtworkPaths()
-                                container.reloadLibrary()
-                                container.showToast("Кэш обложек очищен")
-                                Task { container.refreshStorageMetrics(force: true) }
+                                Task.detached(priority: .utility) {
+                                    StorageManager.shared.clearArtworkCache()
+                                    DatabaseManager.shared.clearAllArtworkPaths()
+                                    await MainActor.run {
+                                        container.reloadLibrary()
+                                        container.showToast("Кэш обложек очищен")
+                                        container.refreshStorageMetrics(force: true)
+                                    }
+                                }
                             } label: {
                                 Text("Очистить кэш обложек")
                                     .font(.system(size: 15.5, weight: .regular))
@@ -646,9 +650,13 @@ struct SettingsView: View {
                 titleVisibility: .visible
             ) {
                 Button("Сбросить", role: .destructive) {
-                    DatabaseManager.shared.resetRecommendations()
-                    container.reloadLibrary()
-                    container.showToast("История рекомендаций сброшена")
+                    Task.detached(priority: .utility) {
+                        DatabaseManager.shared.resetRecommendations()
+                        await MainActor.run {
+                            container.reloadLibrary()
+                            container.showToast("История рекомендаций сброшена")
+                        }
+                    }
                 }
                 Button("Отмена", role: .cancel) {}
             }

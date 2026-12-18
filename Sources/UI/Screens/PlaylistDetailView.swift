@@ -14,28 +14,16 @@ struct PlaylistDetailView: View {
     @State private var filteredTracks: [Track] = []
     @State private var isRefreshing: Bool = false
     @State private var missingCount: Int = 0
+    @State private var offlineCount: Int = 0
+    @State private var failedCount: Int = 0
+    @State private var totalDurationText: String = "0 мин"
+    @State private var hasStreamableNotOffline: Bool = false
+    @State private var syncTask: Task<Void, Never>?
     @State private var showMissingSheet: Bool = false
     @State private var replacingTrack: Track?
 
-    private var offlineCount: Int {
-        tracks.filter(\.isAvailableOffline).count
-    }
-
-    private var failedCount: Int {
-        tracks.filter { $0.downloadState == .failed }.count
-    }
-
     private var totalIssueCount: Int {
         missingCount + failedCount
-    }
-
-    private var totalDurationText: String {
-        let totalSec = tracks.reduce(0.0) { $0 + $1.duration }
-        let mins = Int(totalSec) / 60
-        if mins >= 60 {
-            return "\(mins / 60) ч \(mins % 60) мин"
-        }
-        return "\(mins) мин"
     }
 
     var body: some View {
@@ -126,7 +114,7 @@ struct PlaylistDetailView: View {
                         .buttonStyle(.pressScale)
                     }
 
-                    if tracks.contains(where: { !$0.isAvailableOffline && $0.canStream }) {
+                    if hasStreamableNotOffline {
                         Button {
                             downloads.enqueue(tracks)
                             container.showToast("Поставлено в очередь загрузки")
@@ -212,7 +200,7 @@ struct PlaylistDetailView: View {
                         )
                     }
 
-                    if tracks.contains(where: { !$0.isAvailableOffline && $0.canStream }) {
+                    if hasStreamableNotOffline {
                         Button {
                             downloads.enqueue(tracks)
                             container.showToast("Поставлено в очередь загрузки")
@@ -268,51 +256,101 @@ struct PlaylistDetailView: View {
         }
     }
 
-    private func rebuildIndexMap() {
+    nonisolated private static func computeMetrics(for list: [Track]) -> (
+        offlineCount: Int,
+        failedCount: Int,
+        totalDurationText: String,
+        hasStreamableNotOffline: Bool,
+        indexByID: [String: Int]
+    ) {
+        var offline = 0
+        var failed = 0
+        var totalSec = 0.0
+        var streamableNotOffline = false
         var map: [String: Int] = [:]
-        map.reserveCapacity(tracks.count)
-        for (i, t) in tracks.enumerated() {
+        map.reserveCapacity(list.count)
+
+        for (i, t) in list.enumerated() {
             map[t.id] = i
-        }
-        indexByID = map
-    }
-
-    private func loadTracks() {
-        let pid = playlist.id
-        Task.detached(priority: .utility) {
-            let fetched = DatabaseManager.shared.fetchTracks(inPlaylist: pid)
-            let missing = DatabaseManager.shared.fetchMissingTracks(inPlaylist: pid).count
-            await MainActor.run {
-                tracks = fetched
-                missingCount = missing
-                rebuildIndexMap()
-                applySearchFilter(query: searchQuery)
+            if t.isAvailableOffline {
+                offline += 1
+            } else if t.canStream {
+                streamableNotOffline = true
             }
+            if t.downloadState == .failed {
+                failed += 1
+            }
+            totalSec += t.duration
         }
+
+        let mins = Int(totalSec) / 60
+        let durText = mins >= 60 ? "\(mins / 60) ч \(mins % 60) мин" : "\(mins) мин"
+        return (offline, failed, durText, streamableNotOffline, map)
     }
 
-    private func syncTracksInMemory(from allTracks: [Track]) {
-        guard !tracks.isEmpty else {
-            loadTracks()
-            return
-        }
-        let lookup = Dictionary(uniqueKeysWithValues: allTracks.map { ($0.id, $0) })
-        tracks = tracks.compactMap { lookup[$0.id] }
-        rebuildIndexMap()
-        applySearchFilter(query: searchQuery)
-    }
-
-    private func applySearchFilter(query: String) {
+    nonisolated private static func filterTracks(_ list: [Track], query: String) -> [Track] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else {
-            filteredTracks = tracks
-            return
-        }
-        filteredTracks = tracks.filter {
+        guard !q.isEmpty else { return list }
+        return list.filter {
             $0.title.localizedCaseInsensitiveContains(q) ||
             $0.artist.localizedCaseInsensitiveContains(q) ||
             $0.album.localizedCaseInsensitiveContains(q)
         }
+    }
+
+    private func loadTracks() {
+        syncTask?.cancel()
+        let pid = playlist.id
+        let query = searchQuery
+        syncTask = Task {
+            let result = await Task.detached(priority: .utility) { () -> ([Track], Int, Int, Int, String, Bool, [String: Int], [Track]) in
+                let fetched = DatabaseManager.shared.fetchTracks(inPlaylist: pid)
+                let missing = DatabaseManager.shared.fetchMissingTracks(inPlaylist: pid).count
+                let metrics = Self.computeMetrics(for: fetched)
+                let filtered = Self.filterTracks(fetched, query: query)
+                return (fetched, missing, metrics.offlineCount, metrics.failedCount, metrics.totalDurationText, metrics.hasStreamableNotOffline, metrics.indexByID, filtered)
+            }.value
+            guard !Task.isCancelled else { return }
+            tracks = result.0
+            missingCount = result.1
+            offlineCount = result.2
+            failedCount = result.3
+            totalDurationText = result.4
+            hasStreamableNotOffline = result.5
+            indexByID = result.6
+            filteredTracks = result.7
+        }
+    }
+
+    private func syncTracksInMemory(from allTracks: [Track]) {
+        let currentTracks = tracks
+        guard !currentTracks.isEmpty else {
+            loadTracks()
+            return
+        }
+        syncTask?.cancel()
+        let query = searchQuery
+        syncTask = Task {
+            let result = await Task.detached(priority: .utility) { () -> ([Track], Int, Int, String, Bool, [String: Int], [Track]) in
+                let lookup = Dictionary(uniqueKeysWithValues: allTracks.map { ($0.id, $0) })
+                let updated = currentTracks.compactMap { lookup[$0.id] }
+                let metrics = Self.computeMetrics(for: updated)
+                let filtered = Self.filterTracks(updated, query: query)
+                return (updated, metrics.offlineCount, metrics.failedCount, metrics.totalDurationText, metrics.hasStreamableNotOffline, metrics.indexByID, filtered)
+            }.value
+            guard !Task.isCancelled else { return }
+            tracks = result.0
+            offlineCount = result.1
+            failedCount = result.2
+            totalDurationText = result.3
+            hasStreamableNotOffline = result.4
+            indexByID = result.5
+            filteredTracks = result.6
+        }
+    }
+
+    private func applySearchFilter(query: String) {
+        filteredTracks = Self.filterTracks(tracks, query: query)
     }
 
     private func refreshFromSource() {

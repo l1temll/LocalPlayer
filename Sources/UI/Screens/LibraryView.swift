@@ -468,7 +468,7 @@ struct SongsCollectionView: View {
             .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
         .navigationTitle(title)
-        .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+        .hideLegacyFloatingTabBarIfNeeded(theme: theme)
         .searchable(text: $query, prompt: "Найти в разделе")
         .trackPushedDetail(container)
         .onAppear { updateFilteredTracks(query: query) }
@@ -530,7 +530,7 @@ struct PlaylistsListView: View {
             .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
         .navigationTitle("Плейлисты")
-        .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+        .hideLegacyFloatingTabBarIfNeeded(theme: theme)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -581,7 +581,7 @@ struct ArtistsListView: View {
             .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
         .navigationTitle("Артисты")
-        .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+        .hideLegacyFloatingTabBarIfNeeded(theme: theme)
         .trackPushedDetail(container)
     }
 }
@@ -755,7 +755,7 @@ struct ArtistDetailView: View {
         }
         .navigationTitle(group.name)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+        .hideLegacyFloatingTabBarIfNeeded(theme: theme)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -1037,7 +1037,7 @@ struct AlbumsListView: View {
             }
         }
         .navigationTitle("Альбомы")
-        .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+        .hideLegacyFloatingTabBarIfNeeded(theme: theme)
         .trackPushedDetail(container)
     }
 }
@@ -1126,7 +1126,28 @@ struct AlbumDetailView: View {
             .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(theme.config.tabBarStyle == .floatingPill ? .hidden : .visible, for: .tabBar)
+        .hideLegacyFloatingTabBarIfNeeded(theme: theme)
         .trackPushedDetail(container)
+    }
+}
+
+private struct LegacyFloatingTabBarVisibilityModifier: ViewModifier {
+    let tabBarStyle: TabBarStyle
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content
+        } else if tabBarStyle == .floatingPill {
+            content.toolbar(.hidden, for: .tabBar)
+        } else {
+            content.toolbar(.visible, for: .tabBar)
+        }
+    }
+}
+
+private extension View {
+    func hideLegacyFloatingTabBarIfNeeded(theme: ThemeManager) -> some View {
+        modifier(LegacyFloatingTabBarVisibilityModifier(tabBarStyle: theme.config.tabBarStyle))
     }
 }

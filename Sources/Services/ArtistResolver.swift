@@ -23,6 +23,50 @@ struct ArtistProfile: Identifiable, Hashable, Sendable {
 enum ArtistResolver {
     private static let separators = [" - ", " — ", " – ", " | "]
 
+    private static let liveVersionRegexes: [NSRegularExpression] = [
+        #"(?:\(|\[|\s-\s|\|\s*)\s*(?:live|лайв|концерт)(?:\s+at|\s+session)?\s*(?:\)|\]|$)"#,
+        #"(?<![\p{L}\p{N}])live\s+(?:version|session|at)(?![\p{L}\p{N}])"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    private static let compoundArtistSepRegexes: [NSRegularExpression] = [
+        #"\s+(?:feat\.?|ft\.?|featuring|with|vs\.?)\s+"#,
+        #"\s+[xXхХ×]\s+"#,
+        #",\s+(?!the\b)"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    private static let titleFeaturesRegexes: [NSRegularExpression] = [
+        #"\(\s*(?:feat|ft|featuring)\.?\s+([^)]+)\)"#,
+        #"\[\s*(?:feat|ft|featuring)\.?\s+([^\]]+)\]"#,
+        #"(?<![\p{L}\p{N}])(?:feat|ft|featuring)\.?\s+([^|\-–—(\[]+)"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    private static let cleanJunkRegexes: [NSRegularExpression] = [
+        #"https?://\S+"#,
+        #"(?:tg|telegram)\s*:\s*@?\S+"#,
+        #"(?:t\.me|vk\.com|soundcloud\.com|youtu\.be|youtube\.com)/\S+"#,
+        #"@[A-Za-z0-9_.\-]{2,}"#,
+        #"\(\s*(?:www\.|[a-z0-9-]+\.(?:ru|com|net|org|me|su|io|cc|gg|tv))\b[^)]*\)"#,
+        #"\[\s*(?:www\.|[a-z0-9-]+\.(?:ru|com|net|org|me|su|io|cc|gg|tv))\b[^\]]*\]"#,
+        #"(?:www\.[a-z0-9.-]+|(?<![\p{L}\p{N}.])[a-z0-9-]+\.(?:ru|com|net|org|me|su|io|cc|gg|tv)(?:/\S*)?)"#,
+        #"\(\s*(?:feat|ft|featuring|prod|with)\b[^)]*\)"#,
+        #"\[\s*(?:feat|ft|featuring|prod|with)\b[^\]]*\]"#,
+        #"\(\s*(?:unreleased|snippet|сниппет|slowed(?:\s*[+&/]\s*reverb)?|reverb|sped\s*up|sped-up|speed\s*up|nightcore|bass\s*boosted|reupload|перезалив\w*|слив\w*|full(?:\s+(?:version|ver|track|audio|трек|версия))?|official(?:\s+(?:audio|video|music\s*video|lyric\s*video|visualizer))?|lyrics?|lyric\s*video|audio|video|explicit|clean|remaster(?:ed)?(?:\s+\d{4})?|live(?:\s+at|\s+session)?|acoustic|акустика|hd|4k)\b[^)]*\)"#,
+        #"\[\s*(?:unreleased|snippet|сниппет|slowed(?:\s*[+&/]\s*reverb)?|reverb|sped\s*up|sped-up|speed\s*up|nightcore|bass\s*boosted|reupload|перезалив\w*|слив\w*|full(?:\s+(?:version|ver|track|audio|трек|версия))?|official(?:\s+(?:audio|video|music\s*video|lyric\s*video|visualizer))?|lyrics?|lyric\s*video|audio|video|explicit|clean|remaster(?:ed)?(?:\s+\d{4})?|live(?:\s+at|\s+session)?|acoustic|акустика|hd|4k)\b[^\]]*\]"#,
+        #"(?<![\p{L}\p{N}])(?:reupload|перезалив\w*|слив\w*|unreleased|сниппет|snippet)(?![\p{L}\p{N}])"#,
+        #"(?<![\p{L}\p{N}])(?:slowed(?:\s*[+&/]\s*reverb)?|reverb|sped\s*up|speed\s*up|nightcore)(?![\p{L}\p{N}])"#,
+        #"(?<![\p{L}\p{N}])(?:official\s+(?:audio|video|music\s*video|lyric\s*video)|lyrics?|lyric\s*video)(?![\p{L}\p{N}])"#,
+        #"(?<![\p{L}\p{N}])prod\.?(?:\s+by)?\s+[^|\-–—(\[]+"#,
+        #"(?<![\p{L}\p{N}])(?:feat|ft|featuring)\.?\s+[^|\-–—(\[]+"#,
+        #"(?<![\p{L}\p{N}])full\s+(?:version|ver|track|audio|версия|трек)(?![\p{L}\p{N}])"#,
+        #"(?:\s*[-|–—]\s*|\s+)full(?=\s*(?:$|[-|–—(\[]))"#,
+        #"\s*-\s*(?:remaster(?:ed)?|explicit|single version|radio edit|topic).*$"#,
+        #"\s*VEVO$"#,
+        #"\(\s*\)"#,
+        #"\[\s*\]"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    private static let whitespaceCollapseRegex = try? NSRegularExpression(pattern: #"\s+"#, options: [])
+
     private static let reuploaderSubstrings: [String] = [
         "archive", "archv", "repost", "reupload", "slowed", "reverb",
         "lyrics", "tracks", "music", "слив", "перезалив", "channel",
@@ -246,8 +290,9 @@ enum ArtistResolver {
         if containsAny(lower, ["sped up", "sped-up", "speed up", "nightcore"]) {
             return "sped_up"
         }
-        if matchesRegex(lower, pattern: #"(?:\(|\[|\s-\s|\|\s*)\s*(?:live|лайв|концерт)(?:\s+at|\s+session)?\s*(?:\)|\]|$)"#)
-            || matchesRegex(lower, pattern: #"(?<![\p{L}\p{N}])live\s+(?:version|session|at)(?![\p{L}\p{N}])"#) {
+        if Self.liveVersionRegexes.contains(where: { rx in
+            rx.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil
+        }) {
             return "live"
         }
         if containsAny(lower, ["remix", "ремикс", "bootleg"]) {
@@ -264,19 +309,12 @@ enum ArtistResolver {
     static func splitCompoundArtists(_ raw: String) -> [String] {
         var working = raw.replacingOccurrences(of: "\u{00A0}", with: " ")
 
-        let regexSeps = [
-            #"\s+(?:feat\.?|ft\.?|featuring|with|vs\.?)\s+"#,
-            #"\s+[xXхХ×]\s+"#,
-            #",\s+(?!the\b)"#
-        ]
-        for pattern in regexSeps {
-            if let rx = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-                working = rx.stringByReplacingMatches(
-                    in: working,
-                    range: NSRange(working.startIndex..., in: working),
-                    withTemplate: "|||"
-                )
-            }
+        for rx in Self.compoundArtistSepRegexes {
+            working = rx.stringByReplacingMatches(
+                in: working,
+                range: NSRange(working.startIndex..., in: working),
+                withTemplate: "|||"
+            )
         }
         for plain in [" & ", "; ", " / "] {
             working = working.replacingOccurrences(of: plain, with: "|||")
@@ -299,13 +337,7 @@ enum ArtistResolver {
 
     private static func extractFeaturesFromTitle(_ rawTitle: String) -> [String] {
         var found: [String] = []
-        let patterns = [
-            #"\(\s*(?:feat|ft|featuring)\.?\s+([^)]+)\)"#,
-            #"\[\s*(?:feat|ft|featuring)\.?\s+([^\]]+)\]"#,
-            #"(?<![\p{L}\p{N}])(?:feat|ft|featuring)\.?\s+([^|\-–—(\[]+)"#
-        ]
-        for pattern in patterns {
-            guard let rx = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
+        for rx in Self.titleFeaturesRegexes {
             let nsRange = NSRange(rawTitle.startIndex..., in: rawTitle)
             for match in rx.matches(in: rawTitle, range: nsRange) {
                 if match.numberOfRanges > 1, let r = Range(match.range(at: 1), in: rawTitle) {
@@ -362,44 +394,15 @@ enum ArtistResolver {
 
     static func cleanJunk(_ raw: String) -> String {
         var result = raw.replacingOccurrences(of: "\u{00A0}", with: " ")
-        let patterns = [
-            #"https?://\S+"#,
-            #"(?:tg|telegram)\s*:\s*@?\S+"#,
-            #"(?:t\.me|vk\.com|soundcloud\.com|youtu\.be|youtube\.com)/\S+"#,
-            #"@[A-Za-z0-9_.\-]{2,}"#,
-            #"\(\s*(?:www\.|[a-z0-9-]+\.(?:ru|com|net|org|me|su|io|cc|gg|tv))\b[^)]*\)"#,
-            #"\[\s*(?:www\.|[a-z0-9-]+\.(?:ru|com|net|org|me|su|io|cc|gg|tv))\b[^\]]*\]"#,
-            #"(?:www\.[a-z0-9.-]+|(?<![\p{L}\p{N}.])[a-z0-9-]+\.(?:ru|com|net|org|me|su|io|cc|gg|tv)(?:/\S*)?)"#,
 
-            // Bracketed production, feature, edit, and reupload tags
-            #"\(\s*(?:feat|ft|featuring|prod|with)\b[^)]*\)"#,
-            #"\[\s*(?:feat|ft|featuring|prod|with)\b[^\]]*\]"#,
-            #"\(\s*(?:unreleased|snippet|сниппет|slowed(?:\s*[+&/]\s*reverb)?|reverb|sped\s*up|sped-up|speed\s*up|nightcore|bass\s*boosted|reupload|перезалив\w*|слив\w*|full(?:\s+(?:version|ver|track|audio|трек|версия))?|official(?:\s+(?:audio|video|music\s*video|lyric\s*video|visualizer))?|lyrics?|lyric\s*video|audio|video|explicit|clean|remaster(?:ed)?(?:\s+\d{4})?|live(?:\s+at|\s+session)?|acoustic|акустика|hd|4k)\b[^)]*\)"#,
-            #"\[\s*(?:unreleased|snippet|сниппет|slowed(?:\s*[+&/]\s*reverb)?|reverb|sped\s*up|sped-up|speed\s*up|nightcore|bass\s*boosted|reupload|перезалив\w*|слив\w*|full(?:\s+(?:version|ver|track|audio|трек|версия))?|official(?:\s+(?:audio|video|music\s*video|lyric\s*video|visualizer))?|lyrics?|lyric\s*video|audio|video|explicit|clean|remaster(?:ed)?(?:\s+\d{4})?|live(?:\s+at|\s+session)?|acoustic|акустика|hd|4k)\b[^\]]*\]"#,
-
-            // Unbracketed junk tails and markers
-            #"(?<![\p{L}\p{N}])(?:reupload|перезалив\w*|слив\w*|unreleased|сниппет|snippet)(?![\p{L}\p{N}])"#,
-            #"(?<![\p{L}\p{N}])(?:slowed(?:\s*[+&/]\s*reverb)?|reverb|sped\s*up|sped-up|speed\s*up|nightcore)(?![\p{L}\p{N}])"#,
-            #"(?<![\p{L}\p{N}])(?:official\s+(?:audio|video|music\s*video|lyric\s*video)|lyrics?|lyric\s*video)(?![\p{L}\p{N}])"#,
-            #"(?<![\p{L}\p{N}])prod\.?(?:\s+by)?\s+[^|\-–—(\[]+"#,
-            #"(?<![\p{L}\p{N}])(?:feat|ft|featuring)\.?\s+[^|\-–—(\[]+"#,
-            #"(?<![\p{L}\p{N}])full\s+(?:version|ver|track|audio|версия|трек)(?![\p{L}\p{N}])"#,
-            #"(?:\s*[-|–—]\s*|\s+)full(?=\s*(?:$|[-|–—(\[]))"#,
-            #"\s*-\s*(?:remaster(?:ed)?|explicit|single version|radio edit|topic).*$"#,
-            #"\s*VEVO$"#,
-
-            #"\(\s*\)"#,
-            #"\[\s*\]"#
-        ]
-        for p in patterns {
-            if let rx = try? NSRegularExpression(pattern: p, options: [.caseInsensitive]) {
-                let r = NSRange(result.startIndex..., in: result)
-                result = rx.stringByReplacingMatches(in: result, range: r, withTemplate: "")
-            }
+        for rx in Self.cleanJunkRegexes {
+            let r = NSRange(result.startIndex..., in: result)
+            result = rx.stringByReplacingMatches(in: result, range: r, withTemplate: "")
         }
-        result = result
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let ws = Self.whitespaceCollapseRegex {
+            result = ws.stringByReplacingMatches(in: result, range: NSRange(result.startIndex..., in: result), withTemplate: " ")
+        }
+        result = result.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let edgeSeparators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-–—|•·"))
         return result.trimmingCharacters(in: edgeSeparators)
@@ -410,12 +413,6 @@ enum ArtistResolver {
             if text.contains(needle) { return true }
         }
         return false
-    }
-
-    private static func matchesRegex(_ text: String, pattern: String) -> Bool {
-        guard let rx = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return false }
-        let r = NSRange(text.startIndex..., in: text)
-        return rx.firstMatch(in: text, range: r) != nil
     }
 
     static func deduplicateTracksForQueue(_ tracks: [Track]) -> [Track] {

@@ -16,6 +16,7 @@ final class StorageManager: @unchecked Sendable {
     let databaseURL: URL
     let queueStateURL: URL
 
+    private let thumbCache = NSCache<NSString, UIImage>()
     private let imageCache = NSCache<NSString, UIImage>()
     private let fileManager = FileManager.default
 
@@ -29,8 +30,10 @@ final class StorageManager: @unchecked Sendable {
         self.databaseURL = appSupportDirectory.appendingPathComponent("library.sqlite")
         self.queueStateURL = appSupportDirectory.appendingPathComponent("queue_state.json")
 
-        imageCache.countLimit = 260
-        imageCache.totalCostLimit = 45 * 1024 * 1024
+        thumbCache.countLimit = 320
+        thumbCache.totalCostLimit = 30 * 1024 * 1024
+        imageCache.countLimit = 40
+        imageCache.totalCostLimit = 40 * 1024 * 1024
 
         ensureDirectoriesExist()
 
@@ -39,6 +42,7 @@ final class StorageManager: @unchecked Sendable {
             object: nil,
             queue: nil
         ) { [weak self] _ in
+            self?.thumbCache.removeAllObjects()
             self?.imageCache.removeAllObjects()
         }
     }
@@ -267,7 +271,9 @@ final class StorageManager: @unchecked Sendable {
     func deleteAllMedia(for track: Track) {
         deleteAudio(for: track)
         if let relArt = track.relativeArtworkPath {
-            imageCache.removeObject(forKey: relArt as NSString)
+            let key = relArt as NSString
+            thumbCache.removeObject(forKey: key)
+            imageCache.removeObject(forKey: key)
             let artURL = resolveArtworkURL(relativePath: relArt)
             try? fileManager.removeItem(at: artURL)
         }
@@ -285,7 +291,9 @@ final class StorageManager: @unchecked Sendable {
         }
         if let artFiles = try? fileManager.contentsOfDirectory(at: artworkDirectory, includingPropertiesForKeys: nil) {
             for file in artFiles where !referencedArtworkPaths.contains(file.lastPathComponent) && !file.lastPathComponent.hasPrefix("artist_") {
-                imageCache.removeObject(forKey: file.lastPathComponent as NSString)
+                let key = file.lastPathComponent as NSString
+                thumbCache.removeObject(forKey: key)
+                imageCache.removeObject(forKey: key)
                 if (try? fileManager.removeItem(at: file)) != nil {
                     removed += 1
                 }
@@ -315,6 +323,15 @@ final class StorageManager: @unchecked Sendable {
 
     // MARK: - Downsampled Artwork Cache
 
+    private func bitmapMemoryCost(for image: UIImage) -> Int {
+        if let cg = image.cgImage {
+            return max(cg.bytesPerRow * cg.height, 1)
+        }
+        let w = Int(image.size.width * image.scale)
+        let h = Int(image.size.height * image.scale)
+        return max(w * h * 4, 1)
+    }
+
     func saveDownsampledArtwork(data: Data, trackID: String, maxPixelSize: Int = 500) -> String? {
         guard let image = downsample(data: data, maxPixelSize: maxPixelSize),
               let jpeg = image.jpegData(compressionQuality: 0.82) else {
@@ -326,28 +343,56 @@ final class StorageManager: @unchecked Sendable {
         do {
             try jpeg.write(to: dest, options: .atomic)
             excludeFromBackup(dest)
-            imageCache.setObject(image, forKey: filename as NSString, cost: jpeg.count)
+            let key = filename as NSString
+            let cost = bitmapMemoryCost(for: image)
+            if maxPixelSize <= 180 {
+                thumbCache.setObject(image, forKey: key, cost: cost)
+            } else {
+                thumbCache.removeObject(forKey: key)
+                imageCache.setObject(image, forKey: key, cost: cost)
+            }
             return filename
         } catch {
             return nil
         }
     }
 
-    func cachedArtwork(relativePath: String) -> UIImage? {
-        imageCache.object(forKey: relativePath as NSString)
+    func cachedArtwork(relativePath: String, maxPixelSize: Int = 500) -> UIImage? {
+        let key = relativePath as NSString
+        if maxPixelSize <= 180 {
+            return thumbCache.object(forKey: key) ?? imageCache.object(forKey: key)
+        }
+        return imageCache.object(forKey: key)
     }
 
-    func loadArtwork(relativePath: String) -> UIImage? {
-        if let cached = imageCache.object(forKey: relativePath as NSString) {
+    func loadArtwork(relativePath: String, maxPixelSize: Int = 500) -> UIImage? {
+        let key = relativePath as NSString
+        let isThumb = maxPixelSize <= 180
+        if isThumb {
+            if let cached = thumbCache.object(forKey: key) ?? imageCache.object(forKey: key) {
+                return cached
+            }
+        } else if let cached = imageCache.object(forKey: key) {
             return cached
         }
+
         let url = resolveArtworkURL(relativePath: relativePath)
-        guard let data = try? Data(contentsOf: url),
-              let rawImage = UIImage(data: data) else {
+        guard let data = try? Data(contentsOf: url) else {
             return nil
         }
-        let image = rawImage.preparingForDisplay() ?? rawImage
-        imageCache.setObject(image, forKey: relativePath as NSString, cost: data.count)
+        let decoded: UIImage?
+        if isThumb {
+            decoded = downsample(data: data, maxPixelSize: maxPixelSize)
+        } else {
+            decoded = UIImage(data: data).map { $0.preparingForDisplay() ?? $0 }
+        }
+        guard let image = decoded else { return nil }
+        let cost = bitmapMemoryCost(for: image)
+        if isThumb {
+            thumbCache.setObject(image, forKey: key, cost: cost)
+        } else {
+            imageCache.setObject(image, forKey: key, cost: cost)
+        }
         return image
     }
 
@@ -425,6 +470,7 @@ final class StorageManager: @unchecked Sendable {
     }
 
     func clearArtworkCache() {
+        thumbCache.removeAllObjects()
         imageCache.removeAllObjects()
         if let files = try? fileManager.contentsOfDirectory(at: artworkDirectory, includingPropertiesForKeys: nil) {
             for f in files {

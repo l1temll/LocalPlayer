@@ -54,6 +54,9 @@ private actor SpotifyPathfinderHashStore {
     private var cachedHash: String?
     private let userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
+    private static let webPlayerJSRegex = try? NSRegularExpression(pattern: #"https://open\.spotifycdn\.com/cdn/build/web-player/web-player\.[A-Za-z0-9_-]+\.js"#)
+    private static let pathfinderHashRegex = try? NSRegularExpression(pattern: #""(?:fetchPlaylistContents|fetchPlaylist)","query","([a-f0-9]{64})""#)
+
     func currentHash() -> String {
         if let cachedHash, !cachedHash.isEmpty {
             return cachedHash
@@ -77,8 +80,7 @@ private actor SpotifyPathfinderHashStore {
             return nil
         }
 
-        let jsPattern = #"https://open\.spotifycdn\.com/cdn/build/web-player/web-player\.[A-Za-z0-9_-]+\.js"#
-        guard let jsRegex = try? NSRegularExpression(pattern: jsPattern),
+        guard let jsRegex = Self.webPlayerJSRegex,
               let jsMatch = jsRegex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
               let jsRange = Range(jsMatch.range(at: 0), in: html),
               let jsURL = URL(string: String(html[jsRange])) else {
@@ -94,8 +96,7 @@ private actor SpotifyPathfinderHashStore {
             return nil
         }
 
-        let hashPattern = #""(?:fetchPlaylistContents|fetchPlaylist)","query","([a-f0-9]{64})""#
-        guard let hashRegex = try? NSRegularExpression(pattern: hashPattern),
+        guard let hashRegex = Self.pathfinderHashRegex,
               let hashMatch = hashRegex.firstMatch(in: js, range: NSRange(js.startIndex..., in: js)),
               hashMatch.numberOfRanges > 1,
               let hashRange = Range(hashMatch.range(at: 1), in: js) else {
@@ -114,6 +115,23 @@ final class SpotifyImportService: Sendable {
 
     private let userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     private let maxSpotifyTracks = 2000
+
+    private static let localDomainTagRegex = try? NSRegularExpression(
+        pattern: #"\s*\((?:www\.|[a-z0-9-]+\.(?:ru|com|net|org|me|su|cc))[^)]*\)\s*$"#,
+        options: [.caseInsensitive]
+    )
+    private static let nextDataRegex = try? NSRegularExpression(
+        pattern: #"<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>"#,
+        options: [.dotMatchesLineSeparators, .caseInsensitive]
+    )
+    private static let cleanTitleQueryRegexes: [NSRegularExpression] = [
+        #"\((?:feat|ft|with)\.?\s+[^)]+\)"#,
+        #"\[(?:feat|ft|with)\.?\s+[^\]]+\]"#,
+        #"\s*-\s*(?:remaster(?:ed)?|explicit|radio edit|single version|album version).*$"#,
+        #"\[(explicit|remastered.*?)\]"#,
+        #"\((explicit|remastered.*?)\)"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+    private static let whitespaceCollapseRegex = try? NSRegularExpression(pattern: #"\s+"#, options: [])
 
     private init() {}
 
@@ -455,8 +473,7 @@ final class SpotifyImportService: Sendable {
     }
 
     private func stripDomainTagFromLocalTrack(_ text: String) -> String {
-        let pattern = #"\s*\((?:www\.|[a-z0-9-]+\.(?:ru|com|net|org|me|su|cc))[^)]*\)\s*$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+        guard let regex = Self.localDomainTagRegex else {
             return text
         }
         let range = NSRange(text.startIndex..., in: text)
@@ -748,8 +765,7 @@ final class SpotifyImportService: Sendable {
     }
 
     private func extractNextDataJSON(from html: String) -> String? {
-        let pattern = #"<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators, .caseInsensitive]) else {
+        guard let regex = Self.nextDataRegex else {
             return nil
         }
         let range = NSRange(html.startIndex..., in: html)
@@ -957,21 +973,14 @@ final class SpotifyImportService: Sendable {
 
     private func cleanTitleForQuery(_ title: String) -> String {
         var result = title
-        let patterns = [
-            #"\((?:feat|ft|with)\.?\s+[^)]+\)"#,
-            #"\[(?:feat|ft|with)\.?\s+[^\]]+\]"#,
-            #"\s*-\s*(?:remaster(?:ed)?|explicit|radio edit|single version|album version).*$"#,
-            #"\[(explicit|remastered.*?)\]"#,
-            #"\((explicit|remastered.*?)\)"#
-        ]
-        for p in patterns {
-            if let regex = try? NSRegularExpression(pattern: p, options: [.caseInsensitive]) {
-                let range = NSRange(result.startIndex..., in: result)
-                result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
-            }
+        for regex in Self.cleanTitleQueryRegexes {
+            let range = NSRange(result.startIndex..., in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
         }
-        return result.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let ws = Self.whitespaceCollapseRegex {
+            result = ws.stringByReplacingMatches(in: result, range: NSRange(result.startIndex..., in: result), withTemplate: " ")
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func primaryArtistName(from raw: String) -> String {

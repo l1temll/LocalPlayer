@@ -21,6 +21,16 @@ final class SoundCloudTrackMatcher: Sendable {
         "sped up", "speed up", "type beat", "bass boosted"
     ]
 
+    private static let cleanTitleRegexes: [NSRegularExpression] = [
+        #"\((?:feat|ft|with|prod)\.?\s*[^)]*\)"#,
+        #"\[(?:feat|ft|with|prod)\.?\s*[^\]]*\]"#,
+        #"\s*-\s*(?:remaster(?:ed)?|explicit|radio edit|single version|album version).*$"#,
+        #"\[(?:explicit|remastered.*?|official\s*(?:audio|video|lyrics?)|lyrics?)\]"#,
+        #"\((?:explicit|remastered.*?|official\s*(?:audio|video|lyrics?)|lyrics?)\)"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    private static let whitespaceCollapseRegex = try? NSRegularExpression(pattern: #"\s+"#, options: [])
+
     private init() {}
 
     // MARK: - Pool of 3 Concurrent Workers for Playlist Matching
@@ -337,21 +347,14 @@ final class SoundCloudTrackMatcher: Sendable {
 
     private func cleanTitleForMatching(_ title: String) -> String {
         var result = title
-        let patterns = [
-            #"\((?:feat|ft|with|prod)\.?\s*[^)]*\)"#,
-            #"\[(?:feat|ft|with|prod)\.?\s*[^\]]*\]"#,
-            #"\s*-\s*(?:remaster(?:ed)?|explicit|radio edit|single version|album version).*$"#,
-            #"\[(?:explicit|remastered.*?|official\s*(?:audio|video|lyrics?)|lyrics?)\]"#,
-            #"\((?:explicit|remastered.*?|official\s*(?:audio|video|lyrics?)|lyrics?)\)"#
-        ]
-        for p in patterns {
-            if let regex = try? NSRegularExpression(pattern: p, options: [.caseInsensitive]) {
-                let range = NSRange(result.startIndex..., in: result)
-                result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
-            }
+        for regex in Self.cleanTitleRegexes {
+            let range = NSRange(result.startIndex..., in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
         }
-        return result.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let ws = Self.whitespaceCollapseRegex {
+            result = ws.stringByReplacingMatches(in: result, range: NSRange(result.startIndex..., in: result), withTemplate: " ")
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func allArtists(from raw: String) -> [String] {

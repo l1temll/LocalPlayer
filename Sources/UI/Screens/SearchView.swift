@@ -19,21 +19,11 @@ struct SearchView: View {
     @Namespace private var scopePillNamespace
     @State private var activeSearchToken = UUID()
     @State private var debounceTask: Task<Void, Never>?
+    @State private var searchTask: Task<Void, Never>?
+    @State private var localFilterTask: Task<Void, Never>?
+    @State private var matchingArtists: [ArtistGroup] = []
+    @State private var localMatches: [Track] = []
     @State private var recentQueries: [String] = UserDefaults.standard.stringArray(forKey: "lp_recent_search_queries_v1") ?? []
-
-    private var matchingArtists: [ArtistGroup] {
-        let q = session.query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard q.count >= 2 else { return [] }
-        return Array(container.groupedArtists.filter { $0.name.lowercased().contains(q) }.prefix(8))
-    }
-
-    private var localMatches: [Track] {
-        let q = session.query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return [] }
-        return container.tracks.filter {
-            $0.title.lowercased().contains(q) || $0.artist.lowercased().contains(q)
-        }
-    }
 
     private let browseColumns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
 
@@ -58,15 +48,22 @@ struct SearchView: View {
                                     performSearch(recordHistory: true)
                                 }
                                 .onChange(of: session.query) { _, newValue in
+                                    scheduleLocalFilterRefresh()
                                     scheduleLiveSearch(for: newValue)
                                 }
                             if !session.query.isEmpty {
                                 Button {
                                     debounceTask?.cancel()
+                                    searchTask?.cancel()
+                                    localFilterTask?.cancel()
+                                    activeSearchToken = UUID()
                                     session.query = ""
                                     session.remoteResults = []
                                     session.nextCursor = nil
                                     session.searchError = nil
+                                    session.isSearching = false
+                                    matchingArtists = []
+                                    localMatches = []
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .foregroundStyle(LplayPalette.secondaryText)
@@ -160,6 +157,15 @@ struct SearchView: View {
             .navigationTitle("Поиск")
             .navigationBarTitleDisplayMode(.inline)
             .withAppNavDestinations()
+            .onAppear {
+                scheduleLocalFilterRefresh(immediate: true)
+            }
+            .onChange(of: container.tracks) { _, _ in
+                scheduleLocalFilterRefresh(immediate: true)
+            }
+            .onChange(of: container.groupedArtists) { _, _ in
+                scheduleLocalFilterRefresh(immediate: true)
+            }
         }
     }
 
@@ -420,9 +426,7 @@ struct SearchView: View {
                     }
                     .buttonStyle(.plain)
 
-                    let alreadyOffline = container.tracks.contains {
-                        $0.sourceID == remote.sourceID && $0.remoteID == remote.remoteID && $0.isAvailableOffline
-                    }
+                    let alreadyOffline = container.offlineSourcePairs.contains("\(remote.sourceID)::\(remote.remoteID)")
                     Button {
                         _ = container.saveRemoteTrack(remote, playImmediately: false, download: true)
                         container.showToast("Добавлено в загрузки")
@@ -535,10 +539,41 @@ struct SearchView: View {
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 
+    private func scheduleLocalFilterRefresh(immediate: Bool = false) {
+        localFilterTask?.cancel()
+        let q = session.query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else {
+            matchingArtists = []
+            localMatches = []
+            return
+        }
+        let tracksSnapshot = container.tracks
+        let artistsSnapshot = container.groupedArtists
+        localFilterTask = Task {
+            if !immediate {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            let computed = await Task.detached(priority: .userInitiated) { () -> ([ArtistGroup], [Track]) in
+                let artists: [ArtistGroup] = q.count >= 2
+                    ? Array(artistsSnapshot.filter { $0.name.lowercased().contains(q) }.prefix(8))
+                    : []
+                let tracks = tracksSnapshot.filter {
+                    $0.title.lowercased().contains(q) || $0.artist.lowercased().contains(q)
+                }
+                return (artists, tracks)
+            }.value
+            guard !Task.isCancelled else { return }
+            matchingArtists = computed.0
+            localMatches = computed.1
+        }
+    }
+
     private func scheduleLiveSearch(for text: String) {
         debounceTask?.cancel()
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if q.isEmpty {
+            searchTask?.cancel()
             activeSearchToken = UUID()
             session.remoteResults = []
             session.nextCursor = nil
@@ -586,6 +621,7 @@ struct SearchView: View {
         }
         guard session.scope != .local else { return }
 
+        searchTask?.cancel()
         let token = UUID()
         activeSearchToken = token
         session.isSearching = true
@@ -596,15 +632,20 @@ struct SearchView: View {
             ? ProviderRegistry.shared.soundCloud
             : ProviderRegistry.shared.youtubeMusic
 
-        Task {
+        searchTask = Task {
             do {
-                let page = try await provider.searchPage(query: q, cursor: nil)
+                let page = try await Task.detached(priority: .userInitiated) {
+                    try await provider.searchPage(query: q, cursor: nil)
+                }.value
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     guard self.activeSearchToken == token else { return }
                     self.session.remoteResults = page.tracks
                     self.session.nextCursor = page.nextCursor
                     self.session.isSearching = false
                 }
+            } catch is CancellationError {
+                return
             } catch {
                 await MainActor.run {
                     guard self.activeSearchToken == token else { return }
@@ -626,9 +667,13 @@ struct SearchView: View {
             ? ProviderRegistry.shared.soundCloud
             : ProviderRegistry.shared.youtubeMusic
 
-        Task {
+        searchTask?.cancel()
+        searchTask = Task {
             do {
-                let page = try await provider.searchPage(query: q, cursor: cursor)
+                let page = try await Task.detached(priority: .userInitiated) {
+                    try await provider.searchPage(query: q, cursor: cursor)
+                }.value
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     guard self.activeSearchToken == token else { return }
                     var seen = Set(self.session.remoteResults.map(\.id))
@@ -638,6 +683,8 @@ struct SearchView: View {
                     self.session.nextCursor = page.nextCursor
                     self.session.isLoadingMore = false
                 }
+            } catch is CancellationError {
+                return
             } catch {
                 await MainActor.run {
                     guard self.activeSearchToken == token else { return }

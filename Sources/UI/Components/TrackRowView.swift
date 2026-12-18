@@ -215,12 +215,38 @@ struct TrackRowView: View {
 }
 
 private struct TrackDownloadBadge: View {
-    @EnvironmentObject private var downloadProgress: DownloadProgressStore
-
     let trackID: String
     let downloadState: DownloadState
     let accentColor: Color
     let dangerColor: Color
+
+    var body: some View {
+        switch downloadState {
+        case .downloaded:
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary.opacity(0.85))
+        case .queued:
+            Image(systemName: "clock")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+        case .downloading:
+            ActiveDownloadProgressBadge(trackID: trackID, accentColor: accentColor)
+        case .failed:
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(dangerColor)
+        case .notDownloaded:
+            EmptyView()
+        }
+    }
+}
+
+private struct ActiveDownloadProgressBadge: View {
+    @EnvironmentObject private var downloadProgress: DownloadProgressStore
+
+    let trackID: String
+    let accentColor: Color
 
     var body: some View {
         if let progress = downloadProgress.activeProgress[trackID] {
@@ -234,25 +260,8 @@ private struct TrackDownloadBadge: View {
             }
             .frame(width: 15, height: 15)
         } else {
-            switch downloadState {
-            case .downloaded:
-                Image(systemName: "arrow.down.circle.fill")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary.opacity(0.85))
-            case .queued:
-                Image(systemName: "clock")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-            case .downloading:
-                ProgressView()
-                    .controlSize(.mini)
-            case .failed:
-                Image(systemName: "exclamationmark.circle.fill")
-                    .font(.system(size: 13))
-                    .foregroundStyle(dangerColor)
-            case .notDownloaded:
-                EmptyView()
-            }
+            ProgressView()
+                .controlSize(.mini)
         }
     }
 }
