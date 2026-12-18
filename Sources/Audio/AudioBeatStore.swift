@@ -20,9 +20,14 @@ final class AudioBeatStore: ObservableObject {
     private var envelopeTask: Task<Void, Never>?
     private var lastEngineSampleAt: CFTimeInterval = 0
 
-    // Lock-protected flags readable from AVAudioEngine's real-time audio thread with zero allocations.
+    // Lock-protected flags and latest audio level readable/writable from AVAudioEngine's real-time audio thread with zero allocations.
+    private struct EngineSampleState {
+        var level: Double = 0
+        var timestamp: CFTimeInterval = 0
+    }
     private let activeFlagLock = OSAllocatedUnfairLock(initialState: false)
     private let lastDispatchLock = OSAllocatedUnfairLock(initialState: CFTimeInterval(0))
+    private let engineSampleLock = OSAllocatedUnfairLock(initialState: EngineSampleState())
 
     private init() {}
 
@@ -40,8 +45,10 @@ final class AudioBeatStore: ObservableObject {
 
     nonisolated func pushAudioEngineLevel(_ normalizedLevel: Double) {
         let clamped = min(max(normalizedLevel, 0), 1)
-        Task { @MainActor [weak self] in
-            self?.receiveEngineLevel(clamped)
+        let now = CACurrentMediaTime()
+        engineSampleLock.withLock { state in
+            state.level = clamped
+            state.timestamp = now
         }
     }
 
@@ -57,16 +64,17 @@ final class AudioBeatStore: ObservableObject {
         if !shouldAnimate {
             envelopeTask?.cancel()
             envelopeTask = nil
+            engineSampleLock.withLock { state in
+                state.level = 0
+                state.timestamp = 0
+            }
             decayToZero()
             return
         }
 
         if usesEngineTap {
-            // Engine tap will drive updates; keep fallback timer stopped unless tap produces nothing
-            envelopeTask?.cancel()
-            envelopeTask = nil
             lastEngineSampleAt = CACurrentMediaTime()
-            startEngineWatchFallbackIfNeeded()
+            startEnginePollingLoop()
         } else {
             startSyntheticEnvelopeLoop()
         }
@@ -81,16 +89,29 @@ final class AudioBeatStore: ObservableObject {
         beatIntensity = CGFloat(min(max(smoothedLevel, 0), 1))
     }
 
-    private func startEngineWatchFallbackIfNeeded() {
+    private func startEnginePollingLoop() {
         envelopeTask?.cancel()
         envelopeTask = Task { [weak self] in
+            var phase: Double = Double.random(in: 0...(.pi * 2))
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 120_000_000)
+                try? await Task.sleep(nanoseconds: 50_000_000) // ~20 Hz
                 guard !Task.isCancelled, let self = self else { return }
-                guard self.isPlaying && self.isNowPlayingVisible && self.isSceneActive else { return }
-                if CACurrentMediaTime() - self.lastEngineSampleAt > 0.25 {
-                    self.startSyntheticEnvelopeLoop()
+                guard self.isPlaying && self.isNowPlayingVisible && self.isSceneActive else {
+                    self.decayToZero()
                     return
+                }
+                let sample = self.engineSampleLock.withLock { $0 }
+                if sample.timestamp > 0 && (CACurrentMediaTime() - sample.timestamp) <= 0.25 {
+                    self.receiveEngineLevel(sample.level)
+                } else {
+                    phase += 0.22
+                    let kick = pow(0.5 + 0.5 * sin(phase), 2.4)
+                    let groove = 0.5 + 0.5 * sin(phase * 0.52 + 0.9)
+                    let micro = 0.5 + 0.5 * cos(phase * 1.73)
+                    let target = min(1.0, max(0.08, kick * 0.62 + groove * 0.26 + micro * 0.12))
+                    let alpha = target > self.smoothedLevel ? 0.34 : 0.16
+                    self.smoothedLevel += (target - self.smoothedLevel) * alpha
+                    self.beatIntensity = CGFloat(self.smoothedLevel)
                 }
             }
         }

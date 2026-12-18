@@ -107,6 +107,9 @@ final class AppContainer: ObservableObject {
     private var reloadDebounceTask: Task<Void, Never>?
     private var playlistDebounceTask: Task<Void, Never>?
     private var groupingDebounceTask: Task<Void, Never>?
+    private var derivedBucketsTask: Task<Void, Never>?
+    private var pendingGroupingNeedsFullReload = false
+    private let dbWriteQueue = DispatchQueue(label: "dev.localplayer.app.dbwrite", qos: .utility)
     private var didPrefetchTopAvatars = false
 
     init() {
@@ -130,15 +133,14 @@ final class AppContainer: ObservableObject {
             let backfilled = await Task.detached(priority: .utility) {
                 DatabaseManager.shared.backfillArtistResolutionIfNeeded()
             }.value
-            if backfilled > 0 {
-                self.reloadLibrary(immediate: true)
-            }
             let liveIDs = await self.downloads.reconcileActiveBackgroundTasks()
             let repaired = await Task.detached(priority: .utility) {
                 DatabaseManager.shared.verifyOfflineIntegrity(activeDownloadTrackIDs: liveIDs)
             }.value
+            if backfilled > 0 || repaired > 0 {
+                self.reloadLibrary(immediate: true)
+            }
             if repaired > 0 {
-                self.reloadLibrary()
                 self.showToast("Восстановлено статусов офлайн: \(repaired)")
             }
             await self.network.waitForInitialPath()
@@ -174,6 +176,7 @@ final class AppContainer: ObservableObject {
         let topMonthIDs: [String]
         let playedTrackIDs: Set<String>
         let derived: DerivedLibraryCaches
+        let smartCounts: [SmartPlaylistKind: Int]
     }
 
     nonisolated private static func buildDerivedCaches(
@@ -354,24 +357,41 @@ final class AppContainer: ObservableObject {
     }
 
     private func applyDerivedDownloadBuckets(_ derived: DerivedLibraryCaches) {
-        downloadedTracks = derived.offline
-        offlineTracksCount = derived.offline.count
-        pendingDownloadsCount = derived.pending
-        likedTracks = derived.liked
-        downloadActiveTracks = derived.activeDownloads
-        downloadQueuedTracks = derived.queuedDownloads
-        downloadFailedTracks = derived.failedDownloads
-        downloadLegacyHLSCount = derived.legacyHLSCount
-        downloadHasRemovableOffline = derived.hasRemovableOffline
-        hasStreamableNotOfflineTracks = derived.hasStreamableNotOffline
+        if downloadedTracks != derived.offline { downloadedTracks = derived.offline }
+        if offlineTracksCount != derived.offline.count { offlineTracksCount = derived.offline.count }
+        if pendingDownloadsCount != derived.pending { pendingDownloadsCount = derived.pending }
+        if likedTracks != derived.liked { likedTracks = derived.liked }
+        if downloadActiveTracks != derived.activeDownloads { downloadActiveTracks = derived.activeDownloads }
+        if downloadQueuedTracks != derived.queuedDownloads { downloadQueuedTracks = derived.queuedDownloads }
+        if downloadFailedTracks != derived.failedDownloads { downloadFailedTracks = derived.failedDownloads }
+        if downloadLegacyHLSCount != derived.legacyHLSCount { downloadLegacyHLSCount = derived.legacyHLSCount }
+        if downloadHasRemovableOffline != derived.hasRemovableOffline { downloadHasRemovableOffline = derived.hasRemovableOffline }
+        if hasStreamableNotOfflineTracks != derived.hasStreamableNotOffline { hasStreamableNotOfflineTracks = derived.hasStreamableNotOffline }
     }
 
-    private func rebuildDerivedCaches(includeGroups: Bool) {
-        let derived = Self.buildDerivedCaches(from: tracks, feedbackMap: feedbackMap, includeGroups: false)
-        applyDerivedDownloadBuckets(derived)
-        rebuildSmartPlaylistCounts()
-        if includeGroups {
-            reloadLibrary(immediate: true)
+    private func scheduleDerivedBucketsRefresh() {
+        derivedBucketsTask?.cancel()
+        let tracksSnapshot = tracks
+        let feedbackSnapshot = feedbackMap
+        let topMonthSnapshot = cachedTopMonthIDs
+        let playedSnapshot = cachedPlayedTrackIDs
+
+        derivedBucketsTask = Task { [weak self] in
+            let computed = await Task.detached(priority: .utility) { () -> (DerivedLibraryCaches, [SmartPlaylistKind: Int]) in
+                let derived = Self.buildDerivedCaches(from: tracksSnapshot, feedbackMap: feedbackSnapshot, includeGroups: false)
+                let counts = Self.computeSmartPlaylistCounts(
+                    tracks: tracksSnapshot,
+                    likedCount: derived.liked.count,
+                    topMonthIDs: topMonthSnapshot,
+                    playedTrackIDs: playedSnapshot
+                )
+                return (derived, counts)
+            }.value
+            guard !Task.isCancelled, let self = self else { return }
+            self.applyDerivedDownloadBuckets(computed.0)
+            if self.smartPlaylistCounts != computed.1 {
+                self.smartPlaylistCounts = computed.1
+            }
         }
     }
 
@@ -403,6 +423,12 @@ final class AppContainer: ObservableObject {
                     playStats: playStats,
                     followedArtists: followed
                 )
+                let smartCounts = Self.computeSmartPlaylistCounts(
+                    tracks: fetchedTracks,
+                    likedCount: derived.liked.count,
+                    topMonthIDs: topIDs,
+                    playedTrackIDs: playedIDs
+                )
                 return LibrarySnapshot(
                     tracks: fetchedTracks,
                     playlists: fetchedPlaylists,
@@ -410,74 +436,99 @@ final class AppContainer: ObservableObject {
                     recentlyPlayed: fetchedRecent,
                     topMonthIDs: topIDs,
                     playedTrackIDs: playedIDs,
-                    derived: derived
+                    derived: derived,
+                    smartCounts: smartCounts
                 )
             }.value
             guard !Task.isCancelled, let self = self else { return }
-            self.tracks = snapshot.tracks
-            self.playlists = snapshot.playlists
-            self.feedbackMap = snapshot.feedbackMap
-            self.recentlyPlayed = snapshot.recentlyPlayed
-            self.cachedTopMonthIDs = snapshot.topMonthIDs
-            self.cachedPlayedTrackIDs = snapshot.playedTrackIDs
-            self.downloadedTracks = snapshot.derived.offline
-            self.offlineTracksCount = snapshot.derived.offline.count
-            self.pendingDownloadsCount = snapshot.derived.pending
-            self.likedTracks = snapshot.derived.liked
-            self.downloadActiveTracks = snapshot.derived.activeDownloads
-            self.downloadQueuedTracks = snapshot.derived.queuedDownloads
-            self.downloadFailedTracks = snapshot.derived.failedDownloads
-            self.downloadLegacyHLSCount = snapshot.derived.legacyHLSCount
-            self.downloadHasRemovableOffline = snapshot.derived.hasRemovableOffline
-            self.hasStreamableNotOfflineTracks = snapshot.derived.hasStreamableNotOffline
-            if let artists = snapshot.derived.artists {
+            if self.tracks != snapshot.tracks { self.tracks = snapshot.tracks }
+            if self.playlists != snapshot.playlists { self.playlists = snapshot.playlists }
+            if self.feedbackMap != snapshot.feedbackMap { self.feedbackMap = snapshot.feedbackMap }
+            if self.recentlyPlayed != snapshot.recentlyPlayed { self.recentlyPlayed = snapshot.recentlyPlayed }
+            if self.cachedTopMonthIDs != snapshot.topMonthIDs { self.cachedTopMonthIDs = snapshot.topMonthIDs }
+            if self.cachedPlayedTrackIDs != snapshot.playedTrackIDs { self.cachedPlayedTrackIDs = snapshot.playedTrackIDs }
+            self.applyDerivedDownloadBuckets(snapshot.derived)
+            if let artists = snapshot.derived.artists, self.groupedArtists != artists {
                 self.groupedArtists = artists
             }
             if let favorites = snapshot.derived.favoriteArtists {
-                self.favoriteArtists = favorites
+                if self.favoriteArtists != favorites {
+                    self.favoriteArtists = favorites
+                }
                 if !self.didPrefetchTopAvatars && !favorites.isEmpty && self.network.isConnected {
                     self.didPrefetchTopAvatars = true
                     ArtistAvatarResolver.shared.prefetchTopArtists(favorites)
                 }
             }
-            if let albums = snapshot.derived.albums {
+            if let albums = snapshot.derived.albums, self.groupedAlbums != albums {
                 self.groupedAlbums = albums
             }
-            self.rebuildSmartPlaylistCounts()
-            if !self.hasCachedStorageMetrics || self.storageMetricsOfflineKey != self.offlineTracksCount {
-                self.refreshStorageMetrics(force: false)
+            if self.smartPlaylistCounts != snapshot.smartCounts {
+                self.smartPlaylistCounts = snapshot.smartCounts
             }
         }
     }
 
     func updateSingleTrackInMemory(id: String) {
-        guard let updated = DatabaseManager.shared.fetchTrack(id: id) else { return }
-        if let idx = tracks.firstIndex(where: { $0.id == id }) {
-            tracks[idx] = updated
-        }
-        if let rIdx = recentlyPlayed.firstIndex(where: { $0.id == id }) {
-            recentlyPlayed[rIdx] = updated
-        }
-        rebuildDerivedCaches(includeGroups: false)
+        Task.detached(priority: .utility) { [weak self] in
+            guard let updated = DatabaseManager.shared.fetchTrack(id: id) else { return }
+            await MainActor.run { [weak self] in
+                guard let self = self else { return }
+                let previous = self.tracks.first(where: { $0.id == id })
+                let metadataChanged: Bool
+                if let prev = previous {
+                    metadataChanged = prev.title != updated.title
+                        || prev.artist != updated.artist
+                        || prev.album != updated.album
+                        || prev.genre != updated.genre
+                        || prev.canonicalArtist != updated.canonicalArtist
+                        || prev.cleanTitle != updated.cleanTitle
+                        || prev.artistKey != updated.artistKey
+                        || prev.featuredArtistKeys != updated.featuredArtistKeys
+                        || prev.isDiscovery != updated.isDiscovery
+                } else {
+                    metadataChanged = false
+                }
 
-        playlistDebounceTask?.cancel()
-        playlistDebounceTask = Task {
-            try? await Task.sleep(nanoseconds: 450_000_000)
-            guard !Task.isCancelled else { return }
-            let freshPlaylists = await Task.detached(priority: .utility) {
-                DatabaseManager.shared.fetchPlaylists()
-            }.value
-            await MainActor.run {
-                self.playlists = freshPlaylists
-            }
-        }
+                if let idx = self.tracks.firstIndex(where: { $0.id == id }) {
+                    if self.tracks[idx] != updated {
+                        self.tracks[idx] = updated
+                    }
+                }
+                if let rIdx = self.recentlyPlayed.firstIndex(where: { $0.id == id }) {
+                    if self.recentlyPlayed[rIdx] != updated {
+                        self.recentlyPlayed[rIdx] = updated
+                    }
+                }
 
-        groupingDebounceTask?.cancel()
-        groupingDebounceTask = Task {
-            try? await Task.sleep(nanoseconds: 700_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                self.rebuildDerivedCaches(includeGroups: true)
+                if metadataChanged {
+                    self.pendingGroupingNeedsFullReload = true
+                }
+                self.scheduleDerivedBucketsRefresh()
+
+                self.playlistDebounceTask?.cancel()
+                self.playlistDebounceTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    guard !Task.isCancelled else { return }
+                    let freshPlaylists = await Task.detached(priority: .utility) {
+                        DatabaseManager.shared.fetchPlaylists()
+                    }.value
+                    await MainActor.run { [weak self] in
+                        guard let self = self, self.playlists != freshPlaylists else { return }
+                        self.playlists = freshPlaylists
+                    }
+                }
+
+                self.groupingDebounceTask?.cancel()
+                self.groupingDebounceTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run { [weak self] in
+                        guard let self = self, self.pendingGroupingNeedsFullReload else { return }
+                        self.pendingGroupingNeedsFullReload = false
+                        self.reloadLibrary(immediate: true)
+                    }
+                }
             }
         }
     }
@@ -489,10 +540,11 @@ final class AppContainer: ObservableObject {
             let topIDs = DatabaseManager.shared.fetchTopTrackIDs(since: since, limit: 25)
             let playedIDs = DatabaseManager.shared.fetchPlayedTrackIDs()
             await MainActor.run { [weak self] in
-                self?.recentlyPlayed = recent
-                self?.cachedTopMonthIDs = topIDs
-                self?.cachedPlayedTrackIDs = playedIDs
-                self?.rebuildSmartPlaylistCounts()
+                guard let self = self else { return }
+                if self.recentlyPlayed != recent { self.recentlyPlayed = recent }
+                if self.cachedTopMonthIDs != topIDs { self.cachedTopMonthIDs = topIDs }
+                if self.cachedPlayedTrackIDs != playedIDs { self.cachedPlayedTrackIDs = playedIDs }
+                self.scheduleDerivedBucketsRefresh()
             }
         }
     }
@@ -522,16 +574,31 @@ final class AppContainer: ObservableObject {
         let current = feedback(for: trackID)
         let next: TrackFeedbackStatus = (current == .liked) ? .neutral : .liked
         feedbackMap[trackID] = next
-        if next == .liked, let idx = tracks.firstIndex(where: { $0.id == trackID }) {
-            tracks[idx].isDiscovery = false
-        }
-        likedTracks = tracks.filter { feedbackMap[$0.id] == .liked }
-        rebuildSmartPlaylistCounts()
-        showToast(next == .liked ? "Добавлено в избранное" : "Убрано из избранного")
 
-        let matchedTrack = tracks.first(where: { $0.id == trackID })
-            ?? recentlyPlayed.first(where: { $0.id == trackID })
-            ?? player.queueItems.first(where: { $0.track.id == trackID })?.track
+        var matchedTrack: Track?
+        if let idx = tracks.firstIndex(where: { $0.id == trackID }) {
+            if next == .liked {
+                tracks[idx].isDiscovery = false
+            }
+            matchedTrack = tracks[idx]
+        } else {
+            matchedTrack = recentlyPlayed.first(where: { $0.id == trackID })
+                ?? player.queueItems.first(where: { $0.track.id == trackID })?.track
+        }
+
+        if next == .liked {
+            if let track = matchedTrack {
+                if let existingIdx = likedTracks.firstIndex(where: { $0.id == trackID }) {
+                    likedTracks[existingIdx] = track
+                } else {
+                    likedTracks.insert(track, at: 0)
+                }
+            }
+        } else {
+            likedTracks.removeAll { $0.id == trackID }
+        }
+        smartPlaylistCounts[.liked] = likedTracks.count
+        showToast(next == .liked ? "Добавлено в избранное" : "Убрано из избранного")
 
         if next == .liked, let matchedTrack {
             player.notifyTrackLiked(matchedTrack)
@@ -562,7 +629,10 @@ final class AppContainer: ObservableObject {
         let current = feedback(for: trackID)
         let next: TrackFeedbackStatus = (current == .disliked) ? .neutral : .disliked
         feedbackMap[trackID] = next
-        likedTracks = tracks.filter { feedbackMap[$0.id] == .liked }
+        if current == .liked {
+            likedTracks.removeAll { $0.id == trackID }
+            smartPlaylistCounts[.liked] = likedTracks.count
+        }
         if next == .disliked {
             if let matchedTrack = tracks.first(where: { $0.id == trackID })
                 ?? player.queueItems.first(where: { $0.track.id == trackID })?.track {
@@ -612,28 +682,69 @@ final class AppContainer: ObservableObject {
     }
 
     func updateTrackMetadata(trackID: String, title: String, artist: String, album: String, genre: String) {
-        DatabaseManager.shared.updateTrackMetadata(
-            trackID: trackID,
-            title: title.trimmingCharacters(in: .whitespacesAndNewlines),
-            artist: artist.trimmingCharacters(in: .whitespacesAndNewlines),
-            album: album.trimmingCharacters(in: .whitespacesAndNewlines),
-            genre: genre.trimmingCharacters(in: .whitespacesAndNewlines)
-        )
-        updateSingleTrackInMemory(id: trackID)
-        rebuildDerivedCaches(includeGroups: true)
-        player.refreshTrackMetadata(trackID: trackID)
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAlbum = album.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedGenre = genre.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = ArtistResolver.resolve(title: trimmedTitle, uploader: trimmedArtist, publisherArtist: nil)
+
+        func applyOptimistic(_ track: inout Track) {
+            track.title = trimmedTitle
+            track.artist = trimmedArtist
+            track.album = trimmedAlbum
+            track.genre = trimmedGenre
+            track.canonicalArtist = resolved.canonicalArtist
+            track.cleanTitle = resolved.cleanTitle
+            track.artistKey = resolved.artistKey
+            track.featuredArtistKeys = resolved.featuredArtistKeys
+            track.versionTag = resolved.versionTag
+        }
+
+        if let idx = tracks.firstIndex(where: { $0.id == trackID }) {
+            applyOptimistic(&tracks[idx])
+        }
+        if let rIdx = recentlyPlayed.firstIndex(where: { $0.id == trackID }) {
+            applyOptimistic(&recentlyPlayed[rIdx])
+        }
+        if let lIdx = likedTracks.firstIndex(where: { $0.id == trackID }) {
+            applyOptimistic(&likedTracks[lIdx])
+        }
+        if let dIdx = downloadedTracks.firstIndex(where: { $0.id == trackID }) {
+            applyOptimistic(&downloadedTracks[dIdx])
+        }
         showToast("Свойства трека сохранены")
+
+        Task.detached(priority: .utility) { [weak self] in
+            DatabaseManager.shared.updateTrackMetadata(
+                trackID: trackID,
+                title: trimmedTitle,
+                artist: trimmedArtist,
+                album: trimmedAlbum,
+                genre: trimmedGenre
+            )
+            await MainActor.run { [weak self] in
+                guard let self = self else { return }
+                self.player.refreshTrackMetadata(trackID: trackID)
+                self.reloadLibrary(immediate: true)
+            }
+        }
     }
 
     func addTrack(_ track: Track, toPlaylist playlist: Playlist) {
         player.markTrackAddedToPlaylist(trackID: track.id)
+        if let pIdx = playlists.firstIndex(where: { $0.id == playlist.id }) {
+            playlists[pIdx].trackCount += 1
+            if track.isAvailableOffline {
+                playlists[pIdx].offlineCount += 1
+            }
+        }
         showToast("Добавлено в «\(playlist.title)»")
-        Task.detached(priority: .utility) { [weak self] in
+        dbWriteQueue.async { [weak self] in
             var nonDiscoveryTrack = track
             nonDiscoveryTrack.isDiscovery = false
             DatabaseManager.shared.upsertTrack(nonDiscoveryTrack)
             DatabaseManager.shared.addTrackToPlaylist(playlistID: playlist.id, trackID: track.id)
-            await MainActor.run { [weak self] in
+            Task { @MainActor [weak self] in
                 self?.reloadLibrary()
             }
         }
@@ -816,9 +927,21 @@ final class AppContainer: ObservableObject {
     }
 
     func removeTrack(_ track: Track, fromPlaylist playlist: Playlist) {
-        DatabaseManager.shared.removeTrackFromPlaylist(playlistID: playlist.id, trackID: track.id)
-        reloadLibrary()
+        if let idx = playlists.firstIndex(where: { $0.id == playlist.id }) {
+            playlists[idx].trackCount = max(0, playlists[idx].trackCount - 1)
+            if track.isAvailableOffline {
+                playlists[idx].offlineCount = max(0, playlists[idx].offlineCount - 1)
+            }
+        }
         showToast("Убрано из «\(playlist.title)»")
+        let playlistID = playlist.id
+        let trackID = track.id
+        Task.detached(priority: .utility) { [weak self] in
+            DatabaseManager.shared.removeTrackFromPlaylist(playlistID: playlistID, trackID: trackID)
+            await MainActor.run { [weak self] in
+                self?.reloadLibrary()
+            }
+        }
     }
 
     func removeMissingTrack(_ missing: PlaylistMissingTrack) {
@@ -984,6 +1107,7 @@ final class AppContainer: ObservableObject {
            now.timeIntervalSince(storageMetricsLastRefresh) < 12.0 {
             return
         }
+        let removableTracksSnapshot = downloadedTracks.filter { $0.isAvailableOffline && $0.sourceID != "local" }
         storageMetricsTask?.cancel()
         storageMetricsTask = Task { [weak self] in
             let metrics = await Task.detached(priority: .utility) { () -> (Int64, Int64, Int64, Int64) in
@@ -991,8 +1115,7 @@ final class AppContainer: ObservableObject {
                 let hlsMusic = DatabaseManager.shared.totalHLSBytes()
                 let art = StorageManager.shared.totalArtworkBytes()
                 let free = StorageManager.shared.availableDeviceBytes()
-                let streamBytes = DatabaseManager.shared.fetchAllTracks()
-                    .filter { $0.isAvailableOffline && $0.sourceID != "local" }
+                let streamBytes = removableTracksSnapshot
                     .reduce(Int64(0)) { $0 + DownloadManager.diskBytesForTrack($1) }
                 return (dirMusic + hlsMusic, art, free, streamBytes)
             }.value
@@ -1011,11 +1134,16 @@ final class AppContainer: ObservableObject {
         smartPlaylistCounts[smartKind] ?? 0
     }
 
-    private func rebuildSmartPlaylistCounts() {
+    nonisolated private static func computeSmartPlaylistCounts(
+        tracks: [Track],
+        likedCount: Int,
+        topMonthIDs: [String],
+        playedTrackIDs: Set<String>
+    ) -> [SmartPlaylistKind: Int] {
         var topMonthCount = 0
-        if !cachedTopMonthIDs.isEmpty {
+        if !topMonthIDs.isEmpty {
             let trackIDSet = Set(tracks.map(\.id))
-            for id in cachedTopMonthIDs where trackIDSet.contains(id) {
+            for id in topMonthIDs where trackIDSet.contains(id) {
                 topMonthCount += 1
             }
         }
@@ -1025,7 +1153,7 @@ final class AppContainer: ObservableObject {
         var youtubeCount = 0
         var localCount = 0
         for track in tracks {
-            if !cachedPlayedTrackIDs.contains(track.id) { neverPlayedCount += 1 }
+            if !playedTrackIDs.contains(track.id) { neverPlayedCount += 1 }
             switch track.sourceID {
             case "soundcloud": soundCloudCount += 1
             case "youtube": youtubeCount += 1
@@ -1034,11 +1162,11 @@ final class AppContainer: ObservableObject {
             }
         }
 
-        smartPlaylistCounts = [
+        return [
             .topMonth: topMonthCount,
             .neverPlayed: neverPlayedCount,
             .recentlyAdded: min(tracks.count, 40),
-            .liked: likedTracks.count,
+            .liked: likedCount,
             .soundCloud: soundCloudCount,
             .youtubeMusic: youtubeCount,
             .localFiles: localCount
@@ -1066,16 +1194,25 @@ final class AppContainer: ObservableObject {
     }
 
     func saveRemoteTrack(_ remote: RemoteTrack, playImmediately: Bool = false, download: Bool = false) -> Track {
-        ArtistAvatarResolver.shared.registerOfficialProfiles(from: [remote])
-        let stored = DatabaseManager.shared.upsertTrack(remote.toTrack())
-        reloadLibrary()
+        let existing = tracks.first { $0.sourceID == remote.sourceID && $0.remoteID == remote.remoteID }
+        let candidate = existing ?? remote.toTrack()
+
         if playImmediately {
-            player.playQueue([stored], startIndex: 0)
+            player.playQueue([candidate], startIndex: 0)
         }
-        if download {
-            downloads.enqueue([stored])
+
+        dbWriteQueue.async { [weak self] in
+            ArtistAvatarResolver.shared.registerOfficialProfiles(from: [remote])
+            let stored = DatabaseManager.shared.upsertTrack(candidate)
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.reloadLibrary()
+                if download {
+                    self.downloads.enqueue([stored])
+                }
+            }
         }
-        return stored
+        return candidate
     }
 
     func importLocalFiles(_ urls: [URL], intoPlaylistID playlistID: String? = nil) async {
@@ -1091,21 +1228,58 @@ final class AppContainer: ObservableObject {
 
     @discardableResult
     func createPlaylist(title: String) -> Playlist {
-        let pl = DatabaseManager.shared.createPlaylist(title: title)
-        reloadLibrary()
-        return pl
+        let playlist = Playlist(
+            id: UUID().uuidString,
+            title: title.isEmpty ? "Новый плейлист" : title,
+            sourceURL: nil,
+            artworkPath: nil,
+            createdAt: Date().timeIntervalSince1970
+        )
+        playlists.insert(playlist, at: 0)
+        dbWriteQueue.async { [weak self] in
+            DatabaseManager.shared.insertPlaylist(playlist)
+            Task { @MainActor [weak self] in
+                self?.reloadLibrary()
+            }
+        }
+        return playlist
     }
 
     func deletePlaylist(_ playlist: Playlist) {
-        DatabaseManager.shared.deletePlaylist(id: playlist.id)
-        reloadLibrary()
+        playlists.removeAll { $0.id == playlist.id }
+        let playlistID = playlist.id
+        Task.detached(priority: .utility) { [weak self] in
+            DatabaseManager.shared.deletePlaylist(id: playlistID)
+            await MainActor.run { [weak self] in
+                self?.reloadLibrary()
+            }
+        }
     }
 
     func deleteTrack(_ track: Track) {
         downloads.cancelDownload(trackID: track.id)
         player.removeTrack(id: track.id)
-        DatabaseManager.shared.deleteTrack(id: track.id)
-        reloadLibrary()
+
+        let tid = track.id
+        tracks.removeAll { $0.id == tid }
+        recentlyPlayed.removeAll { $0.id == tid }
+        likedTracks.removeAll { $0.id == tid }
+        downloadedTracks.removeAll { $0.id == tid }
+        downloadActiveTracks.removeAll { $0.id == tid }
+        downloadQueuedTracks.removeAll { $0.id == tid }
+        downloadFailedTracks.removeAll { $0.id == tid }
+        cachedTopMonthIDs.removeAll { $0 == tid }
+        cachedPlayedTrackIDs.remove(tid)
+        feedbackMap.removeValue(forKey: tid)
+        scheduleDerivedBucketsRefresh()
+
+        Task.detached(priority: .utility) { [weak self] in
+            StorageManager.shared.deleteAllMedia(for: track)
+            DatabaseManager.shared.deleteTrack(id: tid)
+            await MainActor.run { [weak self] in
+                self?.reloadLibrary()
+            }
+        }
     }
 }
 

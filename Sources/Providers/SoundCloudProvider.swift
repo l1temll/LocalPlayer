@@ -21,7 +21,11 @@ struct SoundCloudUserProfile: Sendable {
 actor SoundCloudClientIDStore {
     private var cachedID: String?
     private var rejectedOverrideID: String?
+    private var inFlightScrapeTask: Task<String, Error>?
     private let defaultsKey = "lp_soundcloud_client_id"
+
+    private static let scriptRegex = try? NSRegularExpression(pattern: #"https://a-v2\.sndcdn\.com/assets/[A-Za-z0-9\-_.]+\.js"#)
+    private static let cidRegex = try? NSRegularExpression(pattern: #"client_id\s*[:=]\s*["']([a-zA-Z0-9]{32})["']"#)
 
     init() {
         self.cachedID = UserDefaults.standard.string(forKey: defaultsKey)
@@ -37,10 +41,23 @@ actor SoundCloudClientIDStore {
         if !forceRefresh, let cached = cachedID, !cached.isEmpty {
             return cached
         }
-        let fresh = try await scrapeClientID()
-        cachedID = fresh
-        UserDefaults.standard.set(fresh, forKey: defaultsKey)
-        return fresh
+        if let existingTask = inFlightScrapeTask {
+            return try await existingTask.value
+        }
+        let task = Task<String, Error> {
+            try await self.scrapeClientID()
+        }
+        inFlightScrapeTask = task
+        do {
+            let fresh = try await task.value
+            inFlightScrapeTask = nil
+            cachedID = fresh
+            UserDefaults.standard.set(fresh, forKey: defaultsKey)
+            return fresh
+        } catch {
+            inFlightScrapeTask = nil
+            throw error
+        }
     }
 
     func set(_ newID: String) {
@@ -69,8 +86,7 @@ actor SoundCloudClientIDStore {
         let (htmlData, _) = try await URLSession.shared.data(for: req)
         let html = String(decoding: htmlData, as: UTF8.self)
 
-        let scriptPattern = #"https://a-v2\.sndcdn\.com/assets/[A-Za-z0-9\-_.]+\.js"#
-        guard let scriptRegex = try? NSRegularExpression(pattern: scriptPattern) else {
+        guard let scriptRegex = Self.scriptRegex else {
             throw ProviderError.clientIDUnavailable
         }
         let matches = scriptRegex.matches(in: html, range: NSRange(html.startIndex..., in: html))
@@ -79,8 +95,7 @@ actor SoundCloudClientIDStore {
             return URL(string: String(html[range]))
         }
 
-        let cidPattern = #"client_id\s*[:=]\s*["']([a-zA-Z0-9]{32})["']"#
-        let cidRegex = try? NSRegularExpression(pattern: cidPattern)
+        let cidRegex = Self.cidRegex
 
         for jsURL in scriptURLs.reversed() {
             var jsReq = URLRequest(url: jsURL)
@@ -104,6 +119,7 @@ final class SoundCloudProvider: RemoteMediaProvider {
     private let clientIDStore = SoundCloudClientIDStore()
     private let baseAPI = "https://api-v2.soundcloud.com"
     private let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+    private static let hlsBandwidthRegex = try? NSRegularExpression(pattern: #"BANDWIDTH=(\d+)"#, options: [.caseInsensitive])
 
     func overrideClientID(_ id: String) async {
         await clientIDStore.set(id)
@@ -214,7 +230,15 @@ final class SoundCloudProvider: RemoteMediaProvider {
             return (tracks, nextHref)
         }()
 
-        async let artistTracksTask: [RemoteTrack] = fetchMatchingArtistTracks(query: query)
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let looksLikeArtistQuery = trimmedQuery.count >= 2
+            && !trimmedQuery.contains(" - ")
+            && !trimmedQuery.contains(" — ")
+            && trimmedQuery.split(whereSeparator: { $0.isWhitespace }).count <= 3
+
+        async let artistTracksTask: [RemoteTrack] = looksLikeArtistQuery
+            ? fetchMatchingArtistTracks(query: query)
+            : []
 
         let searchResult = try await trackSearchTask
         let artistTracks = await artistTracksTask
@@ -538,14 +562,13 @@ final class SoundCloudProvider: RemoteMediaProvider {
             let kbps = inferredBitrateKbps(t)
             var s = 0
 
-            switch preferredQuality {
-            case .maximum, .high:
-                // Strict priority:
-                // 1) aac_256k  2) aac_160k  3) mp3_0_0 (128k progressive/hls)  4) aac_96k (strictly last fallback)
-                let isAAC256 = isAAC && (preset.contains("256") || kbps >= 256 || quality == "hq")
-                let isAAC160 = isAAC && !isAAC256 && (preset.contains("160") || kbps >= 140)
-                let isAAC96 = isAAC && !isAAC256 && !isAAC160 && (preset.contains("96") || quality == "lq" || kbps <= 104)
+            let isAAC256 = isAAC && (preset.contains("256") || kbps >= 256 || quality == "hq")
+            let isAAC160 = isAAC && !isAAC256 && (preset.contains("160") || kbps >= 140)
+            let isAAC96 = isAAC && !isAAC256 && !isAAC160 && (preset.contains("96") || quality == "lq" || kbps <= 104)
 
+            switch preferredQuality {
+            case .maximum:
+                // Priority: aac_256k -> aac_160k -> mp3_128k -> aac_96k
                 if isAAC256 {
                     s = 10_000
                 } else if isAAC160 {
@@ -563,6 +586,28 @@ final class SoundCloudProvider: RemoteMediaProvider {
                 }
                 if proto == "progressive" { s += 200 }
                 s += kbps
+
+            case .high:
+                // Priority: aac_160k / mp3_128k (up to 192k) -> aac_256k -> aac_96k
+                if isAAC160 {
+                    s = 10_000
+                } else if isMP3 && quality != "lq" && kbps >= 112 && kbps <= 192 {
+                    s = 9_000
+                } else if isMP3 && kbps <= 192 {
+                    s = 7_500
+                } else if isAAC256 {
+                    s = 6_000
+                } else if isABR {
+                    s = 4_000
+                } else if isMP3 {
+                    s = 3_000
+                } else if isAAC96 {
+                    s = 1_000
+                } else {
+                    s = 2_000
+                }
+                if proto == "progressive" { s += 200 }
+                s += min(kbps, 192)
 
             case .standard:
                 if quality == "lq" || kbps <= 128 { s += 500 }
@@ -631,7 +676,12 @@ final class SoundCloudProvider: RemoteMediaProvider {
                     let fmtLabel = (mime.contains("mp4") || mime.contains("aac")) ? "M4A" : "MP3"
                     return PlaybackAsset(kind: .remoteDirect(url: finalURL, headers: headers, format: fmtLabel), bitrateKbps: kbps)
                 } else {
-                    guard let resolvedHLS = await resolvePlayableHLSPlaylist(url: finalURL, headers: headers, depth: 0) else {
+                    guard let resolvedHLS = await resolvePlayableHLSPlaylist(
+                        url: finalURL,
+                        headers: headers,
+                        preferredQuality: preferredQuality,
+                        depth: 0
+                    ) else {
                         lastError = ProviderError.streamUnavailable("HLS-поток SoundCloud не поддерживается iOS")
                         continue
                     }
@@ -673,14 +723,11 @@ final class SoundCloudProvider: RemoteMediaProvider {
     }
 
     /// Verifies an HLS playlist before handing it to AVPlayer, rejecting DRM/unsupported key schemes,
-    /// selecting the highest-BANDWIDTH variant in master playlists, and probing the first media segment.
-    private func isHLSPlaylistPlayable(url: URL, headers: [String: String], depth: Int) async -> Bool {
-        await resolvePlayableHLSPlaylist(url: url, headers: headers, depth: depth) != nil
-    }
-
+    /// selecting the BANDWIDTH variant matching `preferredQuality` in master playlists, and probing the first media segment.
     private func resolvePlayableHLSPlaylist(
         url: URL,
         headers: [String: String],
+        preferredQuality: AudioQualityTier,
         depth: Int
     ) async -> (url: URL, bandwidthKbps: Int?)? {
         guard depth <= 2 else { return nil }
@@ -738,9 +785,47 @@ final class SoundCloudProvider: RemoteMediaProvider {
         }
 
         if !masterVariants.isEmpty {
-            let sortedVariants = masterVariants.sorted { $0.bandwidth > $1.bandwidth }
+            let sortedVariants: [(bandwidth: Int, url: URL)]
+            switch preferredQuality {
+            case .maximum:
+                sortedVariants = masterVariants.sorted { $0.bandwidth > $1.bandwidth }
+            case .high:
+                let limit = preferredQuality.targetHLSBitrateBps // 192_000
+                sortedVariants = masterVariants.sorted { lhs, rhs in
+                    let lhsKnown = lhs.bandwidth > 0
+                    let rhsKnown = rhs.bandwidth > 0
+                    if lhsKnown != rhsKnown { return lhsKnown }
+                    let lhsInLimit = lhsKnown && lhs.bandwidth <= limit
+                    let rhsInLimit = rhsKnown && rhs.bandwidth <= limit
+                    if lhsInLimit != rhsInLimit {
+                        return lhsInLimit
+                    }
+                    if lhsInLimit {
+                        return lhs.bandwidth > rhs.bandwidth
+                    }
+                    return lhs.bandwidth < rhs.bandwidth
+                }
+            case .standard:
+                let target = preferredQuality.targetHLSBitrateBps // 96_000
+                sortedVariants = masterVariants.sorted { lhs, rhs in
+                    let lhsKnown = lhs.bandwidth > 0
+                    let rhsKnown = rhs.bandwidth > 0
+                    if lhsKnown != rhsKnown { return lhsKnown }
+                    let lhsDist = abs(lhs.bandwidth - target)
+                    let rhsDist = abs(rhs.bandwidth - target)
+                    if lhsDist != rhsDist {
+                        return lhsDist < rhsDist
+                    }
+                    return lhs.bandwidth < rhs.bandwidth
+                }
+            }
             for variant in sortedVariants {
-                if let resolved = await resolvePlayableHLSPlaylist(url: variant.url, headers: headers, depth: depth + 1) {
+                if let resolved = await resolvePlayableHLSPlaylist(
+                    url: variant.url,
+                    headers: headers,
+                    preferredQuality: preferredQuality,
+                    depth: depth + 1
+                ) {
                     let bwKbps = resolved.bandwidthKbps ?? (variant.bandwidth >= 32_000 ? variant.bandwidth / 1000 : nil)
                     return (resolved.url, bwKbps)
                 }
@@ -754,7 +839,7 @@ final class SoundCloudProvider: RemoteMediaProvider {
     }
 
     private func parseHLSBandwidth(from streamInfLine: String) -> Int {
-        guard let rx = try? NSRegularExpression(pattern: #"BANDWIDTH=(\d+)"#, options: [.caseInsensitive]),
+        guard let rx = Self.hlsBandwidthRegex,
               let match = rx.firstMatch(in: streamInfLine, range: NSRange(streamInfLine.startIndex..., in: streamInfLine)),
               let range = Range(match.range(at: 1), in: streamInfLine),
               let bw = Int(streamInfLine[range]) else {

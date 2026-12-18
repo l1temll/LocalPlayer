@@ -289,17 +289,17 @@ struct Track: Identifiable, Hashable, Codable, Sendable {
     }
 
     var displayArtist: String {
-        if let c = canonicalArtist?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+        if let c = canonicalArtist, !c.isEmpty {
             return c
         }
-        return ArtistResolver.resolve(title: title, uploader: artist, publisherArtist: nil).canonicalArtist
+        return artist
     }
 
     var displayTitle: String {
-        if let c = cleanTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+        if let c = cleanTitle, !c.isEmpty {
             return c
         }
-        return ArtistResolver.resolve(title: title, uploader: artist, publisherArtist: nil).cleanTitle
+        return title
     }
 
     var effectiveArtistKey: String {
@@ -453,14 +453,19 @@ struct RemoteTrack: Identifiable, Hashable, Sendable {
     var id: String { "\(sourceID):\(remoteID)" }
 
     func toTrack(isDiscovery: Bool = false) -> Track {
-        let resolved = ArtistResolver.resolve(title: title, uploader: artist, publisherArtist: publisherArtist)
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = ArtistResolver.resolve(title: trimmedTitle, uploader: trimmedArtist, publisherArtist: publisherArtist)
+        let cleanCanonical = resolved.canonicalArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitleValue = resolved.cleanTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtistKey = resolved.artistKey.trimmingCharacters(in: .whitespacesAndNewlines)
         return Track(
             id: UUID().uuidString,
-            title: title.isEmpty ? "Без названия" : title,
-            artist: artist.isEmpty ? "Неизвестный исполнитель" : artist,
-            album: album,
+            title: trimmedTitle.isEmpty ? "Без названия" : trimmedTitle,
+            artist: trimmedArtist.isEmpty ? "Неизвестный исполнитель" : trimmedArtist,
+            album: album.trimmingCharacters(in: .whitespacesAndNewlines),
             duration: duration,
-            genre: genre,
+            genre: genre.trimmingCharacters(in: .whitespacesAndNewlines),
             tags: tags,
             sourceID: sourceID,
             remoteID: remoteID,
@@ -477,9 +482,9 @@ struct RemoteTrack: Identifiable, Hashable, Sendable {
             downloadError: nil,
             dateAdded: Date().timeIntervalSince1970,
             isDiscovery: isDiscovery,
-            canonicalArtist: resolved.canonicalArtist,
-            cleanTitle: resolved.cleanTitle,
-            artistKey: resolved.artistKey,
+            canonicalArtist: cleanCanonical.isEmpty ? nil : cleanCanonical,
+            cleanTitle: cleanTitleValue.isEmpty ? nil : cleanTitleValue,
+            artistKey: cleanArtistKey.isEmpty ? nil : cleanArtistKey,
             featuredArtistKeys: resolved.featuredArtistKeys,
             versionTag: resolved.versionTag
         )

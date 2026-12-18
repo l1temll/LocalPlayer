@@ -203,7 +203,10 @@ final class AudioEffectsEngine: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self = self, self.isPlaying, let url = self.activeFileURL else { return }
+                guard let self = self,
+                      self.isPlaying,
+                      AudioPlayerManager.shared.isPlaying,
+                      let url = self.activeFileURL else { return }
                 let resumeAt = self.currentTime()
                 try? self.loadAndPlay(url: url, startTime: resumeAt, autoPlay: true)
             }
@@ -244,6 +247,9 @@ final class AudioEffectsEngine: ObservableObject {
         activeTotalFrames = file.length
         duration = Double(activeTotalFrames) / activeSampleRate
 
+        if engine.isRunning {
+            engine.pause()
+        }
         engine.disconnectNodeOutput(nodeA)
         engine.disconnectNodeOutput(nodeB)
         engine.connect(nodeA, to: subMixer, format: file.processingFormat)
@@ -273,18 +279,85 @@ final class AudioEffectsEngine: ObservableObject {
         fadeTask?.cancel()
 
         let file = try AVAudioFile(forReading: url)
+        let newFormat = file.processingFormat
         let outgoing = activeNode
         let incoming = inactiveNode
+        let activeFormat = activeFile?.processingFormat ?? outgoing.outputFormat(forBus: 0)
+        let incomingBusFormat = incoming.outputFormat(forBus: 0)
 
-        engine.disconnectNodeOutput(incoming)
-        engine.connect(incoming, to: subMixer, format: file.processingFormat)
+        let formatsMatch = abs(newFormat.sampleRate - activeFormat.sampleRate) < 1.0
+            && newFormat.channelCount == activeFormat.channelCount
+            && abs(newFormat.sampleRate - incomingBusFormat.sampleRate) < 1.0
+            && newFormat.channelCount == incomingBusFormat.channelCount
+
+        guard formatsMatch else {
+            // Reconfiguring bus formats on a live running AVAudioEngine graph can crash;
+            // perform a smooth fade-out, pause/reconfigure graph safely, then fade in.
+            let halfDuration = min(max(fadeDuration * 0.4, 0.15), 0.6)
+            let outSteps = max(Int(halfDuration * 20), 4)
+            let outStepNs = UInt64((halfDuration / Double(outSteps)) * 1_000_000_000)
+            let outStartVol = outgoing.volume
+
+            activeScheduleToken = UUID()
+            secondaryFile = activeFile
+            activeFile = file
+            activeFileURL = url
+            activeSampleRate = max(newFormat.sampleRate, 1)
+            activeTotalFrames = file.length
+            duration = Double(activeTotalFrames) / activeSampleRate
+            isPlaying = true
+
+            crossfadeTask = Task { @MainActor [weak self] in
+                for step in 1...outSteps {
+                    try? await Task.sleep(nanoseconds: outStepNs)
+                    if Task.isCancelled { return }
+                    let t = Float(step) / Float(outSteps)
+                    outgoing.volume = outStartVol * (1.0 - t)
+                }
+                guard let self = self, !Task.isCancelled else { return }
+
+                self.stopBothNodes()
+                if self.engine.isRunning {
+                    self.engine.pause()
+                }
+                self.engine.disconnectNodeOutput(self.nodeA)
+                self.engine.disconnectNodeOutput(self.nodeB)
+                self.engine.connect(self.nodeA, to: self.subMixer, format: newFormat)
+                self.engine.connect(self.nodeB, to: self.subMixer, format: newFormat)
+                do {
+                    try self.ensureEngineRunning()
+                } catch {
+                    self.secondaryFile = nil
+                    self.isPlaying = false
+                    return
+                }
+
+                self.usingNodeA = true
+                self.secondaryFile = nil
+                self.scheduleSegment(on: self.activeNode, file: file, startTime: 0)
+                self.activeNode.volume = 0.0
+                self.activeNode.play()
+
+                for step in 1...outSteps {
+                    try? await Task.sleep(nanoseconds: outStepNs)
+                    if Task.isCancelled { return }
+                    let t = Float(step) / Float(outSteps)
+                    self.activeNode.volume = t * t * (3 - 2 * t)
+                }
+                if !Task.isCancelled {
+                    self.activeNode.volume = 1.0
+                }
+            }
+            return
+        }
+
         try ensureEngineRunning()
 
         usingNodeA.toggle()
         secondaryFile = activeFile
         activeFile = file
         activeFileURL = url
-        activeSampleRate = max(file.processingFormat.sampleRate, 1)
+        activeSampleRate = max(newFormat.sampleRate, 1)
         activeTotalFrames = file.length
         duration = Double(activeTotalFrames) / activeSampleRate
 

@@ -37,6 +37,20 @@ final class ProviderRegistry: Sendable {
     private static let spotifyClientSecretAccount = "spotify_client_secret"
     private static let spotifySpDcAccount = "spotify_sp_dc"
 
+    private static let scCleanRegexes: [NSRegularExpression] = [
+        #"\((?:official|audio|video|music\s*video|lyric\s*video|explicit|remaster[^)]*|feat\.?[^)]*|ft\.?[^)]*)\)"#,
+        #"\[(?:official|audio|video|explicit|lyrics|feat\.?[^\]]*|ft\.?[^\]]*)\]"#,
+        #"\s*-\s*Topic$"#,
+        #"\s*VEVO$"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    private static let ytCleanRegexes: [NSRegularExpression] = [
+        #"\((?:official|audio|video|music\s*video|lyric\s*video|explicit|remaster[^)]*|feat\.?[^)]*|ft\.?[^)]*|prod\.?[^)]*)\)"#,
+        #"\[(?:official|audio|video|explicit|lyrics|feat\.?[^\]]*|ft\.?[^\]]*|prod\.?[^\]]*)\]"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    private static let whitespaceCollapseRegex = try? NSRegularExpression(pattern: #"\s+"#, options: [])
+
     var remoteConfig: RemoteExtractorConfig {
         configLock.withLock { $0 }
     }
@@ -219,19 +233,13 @@ final class ProviderRegistry: Sendable {
     func resolveSoundCloudFallbackAsset(for track: Track, preferredQuality: AudioQualityTier) async -> PlaybackAsset? {
         func clean(_ raw: String) -> String {
             var s = raw
-            let patterns = [
-                #"\((?:official|audio|video|music\s*video|lyric\s*video|explicit|remaster[^)]*|feat\.?[^)]*|ft\.?[^)]*)\)"#,
-                #"\[(?:official|audio|video|explicit|lyrics|feat\.?[^\]]*|ft\.?[^\]]*)\]"#,
-                #"\s*-\s*Topic$"#,
-                #"\s*VEVO$"#
-            ]
-            for p in patterns {
-                if let rx = try? NSRegularExpression(pattern: p, options: [.caseInsensitive]) {
-                    s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
-                }
+            for rx in Self.scCleanRegexes {
+                s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
             }
-            return s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let ws = Self.whitespaceCollapseRegex {
+                s = ws.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: " ")
+            }
+            return s.trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         func norm(_ raw: String) -> String {
@@ -350,17 +358,13 @@ final class ProviderRegistry: Sendable {
     private func resolveYouTubeFallbackAsset(for track: Track, preferredQuality: AudioQualityTier) async -> PlaybackAsset? {
         func clean(_ raw: String) -> String {
             var s = raw
-            let patterns = [
-                #"\((?:official|audio|video|music\s*video|lyric\s*video|explicit|remaster[^)]*|feat\.?[^)]*|ft\.?[^)]*|prod\.?[^)]*)\)"#,
-                #"\[(?:official|audio|video|explicit|lyrics|feat\.?[^\]]*|ft\.?[^\]]*|prod\.?[^\]]*)\]"#
-            ]
-            for p in patterns {
-                if let rx = try? NSRegularExpression(pattern: p, options: [.caseInsensitive]) {
-                    s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
-                }
+            for rx in Self.ytCleanRegexes {
+                s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
             }
-            return s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let ws = Self.whitespaceCollapseRegex {
+                s = ws.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: " ")
+            }
+            return s.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         func norm(_ raw: String) -> String {
             raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)

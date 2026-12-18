@@ -10,6 +10,8 @@ final class DatabaseManager: @unchecked Sendable {
 
     private var db: OpaquePointer?
     private let queue = DispatchQueue(label: "dev.localplayer.sqlite", qos: .userInitiated)
+    private let featuredKeysEncoder = JSONEncoder()
+    private let featuredKeysDecoder = JSONDecoder()
 
     private init() {
         queue.sync {
@@ -323,7 +325,7 @@ final class DatabaseManager: @unchecked Sendable {
 
     private func encodeFeaturedKeys(_ keys: [String]) -> String? {
         guard !keys.isEmpty,
-              let data = try? JSONEncoder().encode(keys),
+              let data = try? featuredKeysEncoder.encode(keys),
               let str = String(data: data, encoding: .utf8) else {
             return nil
         }
@@ -336,17 +338,22 @@ final class DatabaseManager: @unchecked Sendable {
         }
         if raw.hasPrefix("["),
            let data = raw.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([String].self, from: data) {
+           let decoded = try? featuredKeysDecoder.decode([String].self, from: data) {
             return decoded.filter { !$0.isEmpty }
         }
         return raw.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
     }
 
     private func readTrack(_ stmt: OpaquePointer?) -> Track {
-        Track(
+        let rawTitle = (colText(stmt, 1) ?? "Без названия").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawArtist = (colText(stmt, 2) ?? "Неизвестный исполнитель").trimmingCharacters(in: .whitespacesAndNewlines)
+        let canonical = colText(stmt, 22)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = colText(stmt, 23)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let artistKey = colText(stmt, 24)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Track(
             id: colText(stmt, 0) ?? UUID().uuidString,
-            title: colText(stmt, 1) ?? "Без названия",
-            artist: colText(stmt, 2) ?? "Неизвестный исполнитель",
+            title: rawTitle.isEmpty ? "Без названия" : rawTitle,
+            artist: rawArtist.isEmpty ? "Неизвестный исполнитель" : rawArtist,
             album: colText(stmt, 3) ?? "",
             duration: sqlite3_column_double(stmt, 4),
             genre: colText(stmt, 5) ?? "",
@@ -366,9 +373,9 @@ final class DatabaseManager: @unchecked Sendable {
             downloadError: colText(stmt, 19),
             dateAdded: sqlite3_column_double(stmt, 20),
             isDiscovery: sqlite3_column_int(stmt, 21) == 1,
-            canonicalArtist: colText(stmt, 22),
-            cleanTitle: colText(stmt, 23),
-            artistKey: colText(stmt, 24),
+            canonicalArtist: canonical?.isEmpty == false ? canonical : nil,
+            cleanTitle: cleanTitle?.isEmpty == false ? cleanTitle : nil,
+            artistKey: artistKey?.isEmpty == false ? artistKey : nil,
             featuredArtistKeys: decodeFeaturedKeys(colText(stmt, 25)),
             versionTag: colText(stmt, 26)
         )
@@ -392,16 +399,16 @@ final class DatabaseManager: @unchecked Sendable {
     }
 
     private func ensureResolvedMetadata(_ track: Track) -> (canonical: String, cleanTitle: String, artistKey: String, featuredNames: [String], featuredKeys: [String], versionTag: String?) {
-        if let key = track.artistKey, !key.isEmpty,
-           let canonical = track.canonicalArtist, !canonical.isEmpty,
-           let clean = track.cleanTitle, !clean.isEmpty {
+        if let key = track.artistKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty,
+           let canonical = track.canonicalArtist?.trimmingCharacters(in: .whitespacesAndNewlines), !canonical.isEmpty,
+           let clean = track.cleanTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
             return (canonical, clean, key, [], track.featuredArtistKeys, track.versionTag)
         }
         let resolved = ArtistResolver.resolve(track: track)
         return (
-            resolved.canonicalArtist,
-            resolved.cleanTitle,
-            resolved.artistKey,
+            resolved.canonicalArtist.trimmingCharacters(in: .whitespacesAndNewlines),
+            resolved.cleanTitle.trimmingCharacters(in: .whitespacesAndNewlines),
+            resolved.artistKey.trimmingCharacters(in: .whitespacesAndNewlines),
             resolved.featuredArtists,
             resolved.featuredArtistKeys,
             resolved.versionTag
@@ -434,6 +441,11 @@ final class DatabaseManager: @unchecked Sendable {
         }
         seedArtistDisplayNamesUnsafe(seedPairs)
 
+        let trimmedTitle = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedArtist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeTitle = trimmedTitle.isEmpty ? "Без названия" : trimmedTitle
+        let safeArtist = trimmedArtist.isEmpty ? "Неизвестный исполнитель" : trimmedArtist
+
         if let existing = fetchTrackBySourceUnsafe(sourceID: track.sourceID, remoteID: track.remoteID) {
             let updateSQL = """
             UPDATE tracks
@@ -452,9 +464,10 @@ final class DatabaseManager: @unchecked Sendable {
             WHERE id = ?;
             """
             var stmt: OpaquePointer?
+            var didUpdate = false
             if sqlite3_prepare_v2(db, updateSQL, -1, &stmt, nil) == SQLITE_OK {
-                bindText(stmt, 1, track.title)
-                bindText(stmt, 2, track.artist)
+                bindText(stmt, 1, safeTitle)
+                bindText(stmt, 2, safeArtist)
                 bindText(stmt, 3, track.album)
                 bindText(stmt, 4, track.album)
                 sqlite3_bind_double(stmt, 5, track.duration)
@@ -472,10 +485,26 @@ final class DatabaseManager: @unchecked Sendable {
                 bindText(stmt, 17, featuredJSON)
                 bindText(stmt, 18, meta.versionTag)
                 bindText(stmt, 19, existing.id)
-                stepWriteUnsafe(stmt, context: "upsertTrack.update")
+                didUpdate = stepWriteUnsafe(stmt, context: "upsertTrack.update")
             }
             sqlite3_finalize(stmt)
-            return fetchTrackUnsafe(id: existing.id) ?? existing
+            guard didUpdate else { return existing }
+            var updated = existing
+            updated.title = safeTitle
+            updated.artist = safeArtist
+            if !track.album.isEmpty { updated.album = track.album }
+            if track.duration > 0 { updated.duration = track.duration }
+            if !track.genre.isEmpty { updated.genre = track.genre }
+            if !track.tags.isEmpty { updated.tags = track.tags }
+            if let remoteURL = track.remoteURL { updated.remoteURL = remoteURL }
+            if let artworkRemoteURL = track.artworkRemoteURL { updated.artworkRemoteURL = artworkRemoteURL }
+            if !track.isDiscovery { updated.isDiscovery = false }
+            updated.canonicalArtist = meta.canonical
+            updated.cleanTitle = meta.cleanTitle
+            updated.artistKey = meta.artistKey
+            updated.featuredArtistKeys = meta.featuredKeys
+            updated.versionTag = meta.versionTag
+            return updated
         }
 
         let insertSQL = """
@@ -485,8 +514,8 @@ final class DatabaseManager: @unchecked Sendable {
         var stmt: OpaquePointer?
         if sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil) == SQLITE_OK {
             bindText(stmt, 1, track.id)
-            bindText(stmt, 2, track.title)
-            bindText(stmt, 3, track.artist)
+            bindText(stmt, 2, safeTitle)
+            bindText(stmt, 3, safeArtist)
             bindText(stmt, 4, track.album)
             sqlite3_bind_double(stmt, 5, track.duration)
             bindText(stmt, 6, track.genre)
@@ -515,6 +544,8 @@ final class DatabaseManager: @unchecked Sendable {
         }
         sqlite3_finalize(stmt)
         var resolvedTrack = track
+        resolvedTrack.title = safeTitle
+        resolvedTrack.artist = safeArtist
         resolvedTrack.canonicalArtist = meta.canonical
         resolvedTrack.cleanTitle = meta.cleanTitle
         resolvedTrack.artistKey = meta.artistKey
@@ -606,6 +637,41 @@ final class DatabaseManager: @unchecked Sendable {
             }
             sqlite3_finalize(stmt)
             return track
+        }
+    }
+
+    func fetchTracks(ids: [String]) -> [Track] {
+        guard !ids.isEmpty else { return [] }
+        var seen = Set<String>()
+        var uniqueIDs: [String] = []
+        uniqueIDs.reserveCapacity(ids.count)
+        for id in ids where !id.isEmpty && seen.insert(id).inserted {
+            uniqueIDs.append(id)
+        }
+        guard !uniqueIDs.isEmpty else { return [] }
+
+        return queue.sync {
+            guard let db = db else { return [] }
+            var list: [Track] = []
+            list.reserveCapacity(uniqueIDs.count)
+            let chunkSize = 400
+            for start in stride(from: 0, to: uniqueIDs.count, by: chunkSize) {
+                let end = min(start + chunkSize, uniqueIDs.count)
+                let chunk = uniqueIDs[start..<end]
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                let sql = "SELECT \(Self.trackColumns) FROM tracks WHERE id IN (\(placeholders));"
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                    for (offset, tid) in chunk.enumerated() {
+                        bindText(stmt, Int32(offset + 1), tid)
+                    }
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        list.append(readTrack(stmt))
+                    }
+                }
+                sqlite3_finalize(stmt)
+            }
+            return list
         }
     }
 
@@ -916,9 +982,14 @@ final class DatabaseManager: @unchecked Sendable {
             artworkPath: nil,
             createdAt: Date().timeIntervalSince1970
         )
+        insertPlaylist(playlist)
+        return playlist
+    }
+
+    func insertPlaylist(_ playlist: Playlist) {
         queue.sync {
             guard let db = db else { return }
-            let sql = "INSERT INTO playlists (id, title, source_url, artwork_path, created_at) VALUES (?, ?, ?, ?, ?);"
+            let sql = "INSERT OR IGNORE INTO playlists (id, title, source_url, artwork_path, created_at) VALUES (?, ?, ?, ?, ?);"
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
                 bindText(stmt, 1, playlist.id)
@@ -926,11 +997,10 @@ final class DatabaseManager: @unchecked Sendable {
                 bindText(stmt, 3, playlist.sourceURL)
                 bindText(stmt, 4, playlist.artworkPath)
                 sqlite3_bind_double(stmt, 5, playlist.createdAt)
-                stepWriteUnsafe(stmt, context: "createPlaylist")
+                stepWriteUnsafe(stmt, context: "insertPlaylist")
             }
             sqlite3_finalize(stmt)
         }
-        return playlist
     }
 
     func fetchPlaylists() -> [Playlist] {
@@ -1303,10 +1373,17 @@ final class DatabaseManager: @unchecked Sendable {
     }
 
     func updateTrackMetadata(trackID: String, title: String, artist: String, album: String, genre: String) {
-        let resolved = ArtistResolver.resolve(title: title, uploader: artist, publisherArtist: nil)
-        let featuredJSON = encodeFeaturedKeys(resolved.featuredArtistKeys)
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeTitle = trimmedTitle.isEmpty ? "Без названия" : trimmedTitle
+        let safeArtist = trimmedArtist.isEmpty ? "Неизвестный исполнитель" : trimmedArtist
+        let resolved = ArtistResolver.resolve(title: safeTitle, uploader: safeArtist, publisherArtist: nil)
+        let canonical = resolved.canonicalArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = resolved.cleanTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let artistKey = resolved.artistKey.trimmingCharacters(in: .whitespacesAndNewlines)
         queue.sync {
             guard let db = db else { return }
+            let featuredJSON = encodeFeaturedKeys(resolved.featuredArtistKeys)
             let sql = """
             UPDATE tracks
             SET title = ?, artist = ?, album = ?, genre = ?,
@@ -1316,13 +1393,13 @@ final class DatabaseManager: @unchecked Sendable {
             """
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                bindText(stmt, 1, title)
-                bindText(stmt, 2, artist)
+                bindText(stmt, 1, safeTitle)
+                bindText(stmt, 2, safeArtist)
                 bindText(stmt, 3, album)
                 bindText(stmt, 4, genre)
-                bindText(stmt, 5, resolved.canonicalArtist)
-                bindText(stmt, 6, resolved.cleanTitle)
-                bindText(stmt, 7, resolved.artistKey)
+                bindText(stmt, 5, canonical)
+                bindText(stmt, 6, cleanTitle)
+                bindText(stmt, 7, artistKey)
                 bindText(stmt, 8, featuredJSON)
                 bindText(stmt, 9, resolved.versionTag)
                 bindText(stmt, 10, trackID)
