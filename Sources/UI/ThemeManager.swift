@@ -634,13 +634,13 @@ enum ArtworkColorExtractor {
 
         // Noble bright lavender-silvery-indigo halo for bright/white/grayscale covers
         let neutralSlate = [
-            Color(red: 0.62, green: 0.56, blue: 0.96),
-            Color(red: 0.42, green: 0.34, blue: 0.84),
-            Color(red: 0.24, green: 0.18, blue: 0.58)
+            Color(red: 0.68, green: 0.60, blue: 0.98),
+            Color(red: 0.48, green: 0.38, blue: 0.92),
+            Color(red: 0.32, green: 0.24, blue: 0.72)
         ]
 
         guard let cgImage = image?.cgImage else {
-            return [fallbackAccent.opacity(0.88), fallbackAccent.opacity(0.62), fallbackAccent.opacity(0.36)]
+            return [fallbackAccent, fallbackAccent.opacity(0.78), fallbackAccent.opacity(0.48)]
         }
 
         let width = 12
@@ -678,7 +678,7 @@ enum ArtworkColorExtractor {
             totalLum += lum
             pixelCount += 1
 
-            if maxC > 0.08 && minC < 0.92 && sat >= 0.14 {
+            if maxC > 0.04 && minC < 0.94 && sat >= 0.10 {
                 colorfulSamples.append((r, g, b, sat, lum))
             }
         }
@@ -686,22 +686,22 @@ enum ArtworkColorExtractor {
         let result: [Color]
         if colorfulSamples.count >= 3 {
             let sorted = colorfulSamples.sorted { ($0.sat * (0.35 + 0.65 * $0.lum)) > ($1.sat * (0.35 + 0.65 * $0.lum)) }
-            let primary = normalizeGlowRGB(sorted[0], minSaturation: 0.72, minBrightness: 0.80, maxBrightness: 0.98)
+            let primary = normalizeGlowRGB(sorted[0], minSaturation: 0.75, maxSaturation: 0.95, minBrightness: 0.85, maxBrightness: 1.0)
             let secondaryRaw = sorted[min(sorted.count / 3, sorted.count - 1)]
-            let secondary = normalizeGlowRGB(secondaryRaw, minSaturation: 0.68, minBrightness: 0.72, maxBrightness: 0.92)
+            let secondary = normalizeGlowRGB(secondaryRaw, minSaturation: 0.72, maxSaturation: 0.92, minBrightness: 0.85, maxBrightness: 0.96)
             let tertiaryRaw = sorted[min((sorted.count * 2) / 3, sorted.count - 1)]
-            let tertiary = normalizeGlowRGB(tertiaryRaw, minSaturation: 0.62, minBrightness: 0.56, maxBrightness: 0.82)
+            let tertiary = normalizeGlowRGB(tertiaryRaw, minSaturation: 0.68, maxSaturation: 0.88, minBrightness: 0.76, maxBrightness: 0.90)
             result = [primary, secondary, tertiary]
         } else {
             // Bright/white/grayscale cover art -> luminous cool lavender-silvery / deep indigo halo
             let avgLum = pixelCount > 0 ? totalLum / Double(pixelCount) : 0.5
-            if avgLum > 0.55 {
+            if avgLum > 0.50 {
                 result = neutralSlate
             } else {
                 result = [
-                    Color(red: 0.54, green: 0.46, blue: 0.90),
-                    Color(red: 0.36, green: 0.28, blue: 0.74),
-                    Color(red: 0.20, green: 0.16, blue: 0.46)
+                    Color(red: 0.64, green: 0.54, blue: 0.96),
+                    Color(red: 0.46, green: 0.36, blue: 0.88),
+                    Color(red: 0.30, green: 0.22, blue: 0.68)
                 ]
             }
         }
@@ -720,6 +720,7 @@ enum ArtworkColorExtractor {
     private static func normalizeGlowRGB(
         _ sample: (r: Double, g: Double, b: Double, sat: Double, lum: Double),
         minSaturation: Double,
+        maxSaturation: Double,
         minBrightness: Double,
         maxBrightness: Double
     ) -> Color {
@@ -729,7 +730,7 @@ enum ArtworkColorExtractor {
         var a: CGFloat = 1
         let uiColor = UIColor(red: sample.r, green: sample.g, blue: sample.b, alpha: 1.0)
         if uiColor.getHue(&h, saturation: &s, brightness: &b, alpha: &a) {
-            let boostedSat = min(max(Double(s), minSaturation), 0.96)
+            let boostedSat = min(max(Double(s), minSaturation), maxSaturation)
             let boostedBright = min(max(Double(b), minBrightness), maxBrightness)
             return Color(UIColor(hue: h, saturation: boostedSat, brightness: boostedBright, alpha: 1.0))
         }

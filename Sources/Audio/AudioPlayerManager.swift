@@ -2484,6 +2484,7 @@ final class AudioPlayerManager: ObservableObject {
             var resolvedLocalFileURL: URL?
             var resolvedCanUseEffects = false
             var resolvedHLSURL: URL?
+            var preparedTapMix: AVMutableAudioMix?
 
             if !forceStream {
                 if let relAudio = freshTrack.relativeAudioPath {
@@ -2492,6 +2493,9 @@ final class AudioPlayerManager: ObservableObject {
                         resolvedLocalFileURL = fileURL
                         if effectsActive {
                             resolvedCanUseEffects = (try? AVAudioFile(forReading: fileURL)) != nil
+                        }
+                        if !resolvedCanUseEffects {
+                            preparedTapMix = await AudioTapProcessor.buildAudioMix(for: AVURLAsset(url: fileURL))
                         }
                     }
                 }
@@ -2502,6 +2506,7 @@ final class AudioPlayerManager: ObservableObject {
                        fallbackRelativePath: freshTrack.hlsRelativePath
                    ) {
                     resolvedHLSURL = resolved.url
+                    preparedTapMix = await AudioTapProcessor.buildAudioMix(for: AVURLAsset(url: resolved.url))
                     if resolved.refreshedBookmark != nil || (freshTrack.hlsRelativePath == nil && resolved.relativePath != nil) {
                         DatabaseManager.shared.updateDownloadState(
                             trackID: freshTrack.id,
@@ -2514,6 +2519,7 @@ final class AudioPlayerManager: ObservableObject {
             }
 
             if Task.isCancelled { return }
+            let finalPreparedMix = preparedTapMix
             await MainActor.run { [weak self] in
                 guard let self = self,
                       self.queueGeneration == generation,
@@ -2530,6 +2536,7 @@ final class AudioPlayerManager: ObservableObject {
                     localFileURL: resolvedLocalFileURL,
                     canUseEffectsEngine: resolvedCanUseEffects,
                     hlsURL: resolvedHLSURL,
+                    preparedMix: finalPreparedMix,
                     generation: generation,
                     loadToken: loadToken
                 )
@@ -2543,6 +2550,7 @@ final class AudioPlayerManager: ObservableObject {
         localFileURL: URL?,
         canUseEffectsEngine: Bool,
         hlsURL: URL?,
+        preparedMix: AVMutableAudioMix? = nil,
         generation: UUID,
         loadToken: UUID
     ) {
@@ -2585,7 +2593,10 @@ final class AudioPlayerManager: ObservableObject {
             effectsEngine.stop()
             isUsingEffectsEngine = false
             playbackBadge = "Офлайн • \(fmt)"
-            attachAndPlay(asset: AVURLAsset(url: fileURL), track: track, autoPlay: autoPlay)
+            let item = AVPlayerItem(asset: AVURLAsset(url: fileURL))
+            item.preferredForwardBufferDuration = 15.0
+            if let preparedMix { item.audioMix = preparedMix }
+            attachAndPlay(item: item, track: track, autoPlay: autoPlay)
             schedulePrefetchAfterStart()
             return
         }
@@ -2597,7 +2608,10 @@ final class AudioPlayerManager: ObservableObject {
         if let hlsURL {
             currentLoadIsOffline = true
             playbackBadge = track.format.isEmpty ? "Офлайн • HLS" : "Офлайн • \(track.format)"
-            attachAndPlay(asset: AVURLAsset(url: hlsURL), track: track, autoPlay: autoPlay)
+            let item = AVPlayerItem(asset: AVURLAsset(url: hlsURL))
+            item.preferredForwardBufferDuration = 15.0
+            if let preparedMix { item.audioMix = preparedMix }
+            attachAndPlay(item: item, track: track, autoPlay: autoPlay)
             schedulePrefetchAfterStart()
             return
         }

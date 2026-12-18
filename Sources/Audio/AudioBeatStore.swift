@@ -1,15 +1,24 @@
 import Foundation
+import AVFoundation
 import Combine
 import QuartzCore
 import Accelerate
 import os
 
-/// Real-time 1024-point FFT + Kick/Sub-Bass Onset detector with zero heap allocations on the audio thread.
+/// Real-time 1024-point FFT + Kick/Sub-Bass Onset detector with zero heap allocations on the audio thread
+/// and a fixed-capacity ring buffer for `outputLatency` compensation.
 private final class RealTimeAudioAnalyzer: @unchecked Sendable {
     static let fftSize = 1024
     static let halfSize = 512
     static let log2n = 10
     static let bandCount = 32
+    static let historyCapacity = 32
+
+    private struct HistoryMeta {
+        var timestamp: CFTimeInterval = 0
+        var beatPunch: Float = 0
+        var bassLevel: Float = 0
+    }
 
     private struct MutableState {
         var sampleRate: Double = 44100
@@ -22,12 +31,14 @@ private final class RealTimeAudioAnalyzer: @unchecked Sendable {
         var beatPunch: Float = 0
         var bassLevel: Float = 0
         var sensitivity: Float = 1.0
+        var historyWriteIdx: Int = 0
+        var historyCount: Int = 0
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: MutableState())
     private let fftSetup: FFTSetup?
 
-    // Pre-allocated DSP buffers (allocated once in init, freed in deinit)
+    // Pre-allocated DSP + history buffers (allocated once in init, freed in deinit)
     private let ringBuffer: UnsafeMutablePointer<Float>
     private let window: UnsafeMutablePointer<Float>
     private let windowed: UnsafeMutablePointer<Float>
@@ -37,6 +48,8 @@ private final class RealTimeAudioAnalyzer: @unchecked Sendable {
     private let bandMinBins: UnsafeMutablePointer<Int>
     private let bandMaxBins: UnsafeMutablePointer<Int>
     private let bandValues: UnsafeMutablePointer<Float>
+    private let historyMeta: UnsafeMutablePointer<HistoryMeta>
+    private let historyBands: UnsafeMutablePointer<Float>
 
     init() {
         fftSetup = vDSP_create_fftsetup(vDSP_Length(Self.log2n), FFTRadix(kFFTRadix2))
@@ -69,6 +82,12 @@ private final class RealTimeAudioAnalyzer: @unchecked Sendable {
         bandValues = UnsafeMutablePointer<Float>.allocate(capacity: Self.bandCount)
         bandValues.initialize(repeating: 0, count: Self.bandCount)
 
+        historyMeta = UnsafeMutablePointer<HistoryMeta>.allocate(capacity: Self.historyCapacity)
+        historyMeta.initialize(repeating: HistoryMeta(), count: Self.historyCapacity)
+
+        historyBands = UnsafeMutablePointer<Float>.allocate(capacity: Self.historyCapacity * Self.bandCount)
+        historyBands.initialize(repeating: 0, count: Self.historyCapacity * Self.bandCount)
+
         recomputeBinMappingUnsafe(sampleRate: 44100)
     }
 
@@ -94,6 +113,10 @@ private final class RealTimeAudioAnalyzer: @unchecked Sendable {
         bandMaxBins.deallocate()
         bandValues.deinitialize(count: Self.bandCount)
         bandValues.deallocate()
+        historyMeta.deinitialize(count: Self.historyCapacity)
+        historyMeta.deallocate()
+        historyBands.deinitialize(count: Self.historyCapacity * Self.bandCount)
+        historyBands.deallocate()
     }
 
     private func recomputeBinMappingUnsafe(sampleRate: Double) {
@@ -130,8 +153,12 @@ private final class RealTimeAudioAnalyzer: @unchecked Sendable {
             state.avgBass = 0.02
             state.beatPunch = 0
             state.bassLevel = 0
+            state.historyWriteIdx = 0
+            state.historyCount = 0
             ringBuffer.initialize(repeating: 0, count: Self.fftSize)
             bandValues.initialize(repeating: 0, count: Self.bandCount)
+            historyMeta.initialize(repeating: HistoryMeta(), count: Self.historyCapacity)
+            historyBands.initialize(repeating: 0, count: Self.historyCapacity * Self.bandCount)
         }
     }
 
@@ -145,7 +172,6 @@ private final class RealTimeAudioAnalyzer: @unchecked Sendable {
                 recomputeBinMappingUnsafe(sampleRate: sampleRate)
             }
 
-            // Copy only the freshest 1024 samples sequentially (zero heap allocations, no aliasing stride)
             let takeCount = min(frameCount, Self.fftSize)
             let startOffset = frameCount - takeCount
             var writeIdx = state.ringWriteIdx
@@ -156,10 +182,9 @@ private final class RealTimeAudioAnalyzer: @unchecked Sendable {
             state.ringWriteIdx = writeIdx
             state.lastSampleTime = now
 
-            guard now - state.lastFFTTime >= 0.022, let fftSetup else { return }
+            guard now - state.lastFFTTime >= 0.020, let fftSetup else { return }
             state.lastFFTTime = now
 
-            // Unroll ring buffer in chronological order into `windowed`
             let tailCount = Self.fftSize - writeIdx
             if tailCount > 0 {
                 windowed.update(from: ringBuffer + writeIdx, count: tailCount)
@@ -168,10 +193,8 @@ private final class RealTimeAudioAnalyzer: @unchecked Sendable {
                 (windowed + tailCount).update(from: ringBuffer, count: writeIdx)
             }
 
-            // Apply Hann window
             vDSP_vmul(windowed, 1, window, 1, windowed, 1, vDSP_Length(Self.fftSize))
 
-            // Real-to-complex FFT
             windowed.withMemoryRebound(to: DSPComplex.self, capacity: Self.halfSize) { complexPtr in
                 var split = DSPSplitComplex(realp: realBuf, imagp: imagBuf)
                 vDSP_ctoz(complexPtr, 2, &split, 1, vDSP_Length(Self.halfSize))
@@ -200,87 +223,124 @@ private final class RealTimeAudioAnalyzer: @unchecked Sendable {
                 let db = 20.0 * log10f(amp + 1e-6)
                 if db > framePeakDB { framePeakDB = db }
                 if b < bassBandLimit {
-                    // Weight sub/punch bass (45-120 Hz) strongly
-                    let weight: Float = (b >= 1 && b <= 5) ? 1.25 : 0.85
+                    let weight: Float = (b >= 1 && b <= 5) ? 1.30 : 0.85
                     bassLinearSum += amp * weight
                 }
-                // Temporarily store dB in bandValues[b] before AGC normalization
                 bandValues[b] = db
             }
 
             let sens = state.sensitivity
             if framePeakDB < -68.0 {
-                // True silence
-                state.beatPunch *= 0.72
-                state.bassLevel *= 0.75
+                state.beatPunch *= 0.68
+                state.bassLevel *= 0.72
                 state.avgBass *= 0.90
                 for b in 0..<Self.bandCount {
                     bandValues[b] = 0
                 }
-                return
-            }
-
-            // Dynamic AGC over ~2.5s window
-            if framePeakDB > state.agcPeakDB {
-                state.agcPeakDB += (framePeakDB - state.agcPeakDB) * 0.35
             } else {
-                state.agcPeakDB = max(-38.0, state.agcPeakDB - 0.08)
+                // Dynamic AGC over ~2.5s window
+                if framePeakDB > state.agcPeakDB {
+                    state.agcPeakDB += (framePeakDB - state.agcPeakDB) * 0.38
+                } else {
+                    state.agcPeakDB = max(-38.0, state.agcPeakDB - 0.08)
+                }
+                let floorDB = max(-68.0, state.agcPeakDB - 38.0)
+                let rangeDB = max(12.0, state.agcPeakDB - floorDB)
+
+                for b in 0..<Self.bandCount {
+                    let db = bandValues[b]
+                    let norm = min(max((db - floorDB) / rangeDB, 0), 1.0)
+                    let shaped = tanhf(norm * (0.85 + 0.55 * sens))
+                    bandValues[b] = min(max(shaped, 0), 1.0)
+                }
+
+                // Calibrated Kick / Sub-Bass Onset detector (35-150 Hz):
+                // Triggers sharply on transients and drops close to 0 between beats.
+                let rawBass = bassLinearSum / Float(bassBandLimit)
+                if rawBass > state.agcLinearBassPeak {
+                    state.agcLinearBassPeak += (rawBass - state.agcLinearBassPeak) * 0.45
+                } else {
+                    state.agcLinearBassPeak = max(0.008, state.agcLinearBassPeak * 0.990)
+                }
+                let normBass = min(max(rawBass / max(state.agcLinearBassPeak, 0.008), 0), 1.5)
+
+                state.avgBass += (normBass - state.avgBass) * 0.12
+                let ratio = normBass / max(state.avgBass, 0.025)
+                let bassFlux = max(0, ratio - 1.12)
+                let rawPunch = min(2.4, bassFlux * 2.15)
+                let shapedPunch = tanhf(rawPunch * sens)
+
+                state.beatPunch = shapedPunch > state.beatPunch
+                    ? shapedPunch
+                    : state.beatPunch * 0.76
+
+                let shapedBass = tanhf(normBass * 0.90 * sens)
+                let bassAlpha: Float = shapedBass > state.bassLevel ? 0.65 : 0.22
+                state.bassLevel += (shapedBass - state.bassLevel) * bassAlpha
             }
-            let floorDB = max(-68.0, state.agcPeakDB - 40.0)
-            let rangeDB = max(12.0, state.agcPeakDB - floorDB)
 
-            for b in 0..<Self.bandCount {
-                let db = bandValues[b]
-                let norm = min(max((db - floorDB) / rangeDB, 0), 1.0)
-                let shaped = tanhf(norm * (0.85 + 0.55 * sens))
-                bandValues[b] = min(max(shaped, 0), 1.0)
+            // Record into fixed latency-compensation ring buffer (0 allocations)
+            let slot = state.historyWriteIdx
+            historyMeta[slot] = HistoryMeta(
+                timestamp: now,
+                beatPunch: state.beatPunch,
+                bassLevel: state.bassLevel
+            )
+            let dst = historyBands + (slot * Self.bandCount)
+            dst.update(from: bandValues, count: Self.bandCount)
+            state.historyWriteIdx = (slot + 1) % Self.historyCapacity
+            if state.historyCount < Self.historyCapacity {
+                state.historyCount += 1
             }
-
-            // Bass onset / kick detector (35-150 Hz)
-            let rawBass = bassLinearSum / Float(bassBandLimit)
-            if rawBass > state.agcLinearBassPeak {
-                state.agcLinearBassPeak += (rawBass - state.agcLinearBassPeak) * 0.42
-            } else {
-                state.agcLinearBassPeak = max(0.008, state.agcLinearBassPeak * 0.992)
-            }
-            let normBass = min(max(rawBass / max(state.agcLinearBassPeak, 0.008), 0), 1.4)
-
-            state.avgBass += (normBass - state.avgBass) * 0.14
-            let bassFlux = max(0, (normBass - state.avgBass * 1.08) / max(state.avgBass, 0.02))
-            let rawPunch = min(2.0, bassFlux * 1.45 + max(0, normBass - 0.60) * 0.45)
-            let shapedPunch = tanhf(rawPunch * sens)
-
-            if shapedPunch > state.beatPunch {
-                state.beatPunch = shapedPunch
-            } else {
-                state.beatPunch *= 0.82
-            }
-
-            let shapedBass = tanhf(normBass * 0.85 * sens)
-            let bassAlpha: Float = shapedBass > state.bassLevel ? 0.58 : 0.16
-            state.bassLevel += (shapedBass - state.bassLevel) * bassAlpha
         }
     }
 
-    func readSnapshot(into outBands: inout [Float]) -> (beatPunch: Float, bassLevel: Float, timestamp: CFTimeInterval) {
+    func readSnapshot(
+        targetTime: CFTimeInterval,
+        into outBands: inout [Float]
+    ) -> (beatPunch: Float, bassLevel: Float, lastSampleTime: CFTimeInterval) {
         lock.withLock { state in
             if outBands.count != Self.bandCount {
                 outBands = Array(repeating: 0, count: Self.bandCount)
             }
-            for i in 0..<Self.bandCount {
-                outBands[i] = bandValues[i]
+            guard state.historyCount > 0 else {
+                for i in 0..<Self.bandCount { outBands[i] = 0 }
+                return (0, 0, state.lastSampleTime)
             }
-            return (state.beatPunch, state.bassLevel, state.lastSampleTime)
+
+            // Walk backward from newest slot to find the freshest entry with timestamp <= targetTime
+            var chosenSlot = (state.historyWriteIdx - 1 + Self.historyCapacity) % Self.historyCapacity
+            var oldestSlot = chosenSlot
+            for offset in 0..<state.historyCount {
+                let idx = (state.historyWriteIdx - 1 - offset + Self.historyCapacity) % Self.historyCapacity
+                oldestSlot = idx
+                if historyMeta[idx].timestamp <= targetTime {
+                    chosenSlot = idx
+                    break
+                }
+            }
+            // If all buffered frames are slightly newer than targetTime, pick the oldest buffered frame
+            if historyMeta[chosenSlot].timestamp > targetTime {
+                chosenSlot = oldestSlot
+            }
+
+            let meta = historyMeta[chosenSlot]
+            let src = historyBands + (chosenSlot * Self.bandCount)
+            for i in 0..<Self.bandCount {
+                outBands[i] = src[i]
+            }
+            return (meta.beatPunch, meta.bassLevel, state.lastSampleTime)
         }
     }
 }
 
-/// Isolated beat-intensity & 32-band FFT spectrum store observed ONLY by NowPlaying visualizer views.
+/// Isolated beat-intensity & 32-band FFT spectrum store observed ONLY by `CoverBeatGlowView` and `CoverBorderEqualizerView`.
 @MainActor
 final class AudioBeatStore: ObservableObject {
     static let shared = AudioBeatStore()
     static let bandCount = RealTimeAudioAnalyzer.bandCount
 
+    @Published private(set) var hasRealAudioSignal: Bool = false
     @Published private(set) var beatPunch: CGFloat = 0
     @Published private(set) var bassLevel: CGFloat = 0
     @Published private(set) var bands: [CGFloat] = Array(repeating: 0, count: RealTimeAudioAnalyzer.bandCount)
@@ -292,13 +352,14 @@ final class AudioBeatStore: ObservableObject {
     private var isPlaying = false
     private var isNowPlayingVisible = false
     private var isSceneActive = true
-    private var usesRealTap = false
+    private var usesEngineTap = false
 
     private var pollingTask: Task<Void, Never>?
     private var scratchBands: [Float] = Array(repeating: 0, count: RealTimeAudioAnalyzer.bandCount)
-    private var smoothedBands: [CGFloat] = Array(repeating: 0, count: RealTimeAudioAnalyzer.bandCount)
-    private var smoothedPunch: CGFloat = 0
-    private var smoothedBass: CGFloat = 0
+    private var displayPunch: CGFloat = 0
+    private var displayBass: CGFloat = 0
+    private var cachedOutputLatency: TimeInterval = 0.04
+    private var lastLatencyRefresh: CFTimeInterval = 0
 
     private init() {}
 
@@ -319,7 +380,7 @@ final class AudioBeatStore: ObservableObject {
         self.isPlaying = isPlaying
         self.isNowPlayingVisible = isNowPlayingVisible
         self.isSceneActive = isSceneActive
-        self.usesRealTap = usesEngineTap
+        self.usesEngineTap = usesEngineTap
 
         let shouldAnimate = isPlaying && isNowPlayingVisible && isSceneActive
         activeFlagLock.withLock { $0 = shouldAnimate }
@@ -332,88 +393,102 @@ final class AudioBeatStore: ObservableObject {
             return
         }
 
+        refreshOutputLatency(force: true)
         startPollingLoop()
+    }
+
+    private func refreshOutputLatency(force: Bool = false) {
+        let now = CACurrentMediaTime()
+        guard force || (now - lastLatencyRefresh) >= 0.5 else { return }
+        lastLatencyRefresh = now
+        let session = AVAudioSession.sharedInstance()
+        let raw = session.outputLatency + session.ioBufferDuration
+        cachedOutputLatency = min(max(raw, 0), 0.35)
     }
 
     private func startPollingLoop() {
         pollingTask?.cancel()
         pollingTask = Task { [weak self] in
-            var phase: Double = Double.random(in: 0...(.pi * 2))
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 25_000_000) // ~40 Hz smooth FFT update
-                guard !Task.isCancelled, let self else { return }
+                guard let self else { return }
                 guard self.isPlaying && self.isNowPlayingVisible && self.isSceneActive else {
                     self.decayToZero()
                     return
                 }
 
-                let snap = self.analyzer.readSnapshot(into: &self.scratchBands)
+                self.refreshOutputLatency()
                 let now = CACurrentMediaTime()
+                let targetTime = now - self.cachedOutputLatency
+                let snap = self.analyzer.readSnapshot(targetTime: targetTime, into: &self.scratchBands)
+                let hasReal = snap.lastSampleTime > 0 && (now - snap.lastSampleTime) <= 0.30
 
-                if snap.timestamp > 0 && (now - snap.timestamp) <= 0.30 {
-                    // Real FFT + kick onset data from AVAudioEngine or MTAudioProcessingTap
-                    let targetPunch = CGFloat(min(max(snap.beatPunch, 0), 1))
-                    let targetBass = CGFloat(min(max(snap.bassLevel, 0), 1))
-                    self.smoothedPunch = targetPunch > self.smoothedPunch
-                        ? targetPunch
-                        : self.smoothedPunch + (targetPunch - self.smoothedPunch) * 0.42
-                    self.smoothedBass += (targetBass - self.smoothedBass) * (targetBass > self.smoothedBass ? 0.60 : 0.25)
+                if hasReal {
+                    if !self.hasRealAudioSignal {
+                        self.hasRealAudioSignal = true
+                    }
 
+                    // Instantaneous attack on kick onset, snappy elastic falloff
+                    let newPunch = CGFloat(min(max(snap.beatPunch, 0), 1))
+                    let newBass = CGFloat(min(max(snap.bassLevel, 0), 1))
+                    self.displayPunch = max(newPunch, self.displayPunch * 0.78)
+                    self.displayBass = max(newBass, self.displayBass * 0.82)
+
+                    let punchChanged = abs(self.displayPunch - self.beatPunch) > 0.004
+                    let bassChanged = abs(self.displayBass - self.bassLevel) > 0.004
+
+                    var bandsChanged = false
                     var nextBands = self.bands
                     if nextBands.count != Self.bandCount {
                         nextBands = Array(repeating: 0, count: Self.bandCount)
+                        bandsChanged = true
                     }
                     for i in 0..<Self.bandCount {
-                        let target = CGFloat(self.scratchBands[i])
-                        let alpha: CGFloat = target > self.smoothedBands[i] ? 0.65 : 0.30
-                        self.smoothedBands[i] += (target - self.smoothedBands[i]) * alpha
-                        nextBands[i] = self.smoothedBands[i]
+                        let val = CGFloat(min(max(self.scratchBands[i], 0), 1))
+                        if abs(val - nextBands[i]) > 0.006 {
+                            bandsChanged = true
+                        }
+                        nextBands[i] = val
                     }
 
-                    self.beatPunch = self.smoothedPunch
-                    self.bassLevel = self.smoothedBass
-                    self.beatIntensity = self.smoothedPunch
-                    self.bands = nextBands
+                    if punchChanged {
+                        self.beatPunch = self.displayPunch
+                        self.beatIntensity = self.displayPunch
+                    }
+                    if bassChanged {
+                        self.bassLevel = self.displayBass
+                    }
+                    if bandsChanged {
+                        self.bands = nextBands
+                    }
+
+                    try? await Task.sleep(nanoseconds: 28_000_000) // ~35 Hz for real FFT
                 } else {
-                    // Graceful adaptive fallback only for un-tappable remote HLS streams
-                    phase += 0.16
-                    let kick = pow(0.5 + 0.5 * sin(phase), 3.2)
-                    let groove = 0.5 + 0.5 * sin(phase * 0.5 + 0.8)
-                    let targetPunch = CGFloat(min(1.0, max(0.05, kick * 0.85)))
-                    let targetBass = CGFloat(min(1.0, max(0.12, kick * 0.55 + groove * 0.35)))
-                    self.smoothedPunch += (targetPunch - self.smoothedPunch) * (targetPunch > self.smoothedPunch ? 0.55 : 0.22)
-                    self.smoothedBass += (targetBass - self.smoothedBass) * 0.28
-
-                    var nextBands = Array(repeating: CGFloat(0), count: Self.bandCount)
-                    for i in 0..<Self.bandCount {
-                        let normIdx = Double(i) / Double(Self.bandCount - 1)
-                        let bassBias = max(0.0, 1.0 - normIdx * 1.4)
-                        let wave = 0.5 + 0.5 * sin(phase * (1.2 + normIdx * 2.1) + Double(i) * 0.45)
-                        let val = CGFloat(min(1.0, max(0.06, Double(self.smoothedBass) * bassBias * 0.85 + wave * 0.35)))
-                        self.smoothedBands[i] += (val - self.smoothedBands[i]) * 0.35
-                        nextBands[i] = self.smoothedBands[i]
+                    // Remote HLS or non-tappable stream: no fake sine wave, no 40 Hz redraw spam
+                    if self.hasRealAudioSignal {
+                        self.hasRealAudioSignal = false
                     }
-
-                    self.beatPunch = self.smoothedPunch
-                    self.bassLevel = self.smoothedBass
-                    self.beatIntensity = self.smoothedPunch
-                    self.bands = nextBands
+                    self.clearPublishedLevelsIfNeeded()
+                    try? await Task.sleep(nanoseconds: 250_000_000) // 4 Hz passive check
                 }
             }
         }
     }
 
-    private func decayToZero() {
-        smoothedPunch = 0
-        smoothedBass = 0
-        for i in 0..<smoothedBands.count {
-            smoothedBands[i] = 0
-        }
+    private func clearPublishedLevelsIfNeeded() {
+        displayPunch = 0
+        displayBass = 0
         if beatPunch > 0.001 { beatPunch = 0 }
         if bassLevel > 0.001 { bassLevel = 0 }
         if beatIntensity > 0.001 { beatIntensity = 0 }
         if bands.contains(where: { $0 > 0.001 }) {
             bands = Array(repeating: 0, count: Self.bandCount)
         }
+    }
+
+    private func decayToZero() {
+        if hasRealAudioSignal {
+            hasRealAudioSignal = false
+        }
+        clearPublishedLevelsIfNeeded()
     }
 }
