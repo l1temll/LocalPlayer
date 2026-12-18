@@ -963,6 +963,9 @@ private struct CoverBorderEqualizerView: View {
             let step = perimeter / Double(barCount)
             let inset = outerMargin
 
+            var primaryPath = Path()
+            var secondaryPath = Path()
+
             for i in 0..<barCount {
                 let d = Double(i) * step
                 let (pt, normal) = perimeterSample(distance: d, size: size, radius: r, straight: straight, arcLen: arcLen)
@@ -983,22 +986,29 @@ private struct CoverBorderEqualizerView: View {
                 let startPt = CGPoint(x: origin.x + normal.x * 1.6, y: origin.y + normal.y * 1.6)
                 let endPt = CGPoint(x: origin.x + normal.x * (1.6 + barLen), y: origin.y + normal.y * (1.6 + barLen))
 
-                var path = Path()
-                path.move(to: startPt)
-                path.addLine(to: endPt)
-
-                let useSecondary = (i % 2 == 1)
-                let baseColor = useSecondary ? secondaryColor : primaryColor
-                let alpha = isPlaying ? min(0.55 + beat * 0.42, 0.96) : 0.34
-                context.stroke(
-                    path,
-                    with: .color(baseColor.opacity(alpha)),
-                    style: StrokeStyle(lineWidth: 2.5, lineCap: .round)
-                )
+                if i % 2 == 1 {
+                    secondaryPath.move(to: startPt)
+                    secondaryPath.addLine(to: endPt)
+                } else {
+                    primaryPath.move(to: startPt)
+                    primaryPath.addLine(to: endPt)
+                }
             }
+
+            let alpha = isPlaying ? min(0.55 + beat * 0.42, 0.96) : 0.34
+            let strokeStyle = StrokeStyle(lineWidth: 2.5, lineCap: .round)
+            context.stroke(
+                primaryPath,
+                with: .color(primaryColor.opacity(alpha)),
+                style: strokeStyle
+            )
+            context.stroke(
+                secondaryPath,
+                with: .color(secondaryColor.opacity(alpha)),
+                style: strokeStyle
+            )
         }
         .frame(width: totalSize, height: totalSize)
-        .animation(isPlaying ? .easeOut(duration: 0.12) : .easeOut(duration: 0.30), value: beat)
         .allowsHitTesting(false)
     }
 
@@ -1087,6 +1097,31 @@ private struct CoverBorderEqualizerView: View {
 
 // MARK: - Static Accent Atmospheric Backdrop (Zero Blur Loops, 60 FPS)
 
+@MainActor
+private enum BlurredArtworkCache {
+    private static let cache: NSCache<UIImage, UIImage> = {
+        let c = NSCache<UIImage, UIImage>()
+        c.countLimit = 8
+        return c
+    }()
+
+    static func thumbnail48(for image: UIImage) -> UIImage {
+        if let cached = cache.object(forKey: image) {
+            return cached
+        }
+        let targetSize = CGSize(width: 48, height: 48)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        let thumb = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+        cache.setObject(thumb, forKey: image)
+        return thumb
+    }
+}
+
 private struct NowPlayingBackdropView: View {
     let glowColors: [Color]
     let coverColors: [Color]
@@ -1156,12 +1191,13 @@ private struct NowPlayingBackdropView: View {
 
             case .blurredArtwork:
                 if let img = artworkImage {
-                    Image(uiImage: img)
+                    Image(uiImage: BlurredArtworkCache.thumbnail48(for: img))
                         .resizable()
                         .scaledToFill()
                         .blur(radius: 46)
                         .opacity(0.24)
                         .clipped()
+                        .drawingGroup()
                 }
                 if intensity > 0.01 {
                     RadialGradient(
@@ -1458,22 +1494,13 @@ private struct NowPlayingLyricsStageView: View {
                                         manualScrollUntil = .distantPast
                                     }
                                 } label: {
-                                    Text(line.text)
-                                        .font(.system(size: isActive ? 23 : 18, weight: isActive ? .bold : .semibold))
-                                        .foregroundStyle(
-                                            lyrics.isSynced
-                                                ? (isActive ? Color.white : Color.white.opacity(isPast ? 0.30 : 0.56))
-                                                : Color.white.opacity(0.90)
-                                        )
-                                        .multilineTextAlignment(.leading)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(.horizontal, isActive ? 10 : 2)
-                                        .padding(.vertical, isActive ? 6 : 2)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .fill(isActive ? Color.white.opacity(0.11) : Color.clear)
-                                        )
-                                        .animation(.spring(response: 0.36, dampingFraction: 0.85), value: activeIdx)
+                                    LyricLineRowView(
+                                        text: line.text,
+                                        isSynced: lyrics.isSynced,
+                                        isActive: isActive,
+                                        isPast: isPast
+                                    )
+                                    .equatable()
                                 }
                                 .buttonStyle(.plain)
                                 .id(idx)
@@ -1538,6 +1565,32 @@ private struct NowPlayingLyricsStageView: View {
         .padding(16)
         .frame(height: height)
         .lplayCalmSurface(cornerRadius: 20)
+    }
+}
+
+private struct LyricLineRowView: View, Equatable {
+    let text: String
+    let isSynced: Bool
+    let isActive: Bool
+    let isPast: Bool
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: isActive ? 23 : 18, weight: isActive ? .bold : .semibold))
+            .foregroundStyle(
+                isSynced
+                    ? (isActive ? Color.white : Color.white.opacity(isPast ? 0.30 : 0.56))
+                    : Color.white.opacity(0.90)
+            )
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, isActive ? 10 : 2)
+            .padding(.vertical, isActive ? 6 : 2)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isActive ? Color.white.opacity(0.11) : Color.clear)
+            )
+            .animation(.spring(response: 0.36, dampingFraction: 0.85), value: isActive)
     }
 }
 

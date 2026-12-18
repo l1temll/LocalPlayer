@@ -1110,6 +1110,56 @@ final class DatabaseManager: @unchecked Sendable {
         }
     }
 
+    func addTracksToPlaylist(playlistID: String, trackIDs: [String]) {
+        guard !trackIDs.isEmpty else { return }
+        queue.sync {
+            guard let db = db else { return }
+            let began = executeUnsafe("BEGIN IMMEDIATE;")
+
+            var nextPos: Int32 = 0
+            var maxStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_tracks WHERE playlist_id = ?;", -1, &maxStmt, nil) == SQLITE_OK {
+                bindText(maxStmt, 1, playlistID)
+                if sqlite3_step(maxStmt) == SQLITE_ROW {
+                    nextPos = sqlite3_column_int(maxStmt, 0)
+                }
+            }
+            sqlite3_finalize(maxStmt)
+
+            var insStmt: OpaquePointer?
+            let insSql = "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, ?);"
+            if sqlite3_prepare_v2(db, insSql, -1, &insStmt, nil) == SQLITE_OK {
+                for tid in trackIDs {
+                    sqlite3_reset(insStmt)
+                    bindText(insStmt, 1, playlistID)
+                    bindText(insStmt, 2, tid)
+                    sqlite3_bind_int(insStmt, 3, nextPos)
+                    stepWriteUnsafe(insStmt, context: "addTracksToPlaylist.insert")
+                    if sqlite3_changes(db) > 0 {
+                        nextPos += 1
+                    }
+                }
+            }
+            sqlite3_finalize(insStmt)
+
+            var clearStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "UPDATE tracks SET is_discovery = 0 WHERE id = ?;", -1, &clearStmt, nil) == SQLITE_OK {
+                for tid in trackIDs {
+                    sqlite3_reset(clearStmt)
+                    bindText(clearStmt, 1, tid)
+                    stepWriteUnsafe(clearStmt, context: "addTracksToPlaylist.clearDiscovery")
+                }
+            }
+            sqlite3_finalize(clearStmt)
+
+            if began {
+                if !executeUnsafe("COMMIT;") {
+                    executeUnsafe("ROLLBACK;")
+                }
+            }
+        }
+    }
+
     func fetchPlaylistTrackIDs() -> Set<String> {
         queue.sync {
             guard let db = db else { return [] }

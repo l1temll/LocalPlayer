@@ -32,15 +32,19 @@ enum LplayPalette {
 
 struct AppAmbientBackdrop: View {
     @Environment(\.scenePhase) private var scenePhase
+    @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var theme: ThemeManager
     var intensity: Double = 1.0
+    var isActive: Bool = true
 
-    init(intensity: Double = 1.0) {
+    init(intensity: Double = 1.0, isActive: Bool = true) {
         self.intensity = intensity
+        self.isActive = isActive
     }
 
-    init(topGlowOpacity: Double) {
+    init(topGlowOpacity: Double, isActive: Bool = true) {
         self.intensity = min(max(topGlowOpacity / 0.18, 0.70), 1.15)
+        self.isActive = isActive
     }
 
     var body: some View {
@@ -56,7 +60,7 @@ struct AppAmbientBackdrop: View {
                 accentDeepColor: theme.accentDeepColor,
                 accentMidColor: theme.accentMidColor,
                 intensity: intensity,
-                isSceneActive: scenePhase == .active
+                isActive: isActive && !container.isShowingNowPlaying && scenePhase == .active
             )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -72,12 +76,12 @@ private struct AmbientTopRightPulseLayer: View {
     let accentDeepColor: Color
     let accentMidColor: Color
     let intensity: Double
-    let isSceneActive: Bool
+    let isActive: Bool
 
     @State private var isExpanded = false
 
     private var shouldPulse: Bool {
-        player.isPlaying && isSceneActive
+        player.isPlaying && isActive
     }
 
     var body: some View {
@@ -108,7 +112,6 @@ private struct AmbientTopRightPulseLayer: View {
                 endRadius: 210
             )
         }
-        .drawingGroup()
         .scaleEffect(isExpanded ? 1.15 : 0.96, anchor: UnitPoint(x: 0.88, y: 0.14))
         .opacity(shouldPulse ? (isExpanded ? 1.0 : 0.68) : 0.94)
         .onAppear {
@@ -149,43 +152,47 @@ struct LplayGlassSurface<S: InsettableShape>: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        let base: AnyView = {
-            if #available(iOS 26.0, *), useNativeIOS26Glass {
+        if let glowColor {
+            baseSurface(content: content)
+                .shadow(color: glowColor, radius: glowRadius, y: 2)
+        } else {
+            baseSurface(content: content)
+        }
+    }
+
+    @ViewBuilder
+    private func baseSurface(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            if useNativeIOS26Glass {
                 if let tintColor {
-                    return AnyView(
-                        content.glassEffect(
-                            interactive ? .regular.tint(tintColor).interactive() : .regular.tint(tintColor),
-                            in: shape
-                        )
+                    content.glassEffect(
+                        interactive ? .regular.tint(tintColor).interactive() : .regular.tint(tintColor),
+                        in: shape
                     )
                 } else {
-                    return AnyView(
-                        content.glassEffect(
-                            interactive ? .regular.interactive() : .regular,
-                            in: shape
-                        )
+                    content.glassEffect(
+                        interactive ? .regular.interactive() : .regular,
+                        in: shape
                     )
                 }
             } else {
-                return AnyView(
-                    content
-                        .background {
-                            ZStack {
-                                shape.fill(.ultraThinMaterial)
-                                shape.fill(tintColor ?? LplayPalette.glassFill)
-                            }
-                        }
-                        .clipShape(shape)
-                        .overlay(rimOverlay)
-                )
+                fallbackGlass(content: content)
             }
-        }()
-
-        if let glowColor {
-            base.shadow(color: glowColor, radius: glowRadius, y: 2)
         } else {
-            base
+            fallbackGlass(content: content)
         }
+    }
+
+    private func fallbackGlass(content: Content) -> some View {
+        content
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(tintColor ?? LplayPalette.glassFill)
+                }
+            }
+            .clipShape(shape)
+            .overlay(rimOverlay)
     }
 
     private var rimOverlay: some View {
@@ -208,9 +215,9 @@ struct LplayGlassSurface<S: InsettableShape>: ViewModifier {
 // MARK: - Design System View Extensions
 
 extension View {
-    func appAmbientBackdrop(intensity: Double = 1.0) -> some View {
+    func appAmbientBackdrop(intensity: Double = 1.0, isActive: Bool = true) -> some View {
         background {
-            AppAmbientBackdrop(intensity: intensity)
+            AppAmbientBackdrop(intensity: intensity, isActive: isActive)
         }
     }
 

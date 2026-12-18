@@ -60,10 +60,8 @@ final class LocalImportService: Sendable {
             }
         }
 
-        if let pid = playlistID {
-            for tid in importedTrackIDs {
-                DatabaseManager.shared.addTrackToPlaylist(playlistID: pid, trackID: tid)
-            }
+        if let pid = playlistID, !importedTrackIDs.isEmpty {
+            DatabaseManager.shared.addTracksToPlaylist(playlistID: pid, trackIDs: importedTrackIDs)
         }
         return summary
     }

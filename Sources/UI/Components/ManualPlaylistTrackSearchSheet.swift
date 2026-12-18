@@ -71,14 +71,33 @@ private final class TrackPreviewPlayerController: ObservableObject {
         }
 
         if let rel = localTrack.relativeAudioPath {
-            let url = StorageManager.shared.resolveAudioURL(relativePath: rel)
-            if FileManager.default.fileExists(atPath: url.path) {
-                startPreviewPlayer(with: AVPlayerItem(asset: AVURLAsset(url: url)), id: itemID)
-                return
+            loadingID = itemID
+            resolveTask = Task.detached(priority: .utility) { [weak self] in
+                let url = StorageManager.shared.resolveAudioURL(relativePath: rel)
+                let exists = FileManager.default.fileExists(atPath: url.path)
+                guard !Task.isCancelled else { return }
+
+                await MainActor.run { [weak self] in
+                    guard let self = self, self.loadingID == itemID else { return }
+                    self.loadingID = nil
+                    if exists {
+                        self.startPreviewPlayer(with: AVPlayerItem(asset: AVURLAsset(url: url)), id: itemID)
+                    } else {
+                        self.fallbackRemotePreview(for: localTrack)
+                    }
+                }
             }
+            return
         }
 
-        guard localTrack.canStream else { return }
+        fallbackRemotePreview(for: localTrack)
+    }
+
+    private func fallbackRemotePreview(for localTrack: Track) {
+        guard localTrack.canStream else {
+            stop(resumeMainIfPaused: true)
+            return
+        }
         let remote = RemoteTrack(
             sourceID: localTrack.sourceID,
             remoteID: localTrack.remoteID,
@@ -163,6 +182,7 @@ struct ManualPlaylistTrackSearchSheet: View {
     @State private var query: String
     @State private var source: SearchSource = .soundcloud
     @State private var remoteResults: [RemoteTrack] = []
+    @State private var localMatches: [Track] = []
     @State private var isSearching = false
     @State private var isApplying = false
     @State private var searchError: String?
@@ -196,10 +216,13 @@ struct ManualPlaylistTrackSearchSheet: View {
         }
     }
 
-    private var localMatches: [Track] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return [] }
-        return container.tracks.filter {
+    private func updateLocalMatches() {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            localMatches = []
+            return
+        }
+        localMatches = container.tracks.filter {
             $0.title.localizedCaseInsensitiveContains(q) ||
             $0.artist.localizedCaseInsensitiveContains(q) ||
             $0.displayTitle.localizedCaseInsensitiveContains(q) ||
@@ -276,7 +299,14 @@ struct ManualPlaylistTrackSearchSheet: View {
                 }
             }
             .onAppear {
+                updateLocalMatches()
                 runSearch()
+            }
+            .onChange(of: query) { _, _ in
+                updateLocalMatches()
+            }
+            .onChange(of: container.tracks.count) { _, _ in
+                updateLocalMatches()
             }
             .onDisappear {
                 preview.stop(resumeMainIfPaused: true)
@@ -529,7 +559,7 @@ struct ManualPlaylistTrackSearchSheet: View {
                     }
                 }
                 .frame(width: 34, height: 34)
-                .liquidGlassCircle()
+                .background(Circle().fill(Color.white.opacity(0.08)))
             }
             .buttonStyle(.pressScale)
 
@@ -547,11 +577,12 @@ struct ManualPlaylistTrackSearchSheet: View {
             .disabled(isApplying)
         }
         .padding(10)
-        .liquidGlass(cornerRadius: 14)
+        .lplayCalmSurface(cornerRadius: 14)
     }
 
     private func localRow(_ track: Track) -> some View {
         let isPreviewing = (preview.previewingID == track.id)
+        let isLoadingPreview = (preview.loadingID == track.id)
 
         return HStack(spacing: 10) {
             ArtworkView(track: track, cornerRadius: 8, size: 46)
@@ -588,11 +619,19 @@ struct ManualPlaylistTrackSearchSheet: View {
             Button {
                 preview.togglePreview(localTrack: track)
             } label: {
-                Image(systemName: isPreviewing ? "stop.fill" : "play.fill")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(isPreviewing ? theme.accentColor : .white)
-                    .frame(width: 34, height: 34)
-                    .liquidGlassCircle()
+                Group {
+                    if isLoadingPreview {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: isPreviewing ? "stop.fill" : "play.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(isPreviewing ? theme.accentColor : .white)
+                    }
+                }
+                .frame(width: 34, height: 34)
+                .background(Circle().fill(Color.white.opacity(0.08)))
             }
             .buttonStyle(.pressScale)
 
@@ -610,7 +649,7 @@ struct ManualPlaylistTrackSearchSheet: View {
             .disabled(isApplying)
         }
         .padding(10)
-        .liquidGlass(cornerRadius: 14)
+        .lplayCalmSurface(cornerRadius: 14)
     }
 
     private func runSearch() {

@@ -119,8 +119,6 @@ final class SearchSessionState: ObservableObject {
 struct RootTabView: View {
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
-    @EnvironmentObject private var downloads: DownloadManager
-    @EnvironmentObject private var effects: AudioEffectsEngine
     @EnvironmentObject private var theme: ThemeManager
 
     @Namespace private var tabPillNamespace
@@ -174,8 +172,6 @@ struct RootTabView: View {
                 legacyRoot(tabs: tabs)
             }
         }
-        .animation(theme.springAnimation, value: hasCurrentTrack)
-        .animation(theme.springAnimation, value: container.toastMessage)
         .environmentObject(navRouter)
         .onAppear {
             visitedTabs.insert(container.selectedTab)
@@ -241,12 +237,16 @@ struct RootTabView: View {
             .environment(\.bottomScrollClearance, 0)
             .background(nativeTabSwipeInstaller(tabs: tabs))
 
-            if let toast = container.toastMessage {
-                toastPill(toast)
-                    .padding(.bottom, hasCurrentTrack ? 124 : 74)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .zIndex(100)
+            ZStack(alignment: .bottom) {
+                if let toast = container.toastMessage {
+                    toastPill(toast)
+                        .padding(.bottom, hasCurrentTrack ? 124 : 74)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
+            .animation(theme.springAnimation, value: container.toastMessage)
+            .zIndex(100)
+            .allowsHitTesting(false)
         }
     }
 
@@ -256,7 +256,7 @@ struct RootTabView: View {
         let isFloatingBar = (theme.config.tabBarStyle == .floatingPill)
 
         return ZStack(alignment: .bottom) {
-            AppAmbientBackdrop(intensity: 0.85)
+            theme.backgroundColor.ignoresSafeArea()
 
             GeometryReader { geo in
                 let pageWidth = max(geo.size.width, 1)
@@ -298,13 +298,18 @@ struct RootTabView: View {
                     standardTabBar(tabs: tabs)
                 }
             }
+            .animation(theme.springAnimation, value: hasCurrentTrack)
 
-            if let toast = container.toastMessage {
-                toastPill(toast)
-                    .padding(.bottom, legacyBottomScrollClearance + 8)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .zIndex(100)
+            ZStack(alignment: .bottom) {
+                if let toast = container.toastMessage {
+                    toastPill(toast)
+                        .padding(.bottom, legacyBottomScrollClearance + 8)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
+            .animation(theme.springAnimation, value: container.toastMessage)
+            .zIndex(100)
+            .allowsHitTesting(false)
         }
     }
 
@@ -705,7 +710,7 @@ private struct TabSwipeGestureInstaller: UIViewRepresentable {
                     if view is UISlider || view is UITextField || view is UITextView || view is UISwitch {
                         return false
                     }
-                    let typeName = String(describing: type(of: view))
+                    let typeName = NSStringFromClass(type(of: view))
                     if typeName.contains("SwipeAction") {
                         return false
                     }
@@ -713,9 +718,6 @@ private struct TabSwipeGestureInstaller: UIViewRepresentable {
                         let isHorizontal = scrollView.contentSize.width > scrollView.bounds.width + 1
                             || (scrollView.alwaysBounceHorizontal && !scrollView.alwaysBounceVertical)
                         if isHorizontal {
-                            return false
-                        }
-                        if hasOpenSwipeAction(in: scrollView, depth: 0) {
                             return false
                         }
                     }
@@ -729,35 +731,20 @@ private struct TabSwipeGestureInstaller: UIViewRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
             if otherGestureRecognizer.view is UISlider { return false }
-            let otherName = String(describing: type(of: otherGestureRecognizer))
+            let otherName = NSStringFromClass(type(of: otherGestureRecognizer))
             if otherName.contains("SwipeAction") { return false }
             return false
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
             if otherGestureRecognizer.view is UISlider { return true }
-            let otherName = String(describing: type(of: otherGestureRecognizer))
+            let otherName = NSStringFromClass(type(of: otherGestureRecognizer))
             if otherName.contains("SwipeAction") { return true }
             if let scrollView = otherGestureRecognizer.view as? UIScrollView,
                scrollView.isScrollEnabled,
                (scrollView.contentSize.width > scrollView.bounds.width + 1
                 || (scrollView.alwaysBounceHorizontal && !scrollView.alwaysBounceVertical)) {
                 return true
-            }
-            return false
-        }
-
-        private func hasOpenSwipeAction(in view: UIView, depth: Int) -> Bool {
-            guard depth <= 4 else { return false }
-            for subview in view.subviews {
-                guard !subview.isHidden, subview.alpha > 0.01, subview.bounds.width > 1 else { continue }
-                let typeName = String(describing: type(of: subview))
-                if typeName.contains("SwipeAction") {
-                    return true
-                }
-                if hasOpenSwipeAction(in: subview, depth: depth + 1) {
-                    return true
-                }
             }
             return false
         }

@@ -34,7 +34,7 @@ struct HomeView: View {
                 AppAmbientBackdrop(intensity: 1.0)
 
                 ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 18) {
+                    LazyVStack(alignment: .leading, spacing: 18) {
                         topHeaderBar
                             .padding(.horizontal, 16)
                             .zIndex(2)

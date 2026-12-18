@@ -3,6 +3,7 @@ import Foundation
 actor YouTubeSessionContextStore {
     private var cachedVisitorData: String?
     private var lastVisitorInvalidatedAt: Date?
+    private var inFlightVisitorTask: Task<String?, Never>?
     private var cachedCipherOps: [CipherOp]?
     private var cipherFetchedAt: Date?
     private var cipherFailedAt: Date?
@@ -16,6 +17,8 @@ actor YouTubeSessionContextStore {
     func resetCaches() {
         cachedVisitorData = nil
         lastVisitorInvalidatedAt = nil
+        inFlightVisitorTask?.cancel()
+        inFlightVisitorTask = nil
         cachedCipherOps = nil
         cipherFetchedAt = nil
         cipherFailedAt = nil
@@ -28,6 +31,8 @@ actor YouTubeSessionContextStore {
         }
         lastVisitorInvalidatedAt = now
         cachedVisitorData = nil
+        inFlightVisitorTask?.cancel()
+        inFlightVisitorTask = nil
     }
 
     func getVisitorData(webRemixVersion: String, region: String) async -> String? {
@@ -37,35 +42,50 @@ actor YouTubeSessionContextStore {
         if let cached = cachedVisitorData, !cached.isEmpty {
             return cached
         }
-        guard let url = URL(string: "https://music.youtube.com/youtubei/v1/visitor_id?prettyPrint=false") else {
-            return nil
+        if let existingTask = inFlightVisitorTask {
+            return await existingTask.value
         }
-        let body: [String: Any] = [
-            "context": [
-                "client": [
-                    "clientName": "WEB_REMIX",
-                    "clientVersion": webRemixVersion,
-                    "hl": "en",
-                    "gl": region
+
+        let task = Task<String?, Never> {
+            guard let url = URL(string: "https://music.youtube.com/youtubei/v1/visitor_id?prettyPrint=false") else {
+                return nil
+            }
+            let body: [String: Any] = [
+                "context": [
+                    "client": [
+                        "clientName": "WEB_REMIX",
+                        "clientVersion": webRemixVersion,
+                        "hl": "en",
+                        "gl": region
+                    ]
                 ]
             ]
-        ]
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("67", forHTTPHeaderField: "X-YouTube-Client-Name")
-        req.setValue(webRemixVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
-        req.setValue("https://music.youtube.com", forHTTPHeaderField: "Origin")
-        req.timeoutInterval = 12
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("67", forHTTPHeaderField: "X-YouTube-Client-Name")
+            req.setValue(webRemixVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
+            req.setValue("https://music.youtube.com", forHTTPHeaderField: "Origin")
+            req.timeoutInterval = 12
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let respCtx = json["responseContext"] as? [String: Any],
-              let visitor = respCtx["visitorData"] as? String, !visitor.isEmpty else {
-            return nil
+            guard let (data, _) = try? await URLSession.shared.data(for: req),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let respCtx = json["responseContext"] as? [String: Any],
+                  let visitor = respCtx["visitorData"] as? String, !visitor.isEmpty else {
+                return nil
+            }
+            return visitor
         }
-        cachedVisitorData = visitor
+
+        inFlightVisitorTask = task
+        let visitor = await task.value
+        if inFlightVisitorTask == task {
+            inFlightVisitorTask = nil
+        }
+        if let visitor, !visitor.isEmpty, !task.isCancelled {
+            cachedVisitorData = visitor
+        }
         return visitor
     }
 
