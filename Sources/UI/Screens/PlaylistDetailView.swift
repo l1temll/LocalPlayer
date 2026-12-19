@@ -17,10 +17,16 @@ struct PlaylistDetailView: View {
     @State private var offlineCount: Int = 0
     @State private var failedCount: Int = 0
     @State private var totalDurationText: String = "0 мин"
-    @State private var hasStreamableNotOffline: Bool = false
+    @State private var queueableCount: Int = 0
     @State private var syncTask: Task<Void, Never>?
+    @State private var searchDebounceTask: Task<Void, Never>?
+    @State private var hasLoadedOnce: Bool = false
     @State private var showMissingSheet: Bool = false
     @State private var replacingTrack: Track?
+
+    private var livePlaylist: Playlist {
+        container.playlists.first(where: { $0.id == playlist.id }) ?? playlist
+    }
 
     private var totalIssueCount: Int {
         missingCount + failedCount
@@ -54,7 +60,7 @@ struct PlaylistDetailView: View {
                     }
 
                     VStack(spacing: 4) {
-                        Text(playlist.title)
+                        Text(livePlaylist.title)
                             .font(.system(size: 22, weight: .bold))
                             .foregroundStyle(theme.primaryTextColor)
                             .multilineTextAlignment(.center)
@@ -66,25 +72,25 @@ struct PlaylistDetailView: View {
 
                     HStack(spacing: 12) {
                         Button {
-                            player.playQueue(tracks, startIndex: 0, playlistID: playlist.id)
+                            player.playQueue(tracks, startIndex: 0, playlistID: livePlaylist.id)
                         } label: {
                             Label("Слушать", systemImage: "play.fill")
                                 .font(.system(size: 15, weight: .semibold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
-                                .liquidGlass(cornerRadius: 12)
+                                .lplayCalmSurface(cornerRadius: 12)
                                 .foregroundStyle(theme.accentColor)
                         }
                         .buttonStyle(.pressScale)
 
                         Button {
-                            player.playQueue(tracks, startIndex: 0, shuffled: true, playlistID: playlist.id)
+                            player.playQueue(tracks, startIndex: 0, shuffled: true, playlistID: livePlaylist.id)
                         } label: {
                             Label("Перемешать", systemImage: "shuffle")
                                 .font(.system(size: 15, weight: .semibold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
-                                .liquidGlass(cornerRadius: 12)
+                                .lplayCalmSurface(cornerRadius: 12)
                                 .foregroundStyle(theme.accentColor)
                         }
                         .buttonStyle(.pressScale)
@@ -109,17 +115,17 @@ struct PlaylistDetailView: View {
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 11)
-                            .liquidGlass(cornerRadius: 13)
+                            .lplayCalmSurface(cornerRadius: 13)
                         }
                         .buttonStyle(.pressScale)
                     }
 
-                    if hasStreamableNotOffline {
+                    if queueableCount > 0 {
                         Button {
                             downloads.enqueue(tracks)
                             container.showToast("Поставлено в очередь загрузки")
                         } label: {
-                            Label("Загрузить весь плейлист офлайн (\(tracks.count - offlineCount))", systemImage: "arrow.down.circle.fill")
+                            Label("Загрузить весь плейлист офлайн (\(queueableCount))", systemImage: "arrow.down.circle.fill")
                                 .font(.caption.weight(.semibold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 10)
@@ -158,21 +164,25 @@ struct PlaylistDetailView: View {
                                 replacingTrack = target
                             }
                         ) {
-                            player.playQueue(tracks, startIndex: realIdx, playlistID: playlist.id)
+                            player.playQueue(tracks, startIndex: realIdx, playlistID: livePlaylist.id)
                         }
                         .listRowBackground(Color.clear)
                         .listRowSeparatorTint(Color.white.opacity(0.08))
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
                                 container.deleteTrack(track)
-                                loadTracks()
+                                withAnimation(theme.springAnimation) {
+                                    optimisticallyRemoveTrack(id: track.id)
+                                }
                             } label: {
                                 Label("Удалить", systemImage: "trash")
                             }
 
                             Button {
-                                container.removeTrack(track, fromPlaylist: playlist)
-                                loadTracks()
+                                container.removeTrack(track, fromPlaylist: livePlaylist)
+                                withAnimation(theme.springAnimation) {
+                                    optimisticallyRemoveTrack(id: track.id)
+                                }
                             } label: {
                                 Label("Убрать из плейлиста", systemImage: "minus.circle")
                             }
@@ -200,7 +210,7 @@ struct PlaylistDetailView: View {
                         )
                     }
 
-                    if hasStreamableNotOffline {
+                    if queueableCount > 0 {
                         Button {
                             downloads.enqueue(tracks)
                             container.showToast("Поставлено в очередь загрузки")
@@ -209,7 +219,7 @@ struct PlaylistDetailView: View {
                         }
                     }
 
-                    if let src = playlist.sourceURL, !src.isEmpty {
+                    if let src = livePlaylist.sourceURL, !src.isEmpty {
                         Button {
                             refreshFromSource()
                         } label: {
@@ -230,7 +240,7 @@ struct PlaylistDetailView: View {
             }
         }
         .sheet(isPresented: $showMissingSheet) {
-            MissingPlaylistTracksView(playlist: playlist) {
+            MissingPlaylistTracksView(playlist: livePlaylist) {
                 loadTracks()
             }
             .environmentObject(container)
@@ -238,15 +248,19 @@ struct PlaylistDetailView: View {
             .environmentObject(theme)
         }
         .sheet(item: $replacingTrack) { track in
-            ManualPlaylistTrackSearchSheet(mode: .replaceTrack(playlists: [playlist], oldTrack: track)) {
+            ManualPlaylistTrackSearchSheet(mode: .replaceTrack(playlists: [livePlaylist], oldTrack: track)) {
                 loadTracks()
             }
             .environmentObject(container)
             .environmentObject(theme)
         }
         .onAppear { loadTracks() }
+        .onDisappear {
+            syncTask?.cancel()
+            searchDebounceTask?.cancel()
+        }
         .onChange(of: searchQuery) { _, newValue in
-            applySearchFilter(query: newValue)
+            scheduleSearchFilter(query: newValue)
         }
         .onChange(of: container.playlists) { _, _ in
             loadTracks()
@@ -260,13 +274,13 @@ struct PlaylistDetailView: View {
         offlineCount: Int,
         failedCount: Int,
         totalDurationText: String,
-        hasStreamableNotOffline: Bool,
+        queueableCount: Int,
         indexByID: [String: Int]
     ) {
         var offline = 0
         var failed = 0
         var totalSec = 0.0
-        var streamableNotOffline = false
+        var queueable = 0
         var map: [String: Int] = [:]
         map.reserveCapacity(list.count)
 
@@ -274,8 +288,8 @@ struct PlaylistDetailView: View {
             map[t.id] = i
             if t.isAvailableOffline {
                 offline += 1
-            } else if t.canStream {
-                streamableNotOffline = true
+            } else if t.canStream && (t.downloadState == .notDownloaded || t.downloadState == .failed) {
+                queueable += 1
             }
             if t.downloadState == .failed {
                 failed += 1
@@ -285,7 +299,7 @@ struct PlaylistDetailView: View {
 
         let mins = Int(totalSec) / 60
         let durText = mins >= 60 ? "\(mins / 60) ч \(mins % 60) мин" : "\(mins) мин"
-        return (offline, failed, durText, streamableNotOffline, map)
+        return (offline, failed, durText, queueable, map)
     }
 
     nonisolated private static func filterTracks(_ list: [Track], query: String) -> [Track] {
@@ -298,67 +312,95 @@ struct PlaylistDetailView: View {
         }
     }
 
+    private func optimisticallyRemoveTrack(id: String) {
+        let updated = tracks.filter { $0.id != id }
+        let metrics = Self.computeMetrics(for: updated)
+        tracks = updated
+        offlineCount = metrics.offlineCount
+        failedCount = metrics.failedCount
+        totalDurationText = metrics.totalDurationText
+        queueableCount = metrics.queueableCount
+        indexByID = metrics.indexByID
+        filteredTracks = Self.filterTracks(updated, query: searchQuery)
+    }
+
     private func loadTracks() {
         syncTask?.cancel()
-        let pid = playlist.id
+        let pid = livePlaylist.id
         let query = searchQuery
-        syncTask = Task {
-            let result = await Task.detached(priority: .utility) { () -> ([Track], Int, Int, Int, String, Bool, [String: Int], [Track]) in
-                let fetched = DatabaseManager.shared.fetchTracks(inPlaylist: pid)
-                let missing = DatabaseManager.shared.fetchMissingTracks(inPlaylist: pid).count
-                let metrics = Self.computeMetrics(for: fetched)
-                let filtered = Self.filterTracks(fetched, query: query)
-                return (fetched, missing, metrics.offlineCount, metrics.failedCount, metrics.totalDurationText, metrics.hasStreamableNotOffline, metrics.indexByID, filtered)
-            }.value
+        syncTask = Task.detached(priority: .utility) {
             guard !Task.isCancelled else { return }
-            tracks = result.0
-            missingCount = result.1
-            offlineCount = result.2
-            failedCount = result.3
-            totalDurationText = result.4
-            hasStreamableNotOffline = result.5
-            indexByID = result.6
-            filteredTracks = result.7
+            let fetched = DatabaseManager.shared.fetchTracks(inPlaylist: pid)
+            guard !Task.isCancelled else { return }
+            let missing = DatabaseManager.shared.fetchMissingTracks(inPlaylist: pid).count
+            let metrics = Self.computeMetrics(for: fetched)
+            let filtered = Self.filterTracks(fetched, query: query)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled else { return }
+                tracks = fetched
+                missingCount = missing
+                offlineCount = metrics.offlineCount
+                failedCount = metrics.failedCount
+                totalDurationText = metrics.totalDurationText
+                queueableCount = metrics.queueableCount
+                indexByID = metrics.indexByID
+                filteredTracks = filtered
+                hasLoadedOnce = true
+            }
         }
     }
 
     private func syncTracksInMemory(from allTracks: [Track]) {
         let currentTracks = tracks
         guard !currentTracks.isEmpty else {
-            loadTracks()
+            if !hasLoadedOnce {
+                loadTracks()
+            }
             return
         }
         syncTask?.cancel()
         let query = searchQuery
-        syncTask = Task {
-            let result = await Task.detached(priority: .utility) { () -> ([Track], Int, Int, String, Bool, [String: Int], [Track]) in
-                let lookup = Dictionary(uniqueKeysWithValues: allTracks.map { ($0.id, $0) })
-                let updated = currentTracks.compactMap { lookup[$0.id] }
-                let metrics = Self.computeMetrics(for: updated)
-                let filtered = Self.filterTracks(updated, query: query)
-                return (updated, metrics.offlineCount, metrics.failedCount, metrics.totalDurationText, metrics.hasStreamableNotOffline, metrics.indexByID, filtered)
-            }.value
+        syncTask = Task.detached(priority: .utility) {
             guard !Task.isCancelled else { return }
-            tracks = result.0
-            offlineCount = result.1
-            failedCount = result.2
-            totalDurationText = result.3
-            hasStreamableNotOffline = result.4
-            indexByID = result.5
-            filteredTracks = result.6
+            let lookup = Dictionary(uniqueKeysWithValues: allTracks.map { ($0.id, $0) })
+            let updated = currentTracks.compactMap { lookup[$0.id] }
+            let metrics = Self.computeMetrics(for: updated)
+            let filtered = Self.filterTracks(updated, query: query)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled else { return }
+                tracks = updated
+                offlineCount = metrics.offlineCount
+                failedCount = metrics.failedCount
+                totalDurationText = metrics.totalDurationText
+                queueableCount = metrics.queueableCount
+                indexByID = metrics.indexByID
+                filteredTracks = filtered
+            }
         }
     }
 
-    private func applySearchFilter(query: String) {
-        filteredTracks = Self.filterTracks(tracks, query: query)
+    private func scheduleSearchFilter(query: String) {
+        searchDebounceTask?.cancel()
+        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            filteredTracks = tracks
+            return
+        }
+        searchDebounceTask = Task {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled else { return }
+            filteredTracks = Self.filterTracks(tracks, query: query)
+        }
     }
 
     private func refreshFromSource() {
         guard !isRefreshing else { return }
         isRefreshing = true
+        let target = livePlaylist
         Task {
             do {
-                _ = try await container.refreshPlaylist(playlist)
+                _ = try await container.refreshPlaylist(target)
                 await MainActor.run {
                     isRefreshing = false
                     loadTracks()

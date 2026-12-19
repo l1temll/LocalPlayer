@@ -3,7 +3,6 @@ import SwiftUI
 struct TrackRowView: View {
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
-    @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var theme: ThemeManager
     @EnvironmentObject private var navRouter: AppNavigationRouter
 
@@ -112,23 +111,35 @@ struct TrackRowView: View {
 
             if cfg.showRowMenuButton {
                 Menu {
-                    trackMenuItems
+                    TrackRowMenuItems(track: track, onReplaceTrack: onReplaceTrack)
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 32)
+                        .frame(width: 42, height: 42)
                         .contentShape(Rectangle())
                 }
             }
         }
         .contextMenu {
-            trackMenuItems
+            TrackRowMenuItems(track: track, onReplaceTrack: onReplaceTrack)
         }
     }
+}
 
-    @ViewBuilder
-    private var trackMenuItems: some View {
+private struct TrackRowMenuItems: View {
+    @EnvironmentObject private var container: AppContainer
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var navRouter: AppNavigationRouter
+
+    let track: Track
+    let onReplaceTrack: ((Track) -> Void)?
+
+    var body: some View {
+        let artistChoices = container.artistChoices(for: track)
+        let fav = container.isFavorite(track.id)
+        let fb = container.feedback(for: track.id)
+
         Button {
             player.enqueueNext(track)
             container.showToast("Играет следующим")
@@ -150,7 +161,6 @@ struct TrackRowView: View {
             }
         }
 
-        let artistChoices = container.artistChoices(for: track)
         if artistChoices.count > 1 {
             Menu {
                 ForEach(artistChoices) { choice in
@@ -173,13 +183,13 @@ struct TrackRowView: View {
 
         if track.isAvailableOffline && track.canStream {
             Button(role: .destructive) {
-                downloads.removeOfflineCopy(for: track)
+                DownloadManager.shared.removeOfflineCopy(for: track)
             } label: {
                 Label("Удалить загрузку", systemImage: "trash")
             }
         } else if track.canStream {
             Button {
-                downloads.enqueue([track])
+                DownloadManager.shared.enqueue([track])
             } label: {
                 Label("Загрузить", systemImage: "arrow.down.circle")
             }
@@ -188,11 +198,9 @@ struct TrackRowView: View {
         Button {
             container.toggleFavorite(track)
         } label: {
-            let fav = container.isFavorite(track.id)
             Label(fav ? "Убрать из Избранного" : "В Избранное", systemImage: fav ? "star.slash" : "star")
         }
 
-        let fb = container.feedback(for: track.id)
         Button {
             container.toggleLike(trackID: track.id)
         } label: {

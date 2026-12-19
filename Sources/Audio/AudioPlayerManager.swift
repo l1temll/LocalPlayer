@@ -116,6 +116,9 @@ final class AudioPlayerManager: ObservableObject {
     private var activeLoadToken = UUID()
     private var autoSkipTask: Task<Void, Never>?
     private var waveEnrichTask: Task<Void, Never>?
+    private var refillWaveTask: Task<Void, Never>?
+    private var refillWaveToken = UUID()
+    private var artworkTask: Task<Void, Never>?
     private var avFadeTask: Task<Void, Never>?
     private var crossfadeTask: Task<Void, Never>?
     private var isCrossfading = false
@@ -224,6 +227,9 @@ final class AudioPlayerManager: ObservableObject {
             self.nextTrack(userInitiated: false)
         }
 
+        // Pre-warm AudioBeatStore and its non-isolated bridge on MainActor before any audio tap runs.
+        _ = AudioBeatStore.shared
+
         prepareAudioSessionCategory()
         configureRemoteCommands()
         observeAudioInterruptions()
@@ -247,13 +253,15 @@ final class AudioPlayerManager: ObservableObject {
 
     private func activateAudioSession() {
         DownloadManager.shared.stopBackgroundAudioKeepAlive(deactivateSession: false)
-        guard !isAudioSessionActive else { return }
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [])
+            if !isAudioSessionActive || session.category != .playback {
+                try session.setCategory(.playback, mode: .default, options: [])
+            }
             try session.setActive(true)
             isAudioSessionActive = true
         } catch {
+            isAudioSessionActive = false
             print("AVAudioSession activate error: \(error)")
         }
     }
@@ -276,14 +284,16 @@ final class AudioPlayerManager: ObservableObject {
             let optionsVal = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsVal)
 
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self = self else { return }
                 switch type {
                 case .began:
-                    self.wasPlayingBeforeInterruption = self.isPlaying
-                    if self.isPlaying {
-                        self.pause()
+                    self.isAudioSessionActive = false
+                    let wasPlaying = self.isPlaying
+                    if wasPlaying {
+                        self.pause(fadeDuration: 0)
                     }
+                    self.wasPlayingBeforeInterruption = wasPlaying
                 case .ended:
                     let shouldResume = self.wasPlayingBeforeInterruption && options.contains(.shouldResume)
                     self.wasPlayingBeforeInterruption = false
@@ -306,8 +316,8 @@ final class AudioPlayerManager: ObservableObject {
                   let reason = AVAudioSession.RouteChangeReason(rawValue: reasonVal) else { return }
 
             if reason == .oldDeviceUnavailable {
-                Task { @MainActor [weak self] in
-                    self?.pause()
+                MainActor.assumeIsolated {
+                    self?.pause(fadeDuration: 0)
                 }
             }
         }
@@ -317,11 +327,21 @@ final class AudioPlayerManager: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self = self else { return }
+                let wasPlaying = self.isPlaying
+                let resumeTime = self.currentTime
                 self.isAudioSessionActive = false
+                self.effectsEngine.resetAfterMediaServicesReset()
+                self.primaryPlayer.pause()
+                self.primaryPlayer.replaceCurrentItem(with: nil)
+                self.secondaryPlayer.pause()
+                self.secondaryPlayer.replaceCurrentItem(with: nil)
                 self.prepareAudioSessionCategory()
-                if self.isPlaying {
+                if self.currentTrack != nil {
+                    self.pendingRestoreTime = resumeTime > 0.5 ? resumeTime : nil
+                    self.loadAndPlayCurrent(autoPlay: wasPlaying)
+                } else if wasPlaying {
                     self.activateAudioSession()
                 }
                 self.updateNowPlayingInfo()
@@ -411,10 +431,16 @@ final class AudioPlayerManager: ObservableObject {
         pendingRestoreTime = nil
         autoSkipTask?.cancel()
         waveEnrichTask?.cancel()
+        refillWaveTask?.cancel()
+        refillWaveTask = nil
+        refillWaveToken = UUID()
+        isRefillingWave = false
         smartShuffleTask?.cancel()
         sessionAdaptTask?.cancel()
         cancelCrossfade()
         unplayableTrackIDs.removeAll()
+        scFallbackStreamAttemptedKeys.removeAll()
+        brokenOfflineRecoveredKeys.removeAll()
         invalidateAllPrefetch()
         resetWatchdogState()
 
@@ -634,6 +660,7 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func play() {
+        wasPlayingBeforeInterruption = false
         if isUsingEffectsEngine {
             activateAudioSession()
             effectsEngine.play(fadeDuration: 0.25)
@@ -665,6 +692,15 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func pause() {
+        pause(fadeDuration: 0.25)
+    }
+
+    func pause(fadeDuration: Double) {
+        loadTask?.cancel()
+        loadTask = nil
+        activeLoadToken = UUID()
+        isLoadingStream = false
+        wasPlayingBeforeInterruption = false
         autoSkipTask?.cancel()
         streamReadyTimeoutTask?.cancel()
         streamReadyTimeoutTask = nil
@@ -677,10 +713,17 @@ final class AudioPlayerManager: ObservableObject {
         stopEngineTimeTask()
         resetWatchdogState()
 
+        let safeFade = (fadeDuration.isFinite && fadeDuration > 0) ? fadeDuration : 0
         if isUsingEffectsEngine {
-            effectsEngine.pause(fadeDuration: 0.25)
+            effectsEngine.pause(fadeDuration: safeFade)
+        } else if safeFade > 0 {
+            fadeAVPlayerVolume(activePlayer, from: activePlayer.volume, to: 0.0, duration: safeFade, pauseAfterFade: true)
         } else {
-            fadeAVPlayerVolume(activePlayer, from: activePlayer.volume, to: 0.0, duration: 0.25, pauseAfterFade: true)
+            avFadeTask?.cancel()
+            avFadeTask = nil
+            fadeGeneration = UUID()
+            activePlayer.pause()
+            activePlayer.volume = currentTrackSoundCheckLinear
         }
         updateNowPlayingInfo()
         persistQueueState()
@@ -689,20 +732,31 @@ final class AudioPlayerManager: ObservableObject {
     func stop() {
         flushListeningEvent(wasSkipped: false)
         queueGeneration = UUID()
+        activeLoadToken = UUID()
         loadTask?.cancel()
+        loadTask = nil
         autoSkipTask?.cancel()
         streamReadyTimeoutTask?.cancel()
         streamReadyTimeoutTask = nil
         waveEnrichTask?.cancel()
+        refillWaveTask?.cancel()
+        refillWaveTask = nil
+        refillWaveToken = UUID()
+        isRefillingWave = false
+        artworkTask?.cancel()
+        artworkTask = nil
         smartShuffleTask?.cancel()
         sessionAdaptTask?.cancel()
         persistQueueTask?.cancel()
         persistQueueTask = nil
         cancelCrossfade()
         avFadeTask?.cancel()
+        avFadeTask = nil
         stopWatchdog()
         stopEngineTimeTask()
         unplayableTrackIDs.removeAll()
+        scFallbackStreamAttemptedKeys.removeAll()
+        brokenOfflineRecoveredKeys.removeAll()
         invalidateAllPrefetch()
         endResolveBackgroundTask()
         endTransitionBackgroundTask()
@@ -732,7 +786,9 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        let target = max(0, min(seconds, max(duration, 0)))
+        cancelCrossfade()
+        let safeSeconds = seconds.isFinite ? seconds : 0
+        let target = max(0, min(safeSeconds, max(duration, 0)))
         lastObservedTime = target
         stalledSince = nil
         if isUsingEffectsEngine {
@@ -749,31 +805,43 @@ final class AudioPlayerManager: ObservableObject {
             persistQueueState()
             return
         }
+        let token = activeLoadToken
+        let trackID = currentTrack?.id
         let cm = CMTime(seconds: target, preferredTimescale: 600)
-        activePlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        activePlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            guard finished else { return }
             Task { @MainActor [weak self] in
-                self?.progressStore.setExact(currentTime: target)
-                self?.lastObservedTime = target
-                self?.stalledSince = nil
-                self?.updateNowPlayingInfo()
-                self?.persistQueueState()
+                guard let self = self,
+                      self.activeLoadToken == token,
+                      self.currentTrack?.id == trackID else { return }
+                self.progressStore.setExact(currentTime: target)
+                self.lastObservedTime = target
+                self.stalledSince = nil
+                self.updateNowPlayingInfo()
+                self.persistQueueState()
             }
         }
     }
 
     func syncEffectsStateIfNeeded() {
         guard let track = currentTrack else { return }
-        let wantsEffects = effectsEngine.config.isEffectActive && track.relativeAudioPath != nil
+        let fileURL = track.relativeAudioPath.map { StorageManager.shared.resolveAudioURL(relativePath: $0) }
+        let hasReadableFile = fileURL.map { FileManager.default.isReadableFile(atPath: $0.path) } ?? false
+        let wantsEffects = effectsEngine.config.isEffectActive && hasReadableFile
+        let desiredRate = currentEffectiveAVPlayerRate()
+
         if wantsEffects != isUsingEffectsEngine {
             let resumeTime = currentTime
             let wasPlaying = isPlaying
             pendingRestoreTime = resumeTime
             loadAndPlayCurrent(autoPlay: wasPlaying)
         } else if !isUsingEffectsEngine {
-            let rate = currentEffectiveAVPlayerRate()
-            activePlayer.currentItem?.audioTimePitchAlgorithm = abs(rate - 1.0) > 0.01 ? .varispeed : .timeDomain
-            if isPlaying {
-                activePlayer.rate = rate
+            let desiredAlgo: AVAudioTimePitchAlgorithm = abs(desiredRate - 1.0) > 0.01 ? .varispeed : .timeDomain
+            if let item = activePlayer.currentItem, item.audioTimePitchAlgorithm != desiredAlgo {
+                item.audioTimePitchAlgorithm = desiredAlgo
+            }
+            if isPlaying && abs(activePlayer.rate - desiredRate) > 0.005 {
+                activePlayer.rate = desiredRate
             }
         }
         updateNowPlayingInfo()
@@ -825,7 +893,7 @@ final class AudioPlayerManager: ObservableObject {
 
         if isUsingEffectsEngine {
             effectsEngine.setNormalizationGainDB(norm.gainDB)
-        } else if !isCrossfading {
+        } else if !isCrossfading && avFadeTask == nil {
             activePlayer.volume = avVol
         }
     }
@@ -854,10 +922,23 @@ final class AudioPlayerManager: ObservableObject {
     // MARK: - Crossfade Logic
 
     private func cancelCrossfade() {
+        let wasCrossfading = isCrossfading
         crossfadeTask?.cancel()
         crossfadeTask = nil
         isCrossfading = false
         crossfadedFromTrackID = nil
+        if wasCrossfading {
+            if isUsingEffectsEngine {
+                primaryPlayer.pause()
+                primaryPlayer.replaceCurrentItem(with: nil)
+                secondaryPlayer.pause()
+                secondaryPlayer.replaceCurrentItem(with: nil)
+            } else {
+                inactivePlayer.pause()
+                inactivePlayer.replaceCurrentItem(with: nil)
+                effectsEngine.stop()
+            }
+        }
         primaryPlayer.volume = currentTrackSoundCheckLinear
         secondaryPlayer.volume = currentTrackSoundCheckLinear
         effectsEngine.setMasterVolume(1.0)
@@ -868,7 +949,9 @@ final class AudioPlayerManager: ObservableObject {
               repeatMode != .one,
               !isCrossfading,
               duration > crossfadeSeconds + 3.0 else { return }
-        let remaining = duration - currentTime
+        let rawRemaining = duration - currentTime
+        let effectiveRate = isUsingEffectsEngine ? Double(max(effectsEngine.config.speedRate, 0.6)) : 1.0
+        let remaining = rawRemaining / effectiveRate
         guard remaining > 0.2 && remaining <= crossfadeSeconds else { return }
         guard let cur = currentTrack, crossfadedFromTrackID != cur.id else { return }
         guard let nextIdx = resolveNextTrackIndex() else { return }
@@ -930,10 +1013,11 @@ final class AudioPlayerManager: ObservableObject {
                 updateNowPlayingInfo()
                 persistQueueState()
                 schedulePrefetchAfterStart()
-                Task { @MainActor [weak self] in
+                crossfadeTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: UInt64((fadeDuration + 0.2) * 1_000_000_000))
-                    self?.isCrossfading = false
-                    self?.crossfadedFromTrackID = nil
+                    guard let self = self, !Task.isCancelled else { return }
+                    self.isCrossfading = false
+                    self.crossfadedFromTrackID = nil
                 }
                 return true
             } catch {
@@ -943,7 +1027,41 @@ final class AudioPlayerManager: ObservableObject {
             }
         }
 
-        // Case 2: Resolve AVPlayerItem for next track (offline / warmed / cached asset / local HLS)
+        // Case 2a: AVPlayer -> AudioEffectsEngine (check BEFORE consuming AVPlayerItem preloads)
+        if nextWantsEngine, let fileURL = nextRelURL, !isUsingEffectsEngine {
+            isCrossfading = true
+            let outgoingPlayer = activePlayer
+            let outgoingStartVol = outgoingPlayer.volume
+            flushListeningEvent(wasSkipped: false)
+            currentIndex = nextIdx
+            progressStore.setExact(currentTime: 0, duration: nextTrack.duration)
+            refreshCurrentArtwork(for: nextTrack)
+            startTelemetry(for: nextTrack.id)
+            let fmt = nextTrack.format.isEmpty ? fileURL.pathExtension.uppercased() : nextTrack.format
+            playbackBadge = "Офлайн • \(fmt) • EQ"
+
+            do {
+                isUsingEffectsEngine = true
+                updateSoundCheckParameters(for: nextTrack, isStream: false)
+                try effectsEngine.loadAndPlay(url: fileURL, startTime: 0, autoPlay: true, fadeInDuration: fadeDuration)
+                currentLoadIsOffline = true
+                scheduleLazyLoudnessAnalysisIfNeeded(for: nextTrack)
+                startWatchdogIfNeeded()
+                startEngineTimeTaskIfNeeded()
+                updateNowPlayingInfo()
+                runDualCrossfadeAVToEngine(outgoing: outgoingPlayer, from: outgoingStartVol, duration: fadeDuration)
+                persistQueueState()
+                schedulePrefetchAfterStart()
+                return true
+            } catch {
+                isUsingEffectsEngine = false
+                isCrossfading = false
+                loadAndPlayCurrent(autoPlay: true)
+                return false
+            }
+        }
+
+        // Case 2b: Resolve AVPlayerItem for next track (offline / warmed / cached asset / local HLS)
         var nextItem: AVPlayerItem?
         var nextBadge = ""
         var nextIsOffline = false
@@ -974,42 +1092,12 @@ final class AudioPlayerManager: ObservableObject {
             nextIsOffline = true
         }
 
-        if nextWantsEngine, let fileURL = nextRelURL, !isUsingEffectsEngine {
-            isCrossfading = true
-            let outgoingPlayer = activePlayer
-            flushListeningEvent(wasSkipped: false)
-            currentIndex = nextIdx
-            progressStore.setExact(currentTime: 0, duration: nextTrack.duration)
-            refreshCurrentArtwork(for: nextTrack)
-            startTelemetry(for: nextTrack.id)
-            let fmt = nextTrack.format.isEmpty ? fileURL.pathExtension.uppercased() : nextTrack.format
-            playbackBadge = "Офлайн • \(fmt) • EQ"
-
-            do {
-                updateSoundCheckParameters(for: nextTrack, isStream: false)
-                try effectsEngine.loadAndPlay(url: fileURL, startTime: 0, autoPlay: true, fadeInDuration: fadeDuration)
-                isUsingEffectsEngine = true
-                currentLoadIsOffline = true
-                scheduleLazyLoudnessAnalysisIfNeeded(for: nextTrack)
-                startWatchdogIfNeeded()
-                startEngineTimeTaskIfNeeded()
-                updateNowPlayingInfo()
-                runDualCrossfadeAVToEngine(outgoing: outgoingPlayer, duration: fadeDuration)
-                persistQueueState()
-                schedulePrefetchAfterStart()
-                return true
-            } catch {
-                isCrossfading = false
-                loadAndPlayCurrent(autoPlay: true)
-                return false
-            }
-        }
-
         guard let incomingItem = nextItem else { return false }
 
         isCrossfading = true
         let wasFromEngine = isUsingEffectsEngine
         let outgoingPlayer = activePlayer
+        let outgoingStartVol = wasFromEngine ? Float(1.0) : outgoingPlayer.volume
         let incomingPlayer = inactivePlayer
 
         flushListeningEvent(wasSkipped: false)
@@ -1019,6 +1107,8 @@ final class AudioPlayerManager: ObservableObject {
         startTelemetry(for: nextTrack.id)
         playbackBadge = nextBadge
         currentLoadIsOffline = nextIsOffline
+        // Flip backend flag BEFORE updating Sound Check so Engine -> AVPlayer configures AVPlayer volume cleanly
+        isUsingEffectsEngine = false
         updateSoundCheckParameters(for: nextTrack, isStream: !nextIsOffline)
         if nextIsOffline {
             scheduleLazyLoudnessAnalysisIfNeeded(for: nextTrack)
@@ -1030,7 +1120,6 @@ final class AudioPlayerManager: ObservableObject {
         incomingItem.audioTimePitchAlgorithm = abs(rate - 1.0) > 0.01 ? .varispeed : .timeDomain
 
         usingPrimaryPlayer.toggle()
-        isUsingEffectsEngine = false
         stopEngineTimeTask()
         startWatchdogIfNeeded()
         clearItemObservers()
@@ -1054,7 +1143,7 @@ final class AudioPlayerManager: ObservableObject {
                 if wasFromEngine {
                     self?.effectsEngine.setMasterVolume(1.0 - smooth)
                 } else {
-                    outgoingPlayer.volume = targetIncomingVol * (1.0 - smooth)
+                    outgoingPlayer.volume = outgoingStartVol * (1.0 - smooth)
                 }
                 incomingPlayer.volume = targetIncomingVol * smooth
             }
@@ -1076,21 +1165,22 @@ final class AudioPlayerManager: ObservableObject {
         return true
     }
 
-    private func runDualCrossfadeAVToEngine(outgoing: AVPlayer, duration fadeDuration: Double) {
+    private func runDualCrossfadeAVToEngine(outgoing: AVPlayer, from startVolume: Float, duration fadeDuration: Double) {
         let steps = max(Int(fadeDuration * 20), 6)
         let stepNs = UInt64((fadeDuration / Double(steps)) * 1_000_000_000)
+        let safeStartVol = startVolume.isFinite ? min(max(startVolume, 0), 1) : 1.0
         crossfadeTask = Task { @MainActor [weak self] in
             for step in 1...steps {
                 try? await Task.sleep(nanoseconds: stepNs)
                 if Task.isCancelled { return }
                 let t = Float(step) / Float(steps)
                 let smooth = t * t * (3 - 2 * t)
-                outgoing.volume = 1.0 - smooth
+                outgoing.volume = safeStartVol * (1.0 - smooth)
             }
             guard let self = self, !Task.isCancelled else { return }
             outgoing.pause()
             outgoing.replaceCurrentItem(with: nil)
-            outgoing.volume = 1.0
+            outgoing.volume = self.currentTrackSoundCheckLinear
             self.isCrossfading = false
             self.crossfadedFromTrackID = nil
         }
@@ -1525,6 +1615,8 @@ final class AudioPlayerManager: ObservableObject {
         isRefillingWave = true
 
         let generation = queueGeneration
+        let refillToken = UUID()
+        refillWaveToken = refillToken
         let mode = activeWaveMode ?? .myWave
         let seed = currentTrack
         let isOnline = (NetworkQualityMonitor.shared.mode == .online)
@@ -1534,10 +1626,13 @@ final class AudioPlayerManager: ObservableObject {
         let recentQueueIDs = Set(queueItems.suffix(30).map(\.track.id))
         let recentQueueDedupKeys = Set(queueItems.suffix(45).map(\.track.dedupKey))
 
-        Task.detached(priority: .utility) { [weak self] in
+        refillWaveTask?.cancel()
+        refillWaveTask = Task.detached(priority: .utility) { [weak self] in
             defer {
                 Task { @MainActor [weak self] in
-                    self?.isRefillingWave = false
+                    guard let self = self, self.refillWaveToken == refillToken else { return }
+                    self.isRefillingWave = false
+                    self.refillWaveTask = nil
                 }
             }
 
@@ -1893,11 +1988,14 @@ final class AudioPlayerManager: ObservableObject {
             self.artworkColors = cachedColors
         }
 
-        Task.detached(priority: .utility) { [weak self] in
+        artworkTask?.cancel()
+        artworkTask = Task.detached(priority: .utility) { [weak self] in
+            guard !Task.isCancelled else { return }
             let extracted = ArtworkColorExtractor.extractColors(from: img, trackID: trackID, fallbackAccent: fallback)
+            guard !Task.isCancelled else { return }
             let mediaArtwork = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
             await MainActor.run { [weak self] in
-                guard let self = self, self.currentTrack?.id == trackID else { return }
+                guard let self = self, !Task.isCancelled, self.currentTrack?.id == trackID else { return }
                 self.artworkColors = extracted
                 self.cachedNowPlayingArtwork = (trackID, mediaArtwork)
                 self.updateNowPlayingInfo()
@@ -1911,6 +2009,9 @@ final class AudioPlayerManager: ObservableObject {
         let artRemote = track.artworkRemoteURL
         let fallback = ThemeManager.shared.accentColor
 
+        artworkTask?.cancel()
+        artworkTask = nil
+
         if let rel = relPath, let cachedImg = StorageManager.shared.cachedArtwork(relativePath: rel) {
             applyCachedArtworkInBackground(cachedImg, for: trackID)
             return
@@ -1921,7 +2022,7 @@ final class AudioPlayerManager: ObservableObject {
         self.artworkColors = ArtworkColorExtractor.cachedColors(for: trackID) ?? [Color(red: 0.18, green: 0.18, blue: 0.24), Color(white: 0.08)]
 
         let isConnected = NetworkMonitor.shared.isConnected
-        Task.detached(priority: .utility) { [weak self] in
+        artworkTask = Task.detached(priority: .utility) { [weak self] in
             var resolvedImg: UIImage?
             if let rel = relPath {
                 resolvedImg = StorageManager.shared.loadArtwork(relativePath: rel)
@@ -1933,11 +2034,12 @@ final class AudioPlayerManager: ObservableObject {
                     resolvedImg = StorageManager.shared.loadArtwork(relativePath: savedRel)
                 }
             }
-            guard let img = resolvedImg else { return }
+            guard !Task.isCancelled, let img = resolvedImg else { return }
             let extracted = ArtworkColorExtractor.extractColors(from: img, trackID: trackID, fallbackAccent: fallback)
+            guard !Task.isCancelled else { return }
             let mediaArtwork = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
             await MainActor.run { [weak self] in
-                guard let self = self, self.currentTrack?.id == trackID else { return }
+                guard let self = self, !Task.isCancelled, self.currentTrack?.id == trackID else { return }
                 self.currentArtworkImage = img
                 self.artworkColors = extracted
                 self.cachedNowPlayingArtwork = (trackID, mediaArtwork)
@@ -2452,7 +2554,10 @@ final class AudioPlayerManager: ObservableObject {
         resetWatchdogState()
         prunePreloadedItemsBehindCurrent()
 
+        let wantsEffects = effectsEngine.config.isEffectActive
         if !forceStream,
+           !wantsEffects,
+           queuedTrack.relativeAudioPath == nil,
            let preloaded = preloadedItems.removeValue(forKey: queuedTrack.id),
            preloaded.status != .failed {
             let badge = preloadedBadges.removeValue(forKey: queuedTrack.id)
@@ -2463,25 +2568,31 @@ final class AudioPlayerManager: ObservableObject {
             isUsingEffectsEngine = false
             currentLoadIsOffline = false
             playbackBadge = badge
+            endResolveBackgroundTask()
             attachAndPlay(item: preloaded, track: queuedTrack, autoPlay: autoPlay)
             schedulePrefetchAfterStart()
             return
         }
 
-        if !forceStream, let warmed = takeWarmedNextItem(for: queuedTrack.id) {
+        if !forceStream,
+           !wantsEffects,
+           queuedTrack.relativeAudioPath == nil,
+           let warmed = takeWarmedNextItem(for: queuedTrack.id) {
             effectsEngine.stop()
             isUsingEffectsEngine = false
             currentLoadIsOffline = false
             playbackBadge = warmed.badge
+            endResolveBackgroundTask()
             attachAndPlay(item: warmed.item, track: queuedTrack, autoPlay: autoPlay)
             schedulePrefetchAfterStart()
             return
         }
 
-        let effectsActive = effectsEngine.config.isEffectActive
+        let effectsActive = wantsEffects
         loadTask = Task.detached(priority: .utility) { [weak self] in
             let freshTrack = forceStream ? queuedTrack : (DatabaseManager.shared.fetchTrack(id: queuedTrack.id) ?? queuedTrack)
             var resolvedLocalFileURL: URL?
+            var resolvedAudioFile: AVAudioFile?
             var resolvedCanUseEffects = false
             var resolvedHLSURL: URL?
             var preparedTapMix: AVMutableAudioMix?
@@ -2492,7 +2603,8 @@ final class AudioPlayerManager: ObservableObject {
                     if FileManager.default.fileExists(atPath: fileURL.path) {
                         resolvedLocalFileURL = fileURL
                         if effectsActive {
-                            resolvedCanUseEffects = (try? AVAudioFile(forReading: fileURL)) != nil
+                            resolvedAudioFile = try? AVAudioFile(forReading: fileURL)
+                            resolvedCanUseEffects = (resolvedAudioFile != nil)
                         }
                         if !resolvedCanUseEffects {
                             preparedTapMix = await AudioTapProcessor.buildAudioMix(for: AVURLAsset(url: fileURL))
@@ -2520,12 +2632,18 @@ final class AudioPlayerManager: ObservableObject {
 
             if Task.isCancelled { return }
             let finalPreparedMix = preparedTapMix
+            let finalAudioFile = resolvedAudioFile
             await MainActor.run { [weak self] in
                 guard let self = self,
                       self.queueGeneration == generation,
                       self.activeLoadToken == loadToken,
                       self.queueItems.indices.contains(self.currentIndex),
-                      self.queueItems[self.currentIndex].track.id == freshTrack.id else { return }
+                      self.queueItems[self.currentIndex].track.id == freshTrack.id else {
+                    if let self = self, self.activeLoadToken == loadToken {
+                        self.endResolveBackgroundTask()
+                    }
+                    return
+                }
 
                 if self.queueItems[self.currentIndex].track != freshTrack {
                     self.queueItems[self.currentIndex].track = freshTrack
@@ -2534,6 +2652,7 @@ final class AudioPlayerManager: ObservableObject {
                     freshTrack,
                     autoPlay: autoPlay,
                     localFileURL: resolvedLocalFileURL,
+                    audioFile: finalAudioFile,
                     canUseEffectsEngine: resolvedCanUseEffects,
                     hlsURL: resolvedHLSURL,
                     preparedMix: finalPreparedMix,
@@ -2548,6 +2667,7 @@ final class AudioPlayerManager: ObservableObject {
         _ track: Track,
         autoPlay: Bool,
         localFileURL: URL?,
+        audioFile: AVAudioFile? = nil,
         canUseEffectsEngine: Bool,
         hlsURL: URL?,
         preparedMix: AVMutableAudioMix? = nil,
@@ -2568,7 +2688,11 @@ final class AudioPlayerManager: ObservableObject {
                     let startAt = pendingRestoreTime ?? 0
                     pendingRestoreTime = nil
                     updateSoundCheckParameters(for: track, isStream: false)
-                    try effectsEngine.loadAndPlay(url: fileURL, startTime: startAt, autoPlay: autoPlay, fadeInDuration: autoPlay ? 0.2 : 0)
+                    if let audioFile {
+                        try effectsEngine.loadAndPlay(file: audioFile, url: fileURL, startTime: startAt, autoPlay: autoPlay, fadeInDuration: autoPlay ? 0.2 : 0)
+                    } else {
+                        try effectsEngine.loadAndPlay(url: fileURL, startTime: startAt, autoPlay: autoPlay, fadeInDuration: autoPlay ? 0.2 : 0)
+                    }
                     scheduleLazyLoudnessAnalysisIfNeeded(for: track)
                     let dur = effectsEngine.duration > 0 ? effectsEngine.duration : track.duration
                     progressStore.setExact(currentTime: startAt, duration: dur)
@@ -2581,6 +2705,7 @@ final class AudioPlayerManager: ObservableObject {
                         stopEngineTimeTask()
                     }
                     isLoadingStream = false
+                    endResolveBackgroundTask()
                     if autoPlay { endTransitionBackgroundTask() }
                     updateNowPlayingInfo()
                     schedulePrefetchAfterStart()
@@ -2596,6 +2721,7 @@ final class AudioPlayerManager: ObservableObject {
             let item = AVPlayerItem(asset: AVURLAsset(url: fileURL))
             item.preferredForwardBufferDuration = 15.0
             if let preparedMix { item.audioMix = preparedMix }
+            endResolveBackgroundTask()
             attachAndPlay(item: item, track: track, autoPlay: autoPlay)
             schedulePrefetchAfterStart()
             return
@@ -2611,6 +2737,7 @@ final class AudioPlayerManager: ObservableObject {
             let item = AVPlayerItem(asset: AVURLAsset(url: hlsURL))
             item.preferredForwardBufferDuration = 15.0
             if let preparedMix { item.audioMix = preparedMix }
+            endResolveBackgroundTask()
             attachAndPlay(item: item, track: track, autoPlay: autoPlay)
             schedulePrefetchAfterStart()
             return
@@ -2623,6 +2750,7 @@ final class AudioPlayerManager: ObservableObject {
             let streamTier = ProviderRegistry.shared.audioQualitySettings.effectiveStreamingTier(isWiFi: NetworkMonitor.shared.isWiFi)
             if let item = makePlayerItem(from: cachedAsset, preferredPeakBitRate: streamTier.preferredPeakBitRate) {
                 playbackBadge = cachedAsset.badge
+                endResolveBackgroundTask()
                 attachAndPlay(item: item, track: track, autoPlay: autoPlay)
                 schedulePrefetchAfterStart()
                 return
@@ -2634,6 +2762,7 @@ final class AudioPlayerManager: ObservableObject {
             isPlaying = false
             stopWatchdog()
             stopEngineTimeTask()
+            endResolveBackgroundTask()
             endTransitionBackgroundTask()
             return
         }
@@ -2645,6 +2774,7 @@ final class AudioPlayerManager: ObservableObject {
             isPlaying = false
             stopWatchdog()
             stopEngineTimeTask()
+            endResolveBackgroundTask()
             endTransitionBackgroundTask()
             if autoPlay && (activeWaveMode == .myWave || isAutoplayEnabled) {
                 switchMyWaveToOfflineFallback(showToast: true)
@@ -2657,6 +2787,7 @@ final class AudioPlayerManager: ObservableObject {
 
         guard let provider = ProviderRegistry.shared.provider(for: track.sourceID) else {
             lastError = "Провайдер \(track.sourceID) не найден"
+            endResolveBackgroundTask()
             endTransitionBackgroundTask()
             return
         }
@@ -2664,6 +2795,8 @@ final class AudioPlayerManager: ObservableObject {
         if !autoPlay {
             playbackBadge = "Готово"
             activePlayer.replaceCurrentItem(with: nil)
+            endResolveBackgroundTask()
+            endTransitionBackgroundTask()
             updateNowPlayingInfo()
             return
         }
@@ -2743,7 +2876,12 @@ final class AudioPlayerManager: ObservableObject {
                     guard let self = self,
                           self.queueGeneration == generation,
                           self.activeLoadToken == loadToken,
-                          self.currentTrack?.id == track.id else { return }
+                          self.currentTrack?.id == track.id else {
+                        if let self = self, self.activeLoadToken == loadToken {
+                            self.endResolveBackgroundTask()
+                        }
+                        return
+                    }
                     self.isLoadingStream = false
                     let kbpsSuffix = playbackAsset.bitrateKbps.map { " \($0)k" } ?? ""
                     let badgeSource = fallbackBadgeOverride ?? track.sourceBadge
@@ -2761,10 +2899,12 @@ final class AudioPlayerManager: ObservableObject {
                         self.schedulePrefetchAfterStart()
                     case .localFile(let url):
                         self.playbackBadge = "Офлайн"
+                        self.endResolveBackgroundTask()
                         self.attachAndPlay(asset: AVURLAsset(url: url), track: track, autoPlay: true)
                     case .localHLSBookmark:
                         if let resolvedURL = resolvedBookmarkURL {
                             self.playbackBadge = "Офлайн • HLS"
+                            self.endResolveBackgroundTask()
                             self.attachAndPlay(asset: AVURLAsset(url: resolvedURL), track: track, autoPlay: true)
                         } else {
                             self.endResolveBackgroundTask()
@@ -2773,12 +2913,21 @@ final class AudioPlayerManager: ObservableObject {
                     }
                 }
             } catch is CancellationError {
+                await MainActor.run { [weak self] in
+                    guard let self = self, self.activeLoadToken == loadToken else { return }
+                    self.endResolveBackgroundTask()
+                }
                 return
             } catch {
                 await MainActor.run { [weak self] in
                     guard let self = self,
                           self.queueGeneration == generation,
-                          self.activeLoadToken == loadToken else { return }
+                          self.activeLoadToken == loadToken else {
+                        if let self = self, self.activeLoadToken == loadToken {
+                            self.endResolveBackgroundTask()
+                        }
+                        return
+                    }
                     self.isLoadingStream = false
                     if self.activeWaveMode == .myWave && self.isNetworkFailureError(error) {
                         NetworkQualityMonitor.shared.reportStreamingTimeoutOrFailure(durationSeconds: 90)
@@ -2786,6 +2935,7 @@ final class AudioPlayerManager: ObservableObject {
                         return
                     }
                     if timeoutSeconds != nil {
+                        self.endResolveBackgroundTask()
                         self.jumpToNearestOfflineOrNext()
                     } else {
                         self.handlePlaybackFailure(message: error.localizedDescription)
@@ -2858,15 +3008,23 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func isNetworkFailureError(_ error: Error?) -> Bool {
-        guard let nsErr = error as NSError? else { return false }
-        if nsErr.domain == NSURLErrorDomain {
-            return true
+        guard let nsErr = error as NSError?, nsErr.domain == NSURLErrorDomain else {
+            return false
         }
-        return nsErr.code == NSURLErrorTimedOut
-            || nsErr.code == NSURLErrorNotConnectedToInternet
-            || nsErr.code == NSURLErrorNetworkConnectionLost
-            || nsErr.code == NSURLErrorCannotConnectToHost
-            || nsErr.code == NSURLErrorDNSLookupFailed
+        switch nsErr.code {
+        case NSURLErrorTimedOut,
+             NSURLErrorNotConnectedToInternet,
+             NSURLErrorNetworkConnectionLost,
+             NSURLErrorCannotConnectToHost,
+             NSURLErrorCannotFindHost,
+             NSURLErrorDNSLookupFailed,
+             NSURLErrorDataNotAllowed,
+             NSURLErrorInternationalRoamingOff,
+             NSURLErrorCallIsActive:
+            return true
+        default:
+            return false
+        }
     }
 
     private func startStreamReadyTimeoutIfNeeded(generation: UUID, loadToken: UUID) {
@@ -2876,8 +3034,15 @@ final class AudioPlayerManager: ObservableObject {
               !currentLoadIsOffline,
               NetworkQualityMonitor.shared.autoOfflineOnPoorNetwork else { return }
 
+        var initialBufferedEnd: Double = 0
+        if let first = activePlayer.currentItem?.loadedTimeRanges.first?.timeRangeValue {
+            let end = first.start.seconds + first.duration.seconds
+            if end.isFinite { initialBufferedEnd = end }
+        }
+        let baselineBufferedEnd = initialBufferedEnd
+
         streamReadyTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            try? await Task.sleep(nanoseconds: 9_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self,
@@ -2888,6 +3053,14 @@ final class AudioPlayerManager: ObservableObject {
                 let isReady = (self.activePlayer.currentItem?.status == .readyToPlay)
                     && (self.activePlayer.timeControlStatus == .playing)
                 guard !isReady else { return }
+
+                if let first = self.activePlayer.currentItem?.loadedTimeRanges.first?.timeRangeValue {
+                    let bufferedEnd = first.start.seconds + first.duration.seconds
+                    if bufferedEnd.isFinite && bufferedEnd > baselineBufferedEnd + 0.5 {
+                        self.startStreamReadyTimeoutIfNeeded(generation: generation, loadToken: loadToken)
+                        return
+                    }
+                }
 
                 NetworkQualityMonitor.shared.reportStreamingTimeoutOrFailure(durationSeconds: 90)
                 self.switchMyWaveToOfflineFallback(showToast: true)
@@ -3287,9 +3460,11 @@ final class AudioPlayerManager: ObservableObject {
                     self.streamReadyTimeoutTask?.cancel()
                     self.streamReadyTimeoutTask = nil
                     self.lastError = nil
-                    if let restoreSec = self.pendingRestoreTime, restoreSec > 0.5 {
+                    if let restoreSec = self.pendingRestoreTime {
                         self.pendingRestoreTime = nil
-                        self.seek(to: restoreSec)
+                        if restoreSec > 0.5 {
+                            self.seek(to: restoreSec)
+                        }
                     }
                     self.updateNowPlayingInfo()
                 }

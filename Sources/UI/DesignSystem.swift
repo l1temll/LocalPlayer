@@ -1,4 +1,6 @@
 import SwiftUI
+import Combine
+import UIKit
 
 // MARK: - Lplay Design System (Obsidian #05050A + Soft Upper Violet-Indigo Glow + Restrained Liquid Glass)
 
@@ -28,11 +30,17 @@ enum LplayPalette {
     static let iconGlassFill = Color(red: 26.0 / 255.0, green: 26.0 / 255.0, blue: 31.0 / 255.0).opacity(0.65)
 }
 
+// MARK: - Lightweight Ambient Backdrop State (avoids full AppContainer / AudioPlayerManager redraws)
+
+@MainActor
+enum AmbientBackdropState {
+    static let isShowingNowPlaying = CurrentValueSubject<Bool, Never>(false)
+}
+
 // MARK: - AppAmbientBackdrop (Single-Pass GPU Radial Lighting + Lightweight Breathing Pulse During Playback)
 
 struct AppAmbientBackdrop: View {
     @Environment(\.scenePhase) private var scenePhase
-    @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var theme: ThemeManager
     var intensity: Double = 1.0
     var isActive: Bool = true
@@ -60,7 +68,7 @@ struct AppAmbientBackdrop: View {
                 accentDeepColor: theme.accentDeepColor,
                 accentMidColor: theme.accentMidColor,
                 intensity: intensity,
-                isActive: isActive && !container.isShowingNowPlaying && scenePhase == .active
+                isActive: isActive && scenePhase == .active
             )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -70,18 +78,18 @@ struct AppAmbientBackdrop: View {
 }
 
 private struct AmbientTopRightPulseLayer: View {
-    @ObservedObject private var player = AudioPlayerManager.shared
-
     let accentColor: Color
     let accentDeepColor: Color
     let accentMidColor: Color
     let intensity: Double
     let isActive: Bool
 
+    @State private var isPlaying = AudioPlayerManager.shared.isPlaying
+    @State private var isShowingNowPlaying = AmbientBackdropState.isShowingNowPlaying.value
     @State private var isExpanded = false
 
     private var shouldPulse: Bool {
-        player.isPlaying && isActive
+        isPlaying && isActive && !isShowingNowPlaying
     }
 
     var body: some View {
@@ -115,7 +123,15 @@ private struct AmbientTopRightPulseLayer: View {
         .scaleEffect(isExpanded ? 1.15 : 0.96, anchor: UnitPoint(x: 0.88, y: 0.14))
         .opacity(shouldPulse ? (isExpanded ? 1.0 : 0.68) : 0.94)
         .onAppear {
+            isPlaying = AudioPlayerManager.shared.isPlaying
+            isShowingNowPlaying = AmbientBackdropState.isShowingNowPlaying.value
             syncPulseAnimation(shouldPulse)
+        }
+        .onReceive(AudioPlayerManager.shared.$isPlaying.removeDuplicates()) { playing in
+            isPlaying = playing
+        }
+        .onReceive(AmbientBackdropState.isShowingNowPlaying.removeDuplicates()) { showing in
+            isShowingNowPlaying = showing
         }
         .onChange(of: shouldPulse) { _, active in
             syncPulseAnimation(active)
@@ -141,6 +157,7 @@ typealias AmbientTopGlowBackground = AppAmbientBackdrop
 // MARK: - LplayGlassSurface (Restrained Liquid Glass for Navigation, Mini-Player & Compact Floating Controls)
 
 struct LplayGlassSurface<S: InsettableShape>: ViewModifier {
+    @EnvironmentObject private var theme: ThemeManager
     let shape: S
     var tintColor: Color? = LplayPalette.glassFill
     var useNativeIOS26Glass: Bool = false
@@ -160,13 +177,28 @@ struct LplayGlassSurface<S: InsettableShape>: ViewModifier {
         }
     }
 
+    private func nativeRefractiveTint(from color: Color) -> Color {
+        let ui = UIColor(color)
+        var alpha: CGFloat = 0
+        guard ui.getRed(nil, green: nil, blue: nil, alpha: &alpha) else {
+            return color
+        }
+        // Cap heavy dark tint opacity so iOS 26 Liquid Glass remains refractive instead of opaque
+        let maxNativeOpacity: CGFloat = theme.isLightBackground ? 0.18 : 0.22
+        if alpha > maxNativeOpacity {
+            return Color(uiColor: ui.withAlphaComponent(maxNativeOpacity))
+        }
+        return color
+    }
+
     @ViewBuilder
     private func baseSurface(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             if useNativeIOS26Glass {
                 if let tintColor {
+                    let refractiveTint = nativeRefractiveTint(from: tintColor)
                     content.glassEffect(
-                        interactive ? .regular.tint(tintColor).interactive() : .regular.tint(tintColor),
+                        interactive ? .regular.tint(refractiveTint).interactive() : .regular.tint(refractiveTint),
                         in: shape
                     )
                 } else {
@@ -188,7 +220,7 @@ struct LplayGlassSurface<S: InsettableShape>: ViewModifier {
             .background {
                 ZStack {
                     shape.fill(.ultraThinMaterial)
-                    shape.fill(tintColor ?? LplayPalette.glassFill)
+                    shape.fill(tintColor ?? (theme.isLightBackground ? Color.white.opacity(0.65) : LplayPalette.glassFill))
                 }
             }
             .clipShape(shape)
@@ -196,12 +228,13 @@ struct LplayGlassSurface<S: InsettableShape>: ViewModifier {
     }
 
     private var rimOverlay: some View {
-        shape.strokeBorder(
+        let rimBase = theme.isLightBackground ? Color.black : Color.white
+        return shape.strokeBorder(
             LinearGradient(
                 stops: [
-                    .init(color: Color.white.opacity(rimTopOpacity), location: 0.0),
-                    .init(color: Color.white.opacity(rimTopOpacity * 0.35), location: 0.45),
-                    .init(color: Color.white.opacity(rimBottomOpacity), location: 1.0)
+                    .init(color: rimBase.opacity(rimTopOpacity), location: 0.0),
+                    .init(color: rimBase.opacity(rimTopOpacity * 0.35), location: 0.45),
+                    .init(color: rimBase.opacity(rimBottomOpacity), location: 1.0)
                 ],
                 startPoint: UnitPoint(x: 0.65, y: 0.0),
                 endPoint: UnitPoint(x: 0.35, y: 1.0)
@@ -302,10 +335,6 @@ extension View {
         modifier(LplayIconGlassTileModifier(cornerRadius: cornerRadius, size: size, glowTint: glowTint))
     }
 
-    func lplayToggleGlow(isOn: Bool, color: Color = LplayPalette.primaryPurple) -> some View {
-        self
-    }
-
     // MARK: Compatibility Wrappers for Existing Secondary Screens
 
     func liquidGlass(
@@ -353,11 +382,12 @@ private struct LplayIconGlassTileModifier: ViewModifier {
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let fillTint = (glowTint ?? theme.accentColor).opacity(0.14)
+        let rimColor = theme.isLightBackground ? Color.black : Color.white
         content
             .frame(width: size, height: size)
             .background(fillTint, in: shape)
             .overlay(
-                shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                shape.strokeBorder(rimColor.opacity(0.10), lineWidth: 0.5)
                     .allowsHitTesting(false)
             )
     }

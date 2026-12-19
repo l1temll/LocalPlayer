@@ -3,11 +3,14 @@ import Security
 
 enum KeychainHelper: Sendable {
     private static var service: String {
-        Bundle.main.bundleIdentifier ?? "dev.localplayer.ios"
+        Bundle.main.bundleIdentifier ?? "com.litel.localplayer"
     }
 
-    static func save(_ value: String, account: String) {
-        guard let data = value.data(using: .utf8) else { return }
+    @discardableResult
+    static func save(_ value: String, account: String) -> OSStatus {
+        guard let data = value.data(using: .utf8) else {
+            return errSecParam
+        }
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -19,13 +22,20 @@ enum KeychainHelper: Sendable {
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
 
-        let status = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
+        var status = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
         if status == errSecItemNotFound {
             var addQuery = baseQuery
             addQuery[kSecValueData as String] = data
             addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            SecItemAdd(addQuery as CFDictionary, nil)
+            status = SecItemAdd(addQuery as CFDictionary, nil)
+            if status == errSecDuplicateItem {
+                status = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
+            }
         }
+        if status != errSecSuccess {
+            print("Keychain save error [\(account)]: \(status)")
+        }
+        return status
     }
 
     static func load(account: String) -> String? {
@@ -38,16 +48,24 @@ enum KeychainHelper: Sendable {
         ]
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status != errSecSuccess && status != errSecItemNotFound {
+            print("Keychain load error [\(account)]: \(status)")
+        }
         guard status == errSecSuccess, let data = result as? Data else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
-    static func delete(account: String) {
+    @discardableResult
+    static func delete(account: String) -> OSStatus {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
-        SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query as CFDictionary)
+        if status != errSecSuccess && status != errSecItemNotFound {
+            print("Keychain delete error [\(account)]: \(status)")
+        }
+        return status
     }
 }

@@ -20,6 +20,9 @@ struct LyricsSearchHypothesis: Hashable, Sendable {
 
 actor LyricsMemoryCache {
     private var cache: [String: TrackLyrics] = [:]
+    private var negativeCache: [String: Date] = [:]
+    private var inFlight: [String: Task<TrackLyrics?, Never>] = [:]
+    private let negativeTTL: TimeInterval = 300
 
     func get(_ trackID: String, preferredSource: LyricsSource?) -> TrackLyrics? {
         guard let item = cache[trackID] else { return nil }
@@ -29,10 +32,40 @@ actor LyricsMemoryCache {
 
     func set(_ lyrics: TrackLyrics) {
         cache[lyrics.trackID] = lyrics
+        negativeCache.removeValue(forKey: lyrics.trackID)
     }
 
     func remove(_ trackID: String) {
         cache.removeValue(forKey: trackID)
+        negativeCache.removeValue(forKey: trackID)
+    }
+
+    func isNegativelyCached(key: String) -> Bool {
+        guard let expiresAt = negativeCache[key] else { return false }
+        if Date() < expiresAt { return true }
+        negativeCache.removeValue(forKey: key)
+        return false
+    }
+
+    func setNegative(key: String) {
+        negativeCache[key] = Date().addingTimeInterval(negativeTTL)
+    }
+
+    func clearNegative(key: String) {
+        negativeCache.removeValue(forKey: key)
+    }
+
+    func runDeduplicated(key: String, operation: @escaping @Sendable () async -> TrackLyrics?) async -> TrackLyrics? {
+        if let existing = inFlight[key] {
+            return await existing.value
+        }
+        let task = Task.detached(priority: .utility) {
+            await operation()
+        }
+        inFlight[key] = task
+        let result = await task.value
+        inFlight.removeValue(forKey: key)
+        return result
     }
 }
 
@@ -44,12 +77,24 @@ final class LyricsService: Sendable {
     private let memoryCache = LyricsMemoryCache()
     private let userAgent = "lplay/2.0 (https://github.com/l1temll/LocalPlayer)"
 
-    private static let lrcLineRegex = try? NSRegularExpression(pattern: #"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]"#)
+    private static let cyrMap: [Character: String] = [
+        "а": "a", "б": "b", "в": "v", "г": "g", "д": "d",
+        "е": "e", "ё": "e", "ж": "zh", "з": "z", "и": "i",
+        "й": "i", "к": "k", "л": "l", "м": "m", "н": "n",
+        "о": "o", "п": "p", "р": "r", "с": "s", "т": "t",
+        "у": "u", "ф": "f", "х": "h", "ц": "ts", "ч": "ch",
+        "ш": "sh", "щ": "sh", "ъ": "", "ы": "y", "ь": "",
+        "э": "e", "ю": "iu", "я": "ia"
+    ]
+
+    private static let lrcLineRegex = try? NSRegularExpression(pattern: #"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]"#)
+    private static let lrcOffsetRegex = try? NSRegularExpression(pattern: #"^\[offset:\s*([+-]?\d+)\s*\]$"#, options: [.caseInsensitive])
     private static let htmlDecimalEntityRegex = try? NSRegularExpression(pattern: #"&#(\d+);"#)
+    private static let htmlHexEntityRegex = try? NSRegularExpression(pattern: #"&#[xX]([0-9a-fA-F]+);"#)
     private static let whitespaceCollapseRegex = try? NSRegularExpression(pattern: #"\s+"#, options: [])
     private static let excessNewlinesRegex = try? NSRegularExpression(pattern: #"\n{3,}"#, options: [])
     private static let cBeforeEIRegex = try? NSRegularExpression(pattern: #"c(?=[ei])"#, options: [])
-    private static let geniusExcludeRegex = try? NSRegularExpression(pattern: #"<div[^>]*data-exclude-from-selection="true"[^>]*>.*?</div>"#, options: [.dotMatchesLineSeparators])
+    private static let divOpenTagRegex = try? NSRegularExpression(pattern: #"<div(?=[\s>/])"#, options: [.caseInsensitive])
     private static let geniusBrRegex = try? NSRegularExpression(pattern: #"<br\s*/?>"#, options: [.caseInsensitive])
     private static let geniusBlockEndRegex = try? NSRegularExpression(pattern: #"</p>|</div>"#, options: [.caseInsensitive])
     private static let geniusHTMLTagRegex = try? NSRegularExpression(pattern: #"<[^>]+>"#, options: [])
@@ -140,8 +185,12 @@ final class LyricsService: Sendable {
         customQuery: String?,
         forceRefresh: Bool
     ) async -> TrackLyrics? {
-        let trimmedCustom = customQuery?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasCustomQuery = trimmedCustom != nil && !trimmedCustom!.isEmpty
+        let trimmedCustom = customQuery?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hasCustomQuery = !trimmedCustom.isEmpty
+
+        let isOnline = await MainActor.run {
+            NetworkQualityMonitor.shared.mode == .online && NetworkMonitor.shared.isConnected
+        }
 
         if !forceRefresh && !hasCustomQuery {
             if let mem = await memoryCache.get(track.id, preferredSource: preferredSource) {
@@ -150,8 +199,8 @@ final class LyricsService: Sendable {
             if let stored = DatabaseManager.shared.fetchLyrics(trackID: track.id) {
                 let src = LyricsSource(rawValue: stored.source) ?? .lrclib
                 let hasSynced = !(stored.lrcText ?? "").isEmpty
-                // Upgrade cached unsynced Genius text once if user wants default synced lookup
-                if preferredSource == nil && !hasSynced && src == .genius {
+                // Upgrade cached unsynced Genius text once if online and user wants default synced lookup
+                if isOnline && preferredSource == nil && !hasSynced && src == .genius {
                     // fall through to check LRCLIB below, keeping stored as fallback
                 } else if preferredSource == nil || preferredSource == src {
                     let parsed = buildTrackLyrics(
@@ -168,61 +217,96 @@ final class LyricsService: Sendable {
             }
         }
 
+        guard isOnline else {
+            if !hasCustomQuery,
+               let stored = DatabaseManager.shared.fetchLyrics(trackID: track.id),
+               !stored.plainText.isEmpty {
+                let src = LyricsSource(rawValue: stored.source) ?? .genius
+                let cachedParsed = buildTrackLyrics(
+                    trackID: track.id,
+                    source: src,
+                    plainText: stored.plainText,
+                    lrcText: stored.lrcText
+                )
+                if !cachedParsed.lines.isEmpty {
+                    await memoryCache.set(cachedParsed)
+                    return cachedParsed
+                }
+            }
+            return nil
+        }
+
+        let dedupKey = "\(track.id)|\(preferredSource?.rawValue ?? "auto")|\(trimmedCustom.lowercased())"
+        if !forceRefresh && !hasCustomQuery, await memoryCache.isNegativelyCached(key: dedupKey) {
+            return nil
+        }
+
         let hypotheses: [LyricsSearchHypothesis]
-        if let q = trimmedCustom, !q.isEmpty {
-            hypotheses = buildHypotheses(rawArtist: "", rawTitle: q)
+        if hasCustomQuery {
+            hypotheses = buildHypotheses(rawArtist: "", rawTitle: trimmedCustom)
         } else {
             hypotheses = buildHypotheses(rawArtist: track.artist, rawTitle: track.title)
         }
         guard !hypotheses.isEmpty else { return nil }
 
-        let fetched: TrackLyrics?
-        if let source = preferredSource {
-            switch source {
-            case .lrclib:
-                if let candidate = await fetchBestLRCLIBCandidate(hypotheses: hypotheses, trackDuration: track.duration, strictDuration: true) {
-                    fetched = buildTrackLyrics(trackID: track.id, source: .lrclib, plainText: candidate.plainText, lrcText: candidate.lrcText)
-                } else {
-                    fetched = nil
+        return await memoryCache.runDeduplicated(key: dedupKey) { [self] in
+            let fetched: TrackLyrics?
+            if let source = preferredSource {
+                switch source {
+                case .lrclib:
+                    if let candidate = await fetchBestLRCLIBCandidate(hypotheses: hypotheses, trackDuration: track.duration, strictDuration: true) {
+                        fetched = buildTrackLyrics(trackID: track.id, source: .lrclib, plainText: candidate.plainText, lrcText: candidate.lrcText)
+                    } else {
+                        fetched = nil
+                    }
+                case .genius:
+                    if let candidate = await fetchBestGeniusCandidate(hypotheses: hypotheses, trackDuration: track.duration) {
+                        fetched = buildTrackLyrics(trackID: track.id, source: .genius, plainText: candidate.plainText, lrcText: nil)
+                    } else {
+                        fetched = nil
+                    }
                 }
-            case .genius:
-                if let candidate = await fetchBestGeniusCandidate(hypotheses: hypotheses, trackDuration: track.duration) {
-                    fetched = buildTrackLyrics(trackID: track.id, source: .genius, plainText: candidate.plainText, lrcText: nil)
-                } else {
-                    fetched = nil
-                }
-            }
-        } else {
-            if let lrcCandidate = await fetchBestLRCLIBCandidate(hypotheses: hypotheses, trackDuration: track.duration, strictDuration: true) {
-                fetched = buildTrackLyrics(trackID: track.id, source: .lrclib, plainText: lrcCandidate.plainText, lrcText: lrcCandidate.lrcText)
-            } else if !hasCustomQuery,
-                      let stored = DatabaseManager.shared.fetchLyrics(trackID: track.id),
-                      !stored.plainText.isEmpty {
-                let src = LyricsSource(rawValue: stored.source) ?? .genius
-                let cachedParsed = buildTrackLyrics(trackID: track.id, source: src, plainText: stored.plainText, lrcText: stored.lrcText)
-                await memoryCache.set(cachedParsed)
-                return cachedParsed
-            } else if let geniusCandidate = await fetchBestGeniusCandidate(hypotheses: hypotheses, trackDuration: track.duration) {
-                fetched = buildTrackLyrics(trackID: track.id, source: .genius, plainText: geniusCandidate.plainText, lrcText: nil)
             } else {
-                fetched = nil
+                if let lrcCandidate = await fetchBestLRCLIBCandidate(hypotheses: hypotheses, trackDuration: track.duration, strictDuration: true) {
+                    fetched = buildTrackLyrics(trackID: track.id, source: .lrclib, plainText: lrcCandidate.plainText, lrcText: lrcCandidate.lrcText)
+                } else if !hasCustomQuery,
+                          let stored = DatabaseManager.shared.fetchLyrics(trackID: track.id),
+                          !stored.plainText.isEmpty {
+                    let src = LyricsSource(rawValue: stored.source) ?? .genius
+                    let cachedParsed = buildTrackLyrics(trackID: track.id, source: src, plainText: stored.plainText, lrcText: stored.lrcText)
+                    await memoryCache.set(cachedParsed)
+                    return cachedParsed
+                } else if let geniusCandidate = await fetchBestGeniusCandidate(hypotheses: hypotheses, trackDuration: track.duration) {
+                    fetched = buildTrackLyrics(trackID: track.id, source: .genius, plainText: geniusCandidate.plainText, lrcText: nil)
+                } else {
+                    fetched = nil
+                }
             }
-        }
 
-        if let lyrics = fetched, !lyrics.lines.isEmpty {
-            await memoryCache.set(lyrics)
-            DatabaseManager.shared.saveLyrics(
-                trackID: track.id,
-                source: lyrics.source.rawValue,
-                plainText: lyrics.plainText,
-                lrcText: lyrics.lrcText
-            )
-            return lyrics
+            if let lyrics = fetched, !lyrics.lines.isEmpty {
+                await memoryCache.set(lyrics)
+                await memoryCache.clearNegative(key: dedupKey)
+                DatabaseManager.shared.saveLyrics(
+                    trackID: track.id,
+                    source: lyrics.source.rawValue,
+                    plainText: lyrics.plainText,
+                    lrcText: lyrics.lrcText
+                )
+                return lyrics
+            }
+            if !hasCustomQuery {
+                await memoryCache.setNegative(key: dedupKey)
+            }
+            return nil
         }
-        return nil
     }
 
     private func performSearchCandidates(artist: String, title: String, duration: Double) async -> [LyricsCandidate] {
+        let isOnline = await MainActor.run {
+            NetworkQualityMonitor.shared.mode == .online && NetworkMonitor.shared.isConnected
+        }
+        guard isOnline else { return [] }
+
         let hypotheses = buildHypotheses(rawArtist: artist, rawTitle: title)
         guard !hypotheses.isEmpty else { return [] }
 
@@ -421,7 +505,11 @@ final class LyricsService: Sendable {
                 return topSynced
             }
             if let topPlain = localCandidates.sorted(by: { $0.score > $1.score }).first {
-                if bestPlain == nil || topPlain.score > bestPlain!.score {
+                if let current = bestPlain {
+                    if topPlain.score > current.score {
+                        bestPlain = topPlain
+                    }
+                } else {
                     bestPlain = topPlain
                 }
             }
@@ -508,9 +596,9 @@ final class LyricsService: Sendable {
         strictDuration: Bool
     ) -> LyricsCandidate? {
         if (dict["instrumental"] as? Bool) == true { return nil }
-        let synced = (dict["syncedLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let synced = (dict["syncedLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let plain = (dict["plainLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let hasSynced = synced != nil && !synced!.isEmpty
+        let hasSynced = !synced.isEmpty
         guard hasSynced || !plain.isEmpty else { return nil }
 
         let candTitle = (dict["trackName"] as? String ?? dict["name"] as? String ?? "")
@@ -743,10 +831,7 @@ final class LyricsService: Sendable {
         guard !containers.isEmpty else { return nil }
 
         let cleanedBlocks = containers.map { rawHTML -> String in
-            var s = rawHTML
-            if let rx = Self.geniusExcludeRegex {
-                s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
-            }
+            var s = stripExcludedDivBlocks(from: rawHTML)
             if let rx = Self.geniusBrRegex {
                 s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "\n")
             }
@@ -771,6 +856,90 @@ final class LyricsService: Sendable {
         return joined.isEmpty ? nil : joined
     }
 
+    private func findNextDivTag(in html: String, from start: String.Index) -> (range: Range<String.Index>, isClose: Bool, isSelfClosing: Bool)? {
+        guard start < html.endIndex else { return nil }
+        let searchRange = NSRange(start..<html.endIndex, in: html)
+        let openMatch = Self.divOpenTagRegex?.firstMatch(in: html, options: [], range: searchRange)
+        let openRange = openMatch.flatMap { Range($0.range, in: html) }
+        let closeRange = html.range(of: "</div>", options: .caseInsensitive, range: start..<html.endIndex)
+
+        switch (openRange, closeRange) {
+        case (nil, nil):
+            return nil
+        case (let o?, nil):
+            guard let tagEnd = html[o.upperBound...].firstIndex(of: ">") else { return nil }
+            let inner = html[o.upperBound..<tagEnd]
+            let isSelfClosing = inner.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("/")
+            return (o.lowerBound..<html.index(after: tagEnd), false, isSelfClosing)
+        case (nil, let c?):
+            return (c, true, false)
+        case (let o?, let c?):
+            if o.lowerBound < c.lowerBound {
+                guard let tagEnd = html[o.upperBound...].firstIndex(of: ">") else { return (c, true, false) }
+                let inner = html[o.upperBound..<tagEnd]
+                let isSelfClosing = inner.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("/")
+                return (o.lowerBound..<html.index(after: tagEnd), false, isSelfClosing)
+            } else {
+                return (c, true, false)
+            }
+        }
+    }
+
+    private func stripExcludedDivBlocks(from html: String) -> String {
+        var result = html
+        let marker = "data-exclude-from-selection=\"true\""
+        var searchStart = result.startIndex
+
+        while let markerRange = result.range(of: marker, range: searchStart..<result.endIndex) {
+            guard let openTagStart = result[..<markerRange.lowerBound].lastIndex(of: "<"),
+                  let openTagEnd = result[markerRange.upperBound...].firstIndex(of: ">") else {
+                searchStart = markerRange.upperBound
+                continue
+            }
+
+            let tagHeader = result[openTagStart..<openTagEnd].lowercased()
+            guard tagHeader.hasPrefix("<div ") || tagHeader.hasPrefix("<div\n") || tagHeader.hasPrefix("<div\t") else {
+                searchStart = markerRange.upperBound
+                continue
+            }
+
+            let afterOpen = result.index(after: openTagEnd)
+            let isSelfClosing = result[markerRange.upperBound..<openTagEnd]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .hasSuffix("/")
+            if isSelfClosing {
+                result.removeSubrange(openTagStart..<afterOpen)
+                searchStart = openTagStart
+                continue
+            }
+
+            var cursor = afterOpen
+            var depth = 1
+            var blockEnd: String.Index?
+
+            while depth > 0, let tag = findNextDivTag(in: result, from: cursor) {
+                cursor = tag.range.upperBound
+                if tag.isClose {
+                    depth -= 1
+                    if depth == 0 {
+                        blockEnd = tag.range.upperBound
+                    }
+                } else if !tag.isSelfClosing {
+                    depth += 1
+                }
+            }
+
+            if let end = blockEnd {
+                result.removeSubrange(openTagStart..<end)
+                searchStart = openTagStart
+            } else {
+                result.removeSubrange(openTagStart..<result.endIndex)
+                break
+            }
+        }
+        return result
+    }
+
     private func extractGeniusLyricsContainers(from html: String) -> [String] {
         var blocks: [String] = []
         var searchStart = html.startIndex
@@ -783,34 +952,27 @@ final class LyricsService: Sendable {
                 continue
             }
 
+            let isSelfClosing = html[markerRange.upperBound..<openTagEnd]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .hasSuffix("/")
             let contentStart = html.index(after: openTagEnd)
+            if isSelfClosing {
+                searchStart = contentStart
+                continue
+            }
+
             var cursor = contentStart
             var depth = 1
 
-            while depth > 0 && cursor < html.endIndex {
-                guard let nextOpen = html.range(of: "<div", options: .caseInsensitive, range: cursor..<html.endIndex),
-                      let nextClose = html.range(of: "</div>", options: .caseInsensitive, range: cursor..<html.endIndex) else {
-                    if let closeOnly = html.range(of: "</div>", options: .caseInsensitive, range: cursor..<html.endIndex) {
-                        depth -= 1
-                        cursor = closeOnly.upperBound
-                        if depth == 0 {
-                            blocks.append(String(html[contentStart..<closeOnly.lowerBound]))
-                        }
-                    } else {
-                        break
-                    }
-                    continue
-                }
-
-                if nextOpen.lowerBound < nextClose.lowerBound {
-                    depth += 1
-                    cursor = nextOpen.upperBound
-                } else {
+            while depth > 0, let tag = findNextDivTag(in: html, from: cursor) {
+                cursor = tag.range.upperBound
+                if tag.isClose {
                     depth -= 1
-                    cursor = nextClose.upperBound
                     if depth == 0 {
-                        blocks.append(String(html[contentStart..<nextClose.lowerBound]))
+                        blocks.append(String(html[contentStart..<tag.range.lowerBound]))
                     }
+                } else if !tag.isSelfClosing {
+                    depth += 1
                 }
             }
             searchStart = max(cursor, html.index(after: openTagStart))
@@ -842,7 +1004,11 @@ final class LyricsService: Sendable {
                 hypothesis: hypothesis,
                 strictDuration: strictDuration
             ) {
-                if bestScore == nil || s > bestScore! {
+                if let currentBest = bestScore {
+                    if s > currentBest {
+                        bestScore = s
+                    }
+                } else {
                     bestScore = s
                 }
             }
@@ -999,31 +1165,28 @@ final class LyricsService: Sendable {
     }
 
     private func transliteratePhonetic(_ text: String) -> String {
-        let cyrMap: [Character: String] = [
-            "а": "a", "б": "b", "в": "v", "г": "g", "д": "d",
-            "е": "e", "ё": "e", "ж": "zh", "з": "z", "и": "i",
-            "й": "i", "к": "k", "л": "l", "м": "m", "н": "n",
-            "о": "o", "п": "p", "р": "r", "с": "s", "т": "t",
-            "у": "u", "ф": "f", "х": "h", "ц": "ts", "ч": "ch",
-            "ш": "sh", "щ": "sh", "ъ": "", "ы": "y", "ь": "",
-            "э": "e", "ю": "iu", "я": "ia"
-        ]
-
         var latin = ""
         latin.reserveCapacity(text.count * 2)
         for ch in text.lowercased() {
-            if let mapped = cyrMap[ch] {
+            if let mapped = Self.cyrMap[ch] {
                 latin.append(mapped)
             } else {
                 latin.append(ch)
             }
         }
 
-        // Collapse multi-repeats (e.g. xxx -> x, ll -> l) before phonetic substitutions
+        // Apply vowel digraph rules ("ee" -> "i", "oo" -> "u") BEFORE collapsing double letters
+        var preSubstituted = latin
+            .replacingOccurrences(of: "ee", with: "i")
+            .replacingOccurrences(of: "oo", with: "u")
+            .replacingOccurrences(of: "ea", with: "i")
+            .replacingOccurrences(of: "ou", with: "u")
+
+        // Collapse multi-repeats (e.g. xxx -> x, ll -> l) before remaining phonetic substitutions
         var collapsed = ""
-        collapsed.reserveCapacity(latin.count)
+        collapsed.reserveCapacity(preSubstituted.count)
         var prevChar: Character?
-        for ch in latin {
+        for ch in preSubstituted {
             if ch != prevChar {
                 collapsed.append(ch)
                 prevChar = ch
@@ -1038,10 +1201,6 @@ final class LyricsService: Sendable {
             .replacingOccurrences(of: "ck", with: "k")
             .replacingOccurrences(of: "w", with: "v")
             .replacingOccurrences(of: "x", with: "ks")
-            .replacingOccurrences(of: "ee", with: "i")
-            .replacingOccurrences(of: "ea", with: "i")
-            .replacingOccurrences(of: "oo", with: "u")
-            .replacingOccurrences(of: "ou", with: "u")
             .replacingOccurrences(of: "ya", with: "ia")
             .replacingOccurrences(of: "yu", with: "iu")
             .replacingOccurrences(of: "yo", with: "e")
@@ -1118,8 +1277,26 @@ final class LyricsService: Sendable {
     private func parseLRC(_ lrc: String) -> [LyricLine] {
         guard let regex = Self.lrcLineRegex else { return [] }
 
+        var offsetSec: Double = 0
         var timed: [(Double, String)] = []
-        for rawLine in lrc.components(separatedBy: .newlines) {
+        let lines = lrc.components(separatedBy: .newlines)
+
+        // First pass: check for [offset:+/-ms] header tag
+        if let offsetRx = Self.lrcOffsetRegex {
+            for rawLine in lines {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                guard !line.isEmpty else { continue }
+                let nsRange = NSRange(line.startIndex..., in: line)
+                if let m = offsetRx.firstMatch(in: line, range: nsRange),
+                   let r = Range(m.range(at: 1), in: line),
+                   let ms = Double(line[r]) {
+                    offsetSec = ms / 1000.0
+                    break
+                }
+            }
+        }
+
+        for rawLine in lines {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty else { continue }
             let nsRange = NSRange(line.startIndex..., in: line)
@@ -1141,7 +1318,8 @@ final class LyricsService: Sendable {
                     let val = Double(fStr) ?? 0
                     frac = fStr.count == 3 ? (val / 1000.0) : (fStr.count == 2 ? (val / 100.0) : (val / 10.0))
                 }
-                timed.append((mins * 60.0 + secs + frac, lyricBody))
+                let rawTime = mins * 60.0 + secs + frac
+                timed.append((max(0.0, rawTime - offsetSec), lyricBody))
             }
         }
 
@@ -1162,7 +1340,7 @@ final class LyricsService: Sendable {
     }
 
     func cleanMetadataText(_ raw: String) -> String {
-        var result = raw
+        var result = raw.replacingOccurrences(of: "\u{00A0}", with: " ")
         for rx in Self.metadataCleanRegexes {
             let r = NSRange(result.startIndex..., in: result)
             result = rx.stringByReplacingMatches(in: result, range: r, withTemplate: "")
@@ -1194,9 +1372,31 @@ final class LyricsService: Sendable {
             .replacingOccurrences(of: "&#x27;", with: "'")
             .replacingOccurrences(of: "&#39;", with: "'")
             .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&rsquo;", with: "’")
+            .replacingOccurrences(of: "&lsquo;", with: "‘")
+            .replacingOccurrences(of: "&ldquo;", with: "“")
+            .replacingOccurrences(of: "&rdquo;", with: "”")
+            .replacingOccurrences(of: "&mdash;", with: "—")
+            .replacingOccurrences(of: "&ndash;", with: "–")
+            .replacingOccurrences(of: "&hellip;", with: "…")
+            .replacingOccurrences(of: "&prime;", with: "′")
+            .replacingOccurrences(of: "&Prime;", with: "″")
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+
+        if let hexRx = Self.htmlHexEntityRegex {
+            let matches = hexRx.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed()
+            for m in matches {
+                if let rFull = Range(m.range, in: s),
+                   let rHex = Range(m.range(at: 1), in: s),
+                   let code = UInt32(s[rHex], radix: 16),
+                   let scalar = UnicodeScalar(code) {
+                    s.replaceSubrange(rFull, with: String(scalar))
+                }
+            }
+        }
 
         if let decRx = Self.htmlDecimalEntityRegex {
             let matches = decRx.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed()
@@ -1209,7 +1409,7 @@ final class LyricsService: Sendable {
                 }
             }
         }
-        return s
+        return s.replacingOccurrences(of: "\u{00A0}", with: " ")
     }
 
     private func requestJSONObject(url: URL) async -> [String: Any]? {

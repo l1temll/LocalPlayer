@@ -19,16 +19,10 @@ struct ImportPlaylistSheet: View {
     @State private var reportMatchedCount: Int = 0
     @State private var reportUnmatchedTracks: [SpotifyTrackStub] = []
     @State private var showReport: Bool = false
+    @State private var importTask: Task<Void, Never>?
 
     private var isSpotifyLink: Bool {
         SpotifyImportService.shared.canHandle(urlString: urlText)
-    }
-
-    private var hasSpotifyFullCredentials: Bool {
-        let cfg = ProviderRegistry.shared.remoteConfig
-        let hasClient = !(cfg.spotifyClientID ?? "").isEmpty && !(cfg.spotifyClientSecret ?? "").isEmpty
-        let hasCookie = !(cfg.spotifySpDc ?? "").isEmpty
-        return hasClient || hasCookie
     }
 
     var body: some View {
@@ -46,7 +40,11 @@ struct ImportPlaylistSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(showReport ? "Готово" : "Закрыть") { dismiss() }
+                    Button(showReport ? "Готово" : "Закрыть") {
+                        importTask?.cancel()
+                        importTask = nil
+                        dismiss()
+                    }
                 }
             }
             .onAppear {
@@ -54,6 +52,10 @@ struct ImportPlaylistSheet: View {
                     urlText = container.pendingImportURL
                     container.pendingImportURL = ""
                 }
+            }
+            .onDisappear {
+                importTask?.cancel()
+                importTask = nil
             }
         }
     }
@@ -74,6 +76,7 @@ struct ImportPlaylistSheet: View {
                             .font(.system(size: 14))
                             .padding(12)
                             .background(theme.elevatedColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .disabled(isLoading)
 
                         Button {
                             if let pasted = UIPasteboard.general.string {
@@ -86,6 +89,8 @@ struct ImportPlaylistSheet: View {
                                 .background(theme.accentColor.opacity(0.18), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .foregroundStyle(theme.accentColor)
                         }
+                        .disabled(isLoading)
+                        .accessibilityLabel("Вставить ссылку из буфера обмена")
                     }
                 }
 
@@ -118,15 +123,26 @@ struct ImportPlaylistSheet: View {
                 .padding(16)
                 .adaptiveCard()
 
-                if isLoading && progressTotal > 0 {
+                if isLoading {
                     VStack(alignment: .leading, spacing: 8) {
-                        ProgressView(value: Double(progressCompleted), total: Double(max(progressTotal, 1)))
-                            .tint(theme.accentColor)
-                        Text(progressText)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
+                        if progressTotal > 0 {
+                            ProgressView(value: Double(progressCompleted), total: Double(max(progressTotal, 1)))
+                                .tint(theme.accentColor)
+                            Text(progressText)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                    .tint(theme.accentColor)
+                                Text(progressText.isEmpty ? "Подготовка и загрузка списка треков..." : progressText)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
                     .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .adaptiveCard()
                 }
 
@@ -214,18 +230,22 @@ struct ImportPlaylistSheet: View {
     }
 
     private func runImport() {
+        importTask?.cancel()
         isLoading = true
         progressCompleted = 0
         progressTotal = 0
         progressText = ""
         errorMessage = nil
         let selectedSpotifySource = spotifySource
-        Task {
+        let targetURL = urlText
+        let shouldAutoDownload = autoDownload
+        let shouldPlayImmediately = playImmediately
+        importTask = Task { @MainActor in
             do {
                 let summary = try await container.importPlaylist(
-                    from: urlText,
-                    autoDownload: autoDownload,
-                    playImmediately: playImmediately,
+                    from: targetURL,
+                    autoDownload: shouldAutoDownload,
+                    playImmediately: shouldPlayImmediately,
                     spotifySource: selectedSpotifySource,
                     onProgress: { done, total, msg in
                         Task { @MainActor in
@@ -235,21 +255,24 @@ struct ImportPlaylistSheet: View {
                         }
                     }
                 )
-                await MainActor.run {
-                    isLoading = false
-                    if !summary.unmatchedTracks.isEmpty {
-                        reportMatchedCount = summary.tracks.count
-                        reportUnmatchedTracks = summary.unmatchedTracks
-                        showReport = true
-                    } else {
-                        dismiss()
-                    }
+                guard !Task.isCancelled else { return }
+                isLoading = false
+                importTask = nil
+                if !summary.unmatchedTracks.isEmpty {
+                    reportMatchedCount = summary.tracks.count
+                    reportUnmatchedTracks = summary.unmatchedTracks
+                    showReport = true
+                } else {
+                    dismiss()
                 }
+            } catch is CancellationError {
+                isLoading = false
+                importTask = nil
             } catch {
-                await MainActor.run {
-                    isLoading = false
-                    errorMessage = error.localizedDescription
-                }
+                guard !Task.isCancelled else { return }
+                isLoading = false
+                importTask = nil
+                errorMessage = error.localizedDescription
             }
         }
     }

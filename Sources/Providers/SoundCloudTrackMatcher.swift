@@ -18,7 +18,7 @@ final class SoundCloudTrackMatcher: Sendable {
     ]
 
     private let phraseJunkKeywords: [String] = [
-        "sped up", "speed up", "type beat", "bass boosted"
+        "sped up", "speed up", "spedup", "speedup", "type beat", "bass boosted"
     ]
 
     private static let cleanTitleRegexes: [NSRegularExpression] = [
@@ -118,11 +118,7 @@ final class SoundCloudTrackMatcher: Sendable {
 
         let query = primaryArtist.isEmpty ? cleanTitle : "\(primaryArtist) \(cleanTitle)"
         var candidates = (try? await ProviderRegistry.shared.soundCloud.searchCandidates(query: query, limit: 20)) ?? []
-        if candidates.isEmpty, !primaryArtist.isEmpty {
-            candidates = (try? await ProviderRegistry.shared.soundCloud.searchCandidates(query: cleanTitle, limit: 15)) ?? []
-        }
-
-        return candidates
+        var ranked = candidates
             .filter { $0.track.remoteID != excludingRemoteID }
             .compactMap { cand -> (RemoteTrack, Double)? in
                 guard let score = scoreCandidate(cand, stub: stub, cleanStubTitle: cleanTitle),
@@ -131,6 +127,27 @@ final class SoundCloudTrackMatcher: Sendable {
                 }
                 return (cand.track, score)
             }
+
+        if ranked.isEmpty, !primaryArtist.isEmpty {
+            let fallbackCandidates = (try? await ProviderRegistry.shared.soundCloud.searchCandidates(query: cleanTitle, limit: 15)) ?? []
+            var seen = Set(candidates.map(\.track.remoteID))
+            var mergedNew: [SoundCloudSearchCandidate] = []
+            for cand in fallbackCandidates where seen.insert(cand.track.remoteID).inserted {
+                candidates.append(cand)
+                mergedNew.append(cand)
+            }
+            ranked = mergedNew
+                .filter { $0.track.remoteID != excludingRemoteID }
+                .compactMap { cand -> (RemoteTrack, Double)? in
+                    guard let score = scoreCandidate(cand, stub: stub, cleanStubTitle: cleanTitle),
+                          score >= confidenceThreshold else {
+                        return nil
+                    }
+                    return (cand.track, score)
+                }
+        }
+
+        return ranked
             .sorted { $0.1 > $1.1 }
             .map(\.0)
     }
@@ -140,9 +157,15 @@ final class SoundCloudTrackMatcher: Sendable {
             return try await searchAndScore(for: stub)
         } catch is CancellationError {
             return nil
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            return nil
         } catch {
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            return try? await searchAndScore(for: stub)
+            do {
+                try await Task.sleep(nanoseconds: 350_000_000)
+                return try await searchAndScore(for: stub)
+            } catch {
+                return nil
+            }
         }
     }
 
@@ -188,8 +211,10 @@ final class SoundCloudTrackMatcher: Sendable {
         stub: SpotifyTrackStub,
         cleanStubTitle: String
     ) -> Double? {
-        // 1. Reject 30-sec previews (snipped / policy SNIP / ~30s for >60s tracks) and Opus/OGG-only tracks
-        guard !candidate.isSnippedOrPreview, candidate.hasCompatibleNonOpusFormat else {
+        // 1. Reject blocked tracks, 30-sec previews (snipped / policy SNIP / ~30s for >60s tracks) and Opus/OGG-only tracks
+        guard candidate.policy.uppercased() != "BLOCK",
+              !candidate.isSnippedOrPreview,
+              candidate.hasCompatibleNonOpusFormat else {
             return nil
         }
 
@@ -245,9 +270,12 @@ final class SoundCloudTrackMatcher: Sendable {
 
         let rawTitleMetrics = computeTitleMetrics(candCleanTitleNorm)
         let splitTitleMetrics = embeddedTitleNorm.map { computeTitleMetrics($0) }
-        let bestTitle = (splitTitleMetrics != nil && splitTitleMetrics!.score > rawTitleMetrics.score)
-            ? splitTitleMetrics!
-            : rawTitleMetrics
+        let bestTitle: (score: Double, recall: Double)
+        if let split = splitTitleMetrics, split.score > rawTitleMetrics.score {
+            bestTitle = split
+        } else {
+            bestTitle = rawTitleMetrics
+        }
 
         guard bestTitle.recall >= 0.50 else {
             return nil
@@ -278,15 +306,31 @@ final class SoundCloudTrackMatcher: Sendable {
                     bestArtistMatch = max(bestArtistMatch, 1.0)
                     continue
                 }
-                if (aNorm.count >= 3 && (candUsernameNorm.contains(aNorm) || candEmbeddedArtistNorm.contains(aNorm))) ||
-                   (aTranslit.count >= 3 && (candUserTranslit.contains(aTranslit) || candEmbTranslit.contains(aTranslit))) {
-                    bestArtistMatch = max(bestArtistMatch, 0.90)
-                    continue
-                }
-                if (aNorm.count >= 3 && candTitleFullNorm.contains(aNorm)) ||
-                   (aTranslit.count >= 3 && candTitleTranslit.contains(aTranslit)) {
-                    bestArtistMatch = max(bestArtistMatch, 0.78)
-                    continue
+                if aNorm.count >= 5 {
+                    if candUsernameNorm.contains(aNorm) || candEmbeddedArtistNorm.contains(aNorm) ||
+                       (aTranslit.count >= 5 && (candUserTranslit.contains(aTranslit) || candEmbTranslit.contains(aTranslit))) {
+                        bestArtistMatch = max(bestArtistMatch, 0.90)
+                        continue
+                    }
+                    if candTitleFullNorm.contains(aNorm) || (aTranslit.count >= 5 && candTitleTranslit.contains(aTranslit)) {
+                        bestArtistMatch = max(bestArtistMatch, 0.78)
+                        continue
+                    }
+                } else {
+                    let userTokens = Set(tokenize(candUsernameNorm + " " + candEmbeddedArtistNorm))
+                    let userTranslitTokens = Set(tokenize(candUserTranslit + " " + candEmbTranslit))
+                    if (!aTokens.isEmpty && aTokens.isSubset(of: userTokens)) ||
+                       (!aTranslitTokens.isEmpty && aTranslitTokens.isSubset(of: userTranslitTokens)) {
+                        bestArtistMatch = max(bestArtistMatch, 0.90)
+                        continue
+                    }
+                    let titleToks = Set(tokenize(candTitleFullNorm))
+                    let titleTranslitToks = Set(tokenize(candTitleTranslit))
+                    if (!aTokens.isEmpty && aTokens.isSubset(of: titleToks)) ||
+                       (!aTranslitTokens.isEmpty && aTranslitTokens.isSubset(of: titleTranslitToks)) {
+                        bestArtistMatch = max(bestArtistMatch, 0.78)
+                        continue
+                    }
                 }
 
                 let poolTokens = Set(tokenize(candUsernameNorm + " " + candEmbeddedArtistNorm + " " + candTitleFullNorm))
@@ -326,8 +370,12 @@ final class SoundCloudTrackMatcher: Sendable {
             }
         }
 
+        let baseScore = bestTitle.score + artistScore + durationScore
+        guard baseScore >= confidenceThreshold else {
+            return nil
+        }
         let qualityBonus = candidate.hasHighQualityAAC ? 0.10 : 0.0
-        return bestTitle.score + artistScore + durationScore + qualityBonus
+        return baseScore + qualityBonus
     }
 
     // MARK: - Text Helpers
@@ -358,7 +406,26 @@ final class SoundCloudTrackMatcher: Sendable {
     }
 
     private func allArtists(from raw: String) -> [String] {
-        let cleaned = raw.replacingOccurrences(of: "\u{00A0}", with: " ")
+        let cleaned = raw.replacingOccurrences(of: "\u{00A0}", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return [] }
+        let separators = [", ", " & ", "; ", " x ", " X ", " feat. ", " ft. "]
+        var parts = [cleaned]
+        for sep in separators {
+            parts = parts.flatMap { $0.components(separatedBy: sep) }
+        }
+        var result: [String] = []
+        var seen = Set<String>()
+        for item in [cleaned] + parts {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && seen.insert(trimmed.lowercased()).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    private func primaryArtistName(from raw: String) -> String {
+        let cleaned = raw.replacingOccurrences(of: "\u{00A0}", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         let separators = [", ", " & ", "; ", " x ", " X ", " feat. ", " ft. "]
         var parts = [cleaned]
         for sep in separators {
@@ -366,15 +433,11 @@ final class SoundCloudTrackMatcher: Sendable {
         }
         return parts
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-    }
-
-    private func primaryArtistName(from raw: String) -> String {
-        allArtists(from: raw).first ?? ""
+            .first(where: { !$0.isEmpty }) ?? ""
     }
 
     private func normalize(_ text: String) -> String {
-        text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+        text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
             .lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }

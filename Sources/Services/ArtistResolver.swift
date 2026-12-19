@@ -24,15 +24,47 @@ enum ArtistResolver {
     private static let separators = [" - ", " — ", " – ", " | "]
 
     private static let liveVersionRegexes: [NSRegularExpression] = [
-        #"(?:\(|\[|\s-\s|\|\s*)\s*(?:live|лайв|концерт)(?:\s+at|\s+session)?\s*(?:\)|\]|$)"#,
-        #"(?<![\p{L}\p{N}])live\s+(?:version|session|at)(?![\p{L}\p{N}])"#
+        #"(?:\(|\[|\s-\s|\|\s*)\s*(?:live|лайв|концерт)(?:\s+(?:at|in|on|from|session|version|\d{4})\b[^)\]|]*)?\s*(?:\)|\]|$)"#,
+        #"(?<![\p{L}\p{N}])live\s+(?:version|session|at|in|from)(?![\p{L}\p{N}])"#
     ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
 
     private static let compoundArtistSepRegexes: [NSRegularExpression] = [
-        #"\s+(?:feat\.?|ft\.?|featuring|with|vs\.?)\s+"#,
+        #"\s+(?:feat\.?|featuring|with|vs\.?)\s+"#,
         #"\s+[xXхХ×]\s+"#,
         #",\s+(?!the\b)"#
     ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    private static let ftSeparatorRegex = try? NSRegularExpression(pattern: #"(\S+)\s+ft\.?\s+"#, options: [.caseInsensitive])
+
+    private static let preservedAmpersandBands: [String] = [
+        "above & beyond",
+        "simon & garfunkel",
+        "hall & oates",
+        "mumford & sons",
+        "earth, wind & fire",
+        "earth wind & fire",
+        "brooks & dunn",
+        "belle & sebastian",
+        "angus & julia stone",
+        "tegan & sara",
+        "chase & status",
+        "ike & tina turner",
+        "sonny & cher",
+        "crosby, stills & nash",
+        "emerson, lake & palmer",
+        "iron & wine",
+        "she & him",
+        "florence & the machine",
+        "kool & the gang",
+        "tom petty & the heartbreakers",
+        "sly & the family stone",
+        "nick cave & the bad seeds",
+        "huey lewis & the news",
+        "daryl hall & john oates",
+        "harris & ford",
+        "t & sugah",
+        "mack & ryan"
+    ]
 
     private static let titleFeaturesRegexes: [NSRegularExpression] = [
         #"\(\s*(?:feat|ft|featuring)\.?\s+([^)]+)\)"#,
@@ -58,7 +90,7 @@ enum ArtistResolver {
         #"(?<![\p{L}\p{N}])prod\.?(?:\s+by)?\s+[^|\-–—(\[]+"#,
         #"(?<![\p{L}\p{N}])(?:feat|ft|featuring)\.?\s+[^|\-–—(\[]+"#,
         #"(?<![\p{L}\p{N}])full\s+(?:version|ver|track|audio|версия|трек)(?![\p{L}\p{N}])"#,
-        #"(?:\s*[-|–—]\s*|\s+)full(?=\s*(?:$|[-|–—(\[]))"#,
+        #"\s*[-|–—]\s*full(?=\s*(?:$|[-|–—(\[]))"#,
         #"\s*-\s*(?:remaster(?:ed)?|explicit|single version|radio edit|topic).*$"#,
         #"\s*VEVO$"#,
         #"\(\s*\)"#,
@@ -68,9 +100,12 @@ enum ArtistResolver {
     private static let whitespaceCollapseRegex = try? NSRegularExpression(pattern: #"\s+"#, options: [])
 
     private static let reuploaderSubstrings: [String] = [
-        "archive", "archv", "repost", "reupload", "slowed", "reverb",
-        "lyrics", "tracks", "music", "слив", "перезалив", "channel",
-        "t.me/", "tg:", "fanpage", "fanclub"
+        "archv", "repost", "reupload", "slowed", "reverb",
+        "lyrics", "слив", "перезалив", "t.me/", "tg:", "fanpage", "fanclub",
+        "official music", "music channel", "music archive", "music hub",
+        "tracks archive", "audio archive", "archive channel", "tg channel",
+        "music repost", "best tracks", "top tracks", "daily tracks", "free tracks",
+        "sound archive", "reupload channel", "youtube channel"
     ]
 
     private static let placeholderArtists: Set<String> = [
@@ -201,6 +236,7 @@ enum ArtistResolver {
         let lower = name
             .replacingOccurrences(of: "ё", with: "е")
             .replacingOccurrences(of: "Ё", with: "е")
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
 
@@ -242,10 +278,11 @@ enum ArtistResolver {
 
     // MARK: - Reuploader Detection
 
-    static func isReuploaderName(_ uploader: String) -> Bool {
+    static func isReuploaderName(_ uploader: String, isVerified: Bool = false) -> Bool {
         let lower = uploader.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower.isEmpty { return true }
         if placeholderArtists.contains(lower) { return true }
+        if isVerified { return false }
 
         for sub in reuploaderSubstrings {
             if lower.contains(sub) {
@@ -309,6 +346,29 @@ enum ArtistResolver {
     static func splitCompoundArtists(_ raw: String) -> [String] {
         var working = raw.replacingOccurrences(of: "\u{00A0}", with: " ")
 
+        // Protect known band names containing " & " (and ", ") from being split into separate artists
+        let lowerWorking = working.lowercased()
+        for band in preservedAmpersandBands where lowerWorking.contains(band) {
+            if let range = working.range(of: band, options: .caseInsensitive) {
+                let protected = String(working[range])
+                    .replacingOccurrences(of: " & ", with: "\u{0007}AMP\u{0007}")
+                    .replacingOccurrences(of: ", ", with: "\u{0007}COMMA\u{0007}")
+                working.replaceSubrange(range, with: protected)
+            }
+        }
+
+        // Split " ft " / " ft. " only when NOT preceded by digits (e.g. keep "6 ft Under")
+        if let ftRx = Self.ftSeparatorRegex {
+            let matches = ftRx.matches(in: working, range: NSRange(working.startIndex..., in: working)).reversed()
+            for m in matches {
+                guard let fullRange = Range(m.range, in: working),
+                      let prevRange = Range(m.range(at: 1), in: working) else { continue }
+                let prevWord = String(working[prevRange])
+                if prevWord.allSatisfy(\.isNumber) { continue }
+                working.replaceSubrange(fullRange, with: "\(prevWord)|||")
+            }
+        }
+
         for rx in Self.compoundArtistSepRegexes {
             working = rx.stringByReplacingMatches(
                 in: working,
@@ -323,7 +383,10 @@ enum ArtistResolver {
         var result: [String] = []
         var seenKeys = Set<String>()
         for part in working.components(separatedBy: "|||") {
-            let trimmed = cleanJunk(part)
+            let restored = part
+                .replacingOccurrences(of: "\u{0007}AMP\u{0007}", with: " & ")
+                .replacingOccurrences(of: "\u{0007}COMMA\u{0007}", with: ", ")
+            let trimmed = cleanJunk(restored)
             let key = artistKey(for: trimmed)
             guard !key.isEmpty,
                   !placeholderArtists.contains(trimmed.lowercased()),
@@ -417,10 +480,14 @@ enum ArtistResolver {
 
     static func deduplicateTracksForQueue(_ tracks: [Track]) -> [Track] {
         var bestByDedupKey: [String: (index: Int, track: Track, qualityScore: Int)] = [:]
-        var orderedKeys: [String] = []
+        var orderedEntries: [(index: Int, key: String?, track: Track)] = []
 
         for (idx, track) in tracks.enumerated() {
             let key = track.dedupKey
+            if key.isEmpty || key == "|" || key.hasSuffix("|") {
+                orderedEntries.append((idx, nil, track))
+                continue
+            }
             var score = 0
             if track.isAvailableOffline { score += 100 }
             if track.versionTag == nil { score += 50 }
@@ -435,14 +502,17 @@ enum ArtistResolver {
                     bestByDedupKey[key] = (existing.index, track, score)
                 }
             } else {
-                orderedKeys.append(key)
+                orderedEntries.append((idx, key, track))
                 bestByDedupKey[key] = (idx, track, score)
             }
         }
 
-        return orderedKeys
-            .compactMap { bestByDedupKey[$0] }
-            .sorted { $0.index < $1.index }
-            .map(\.track)
+        return orderedEntries
+            .compactMap { entry in
+                if let k = entry.key {
+                    return bestByDedupKey[k]?.track
+                }
+                return entry.track
+            }
     }
 }

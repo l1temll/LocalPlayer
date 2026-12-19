@@ -95,6 +95,7 @@ struct TrackInspectorSheet: View {
                     }
                     .padding(.vertical, 4)
                 }
+                .listRowBackground(theme.elevatedColor)
 
                 Section("Редактирование тегов") {
                     TextField("Название", text: $title)
@@ -103,18 +104,23 @@ struct TrackInspectorSheet: View {
                     TextField("Жанр", text: $genre)
 
                     Button("Сохранить изменения") {
+                        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanAlbum = album.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanGenre = genre.trimmingCharacters(in: .whitespacesAndNewlines)
                         container.updateTrackMetadata(
                             trackID: track.id,
-                            title: title.isEmpty ? track.title : title,
-                            artist: artist.isEmpty ? track.artist : artist,
-                            album: album,
-                            genre: genre
+                            title: cleanTitle.isEmpty ? track.title : cleanTitle,
+                            artist: cleanArtist.isEmpty ? track.artist : cleanArtist,
+                            album: cleanAlbum,
+                            genre: cleanGenre
                         )
                         dismiss()
                     }
                     .foregroundStyle(theme.accentColor)
                     .fontWeight(.semibold)
                 }
+                .listRowBackground(theme.elevatedColor)
 
                 Section("Технические данные и статистика") {
                     LabeledContent("Формат", value: track.format.isEmpty ? "Поток" : track.format)
@@ -128,6 +134,7 @@ struct TrackInspectorSheet: View {
                         LabeledContent("Источник", value: url)
                     }
                 }
+                .listRowBackground(theme.elevatedColor)
             }
             .scrollContentBackground(.hidden)
             .background(theme.backgroundColor)
@@ -138,14 +145,13 @@ struct TrackInspectorSheet: View {
                     Button("Готово") { dismiss() }
                 }
             }
-            .onAppear {
+            .task(id: track.id) {
                 let tid = track.id
-                Task {
-                    let loaded = await Task.detached(priority: .utility) {
-                        DatabaseManager.shared.fetchTrackPlayStats(trackID: tid)
-                    }.value
-                    stats = loaded
-                }
+                let loaded = await Task.detached(priority: .utility) {
+                    DatabaseManager.shared.fetchTrackPlayStats(trackID: tid)
+                }.value
+                guard !Task.isCancelled else { return }
+                stats = loaded
             }
         }
     }
@@ -161,6 +167,35 @@ struct AddToPlaylistSheet: View {
     let track: Track
     @State private var newPlaylistName: String = ""
     @State private var showCreateField: Bool = false
+    @State private var containingPlaylistIDs: Set<String> = []
+
+    private var trimmedNewPlaylistName: String {
+        newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func createPlaylistAndAddTrack() {
+        let trimmed = trimmedNewPlaylistName
+        guard !trimmed.isEmpty else { return }
+        let pl = container.createPlaylist(title: trimmed)
+        container.addTrack(track, toPlaylist: pl)
+        dismiss()
+    }
+
+    private func russianTrackCountLabel(_ count: Int) -> String {
+        let mod100 = abs(count) % 100
+        let mod10 = abs(count) % 10
+        let word: String
+        if (11...14).contains(mod100) {
+            word = "треков"
+        } else {
+            switch mod10 {
+            case 1: word = "трек"
+            case 2, 3, 4: word = "трека"
+            default: word = "треков"
+            }
+        }
+        return "\(count) \(word)"
+    }
 
     var body: some View {
         NavigationStack {
@@ -172,15 +207,16 @@ struct AddToPlaylistSheet: View {
                         if showCreateField {
                             HStack {
                                 TextField("Название нового плейлиста", text: $newPlaylistName)
+                                    .submitLabel(.done)
+                                    .onSubmit {
+                                        createPlaylistAndAddTrack()
+                                    }
                                 Button("Создать") {
-                                    let trimmed = newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    guard !trimmed.isEmpty else { return }
-                                    let pl = container.createPlaylist(title: trimmed)
-                                    container.addTrack(track, toPlaylist: pl)
-                                    dismiss()
+                                    createPlaylistAndAddTrack()
                                 }
                                 .fontWeight(.semibold)
-                                .foregroundStyle(theme.accentColor)
+                                .foregroundStyle(trimmedNewPlaylistName.isEmpty ? theme.secondaryTextColor : theme.accentColor)
+                                .disabled(trimmedNewPlaylistName.isEmpty)
                             }
                         } else {
                             Button {
@@ -197,6 +233,7 @@ struct AddToPlaylistSheet: View {
                     if !container.playlists.isEmpty {
                         Section("Ваши плейлисты") {
                             ForEach(container.playlists) { playlist in
+                                let alreadyInPlaylist = containingPlaylistIDs.contains(playlist.id)
                                 Button {
                                     container.addTrack(track, toPlaylist: playlist)
                                     dismiss()
@@ -209,13 +246,18 @@ struct AddToPlaylistSheet: View {
 
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(playlist.title)
-                                                .foregroundStyle(.white)
+                                                .foregroundStyle(theme.primaryTextColor)
                                                 .fontWeight(.medium)
-                                            Text("\(playlist.trackCount) треков")
+                                            Text(russianTrackCountLabel(playlist.trackCount))
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         }
                                         Spacer()
+                                        if alreadyInPlaylist {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.system(size: 18, weight: .semibold))
+                                                .foregroundStyle(theme.accentColor)
+                                        }
                                     }
                                 }
                                 .listRowBackground(theme.elevatedColor)
@@ -231,6 +273,22 @@ struct AddToPlaylistSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Отмена") { dismiss() }
                 }
+            }
+            .task(id: track.id) {
+                let tid = track.id
+                let playlistIDs = container.playlists.map(\.id)
+                let matches = await Task.detached(priority: .utility) { () -> Set<String> in
+                    var found = Set<String>()
+                    for pid in playlistIDs {
+                        if Task.isCancelled { break }
+                        if DatabaseManager.shared.fetchTracks(inPlaylist: pid).contains(where: { $0.id == tid }) {
+                            found.insert(pid)
+                        }
+                    }
+                    return found
+                }.value
+                guard !Task.isCancelled else { return }
+                containingPlaylistIDs = matches
             }
         }
     }

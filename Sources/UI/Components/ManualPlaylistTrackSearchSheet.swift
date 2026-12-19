@@ -1,5 +1,7 @@
 import SwiftUI
 import AVFoundation
+import ImageIO
+import UIKit
 
 @MainActor
 private final class TrackPreviewPlayerController: ObservableObject {
@@ -9,7 +11,18 @@ private final class TrackPreviewPlayerController: ObservableObject {
     private var previewPlayer: AVPlayer?
     private var autoStopTask: Task<Void, Never>?
     private var resolveTask: Task<Void, Never>?
+    private var endObserver: NSObjectProtocol?
+    private var failObserver: NSObjectProtocol?
     private var pausedMainPlayerForPreview = false
+
+    deinit {
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        if let failObserver {
+            NotificationCenter.default.removeObserver(failObserver)
+        }
+    }
 
     func togglePreview(remote: RemoteTrack) {
         let itemID = remote.id
@@ -114,11 +127,34 @@ private final class TrackPreviewPlayerController: ObservableObject {
     }
 
     private func startPreviewPlayer(with item: AVPlayerItem, id: String) {
+        removeObservers()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
         try? AVAudioSession.sharedInstance().setActive(true)
         let p = AVPlayer(playerItem: item)
         previewPlayer = p
         previewingID = id
+
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.previewingID == id else { return }
+                self.stop(resumeMainIfPaused: true)
+            }
+        }
+        failObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.previewingID == id else { return }
+                self.stop(resumeMainIfPaused: true)
+            }
+        }
+
         p.play()
 
         autoStopTask = Task { [weak self] in
@@ -130,11 +166,28 @@ private final class TrackPreviewPlayerController: ObservableObject {
         }
     }
 
+    private func removeObservers() {
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+        if let failObserver {
+            NotificationCenter.default.removeObserver(failObserver)
+            self.failObserver = nil
+        }
+    }
+
+    func stopAndCancelResume() {
+        pausedMainPlayerForPreview = false
+        stop(resumeMainIfPaused: false)
+    }
+
     func stop(resumeMainIfPaused: Bool = true) {
         resolveTask?.cancel()
         resolveTask = nil
         autoStopTask?.cancel()
         autoStopTask = nil
+        removeObservers()
         previewPlayer?.pause()
         previewPlayer?.replaceCurrentItem(with: nil)
         previewPlayer = nil
@@ -144,6 +197,90 @@ private final class TrackPreviewPlayerController: ObservableObject {
         if resumeMainIfPaused && pausedMainPlayerForPreview {
             pausedMainPlayerForPreview = false
             AudioPlayerManager.shared.play()
+        }
+    }
+}
+
+private final class RemoteThumbnailCache {
+    static let shared = RemoteThumbnailCache()
+    private let cache = NSCache<NSURL, UIImage>()
+
+    private init() {
+        cache.countLimit = 120
+        cache.totalCostLimit = 24 * 1024 * 1024
+    }
+
+    func image(for url: URL) -> UIImage? {
+        cache.object(forKey: url as NSURL)
+    }
+
+    func store(_ image: UIImage, for url: URL) {
+        let cost = max(Int(image.size.width * image.size.height * image.scale * image.scale * 4), 1)
+        cache.setObject(image, forKey: url as NSURL, cost: cost)
+    }
+}
+
+private struct CachedRemoteThumbnailView: View {
+    let url: URL?
+    let size: CGFloat
+    let cornerRadius: CGFloat
+    let accentColor: Color
+
+    @State private var loaded: (url: URL, image: UIImage)?
+
+    var body: some View {
+        let cached = url.flatMap { RemoteThumbnailCache.shared.image(for: $0) }
+        let matched = (loaded?.url == url) ? loaded?.image : nil
+        let displayImage = matched ?? cached
+
+        Group {
+            if let image = displayImage {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(accentColor.opacity(0.22))
+                    .overlay(Image(systemName: "music.note").foregroundStyle(accentColor))
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .task(id: url) {
+            guard let url else {
+                loaded = nil
+                return
+            }
+            if let existing = RemoteThumbnailCache.shared.image(for: url) {
+                if loaded?.url != url || loaded?.image !== existing {
+                    loaded = (url: url, image: existing)
+                }
+                return
+            }
+            let targetPx = Int(size * 3)
+            let fetched = await Task.detached(priority: .utility) { () -> UIImage? in
+                guard !Task.isCancelled else { return nil }
+                guard let (data, response) = try? await URLSession.shared.data(from: url),
+                      let http = response as? HTTPURLResponse,
+                      (200...299).contains(http.statusCode),
+                      !Task.isCancelled else {
+                    return nil
+                }
+                guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+                let opts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: max(targetPx, 120)
+                ]
+                guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else {
+                    return nil
+                }
+                return UIImage(cgImage: cg)
+            }.value
+            guard !Task.isCancelled, let fetched else { return }
+            RemoteThumbnailCache.shared.store(fetched, for: url)
+            loaded = (url: url, image: fetched)
         }
     }
 }
@@ -187,6 +324,8 @@ struct ManualPlaylistTrackSearchSheet: View {
     @State private var isApplying = false
     @State private var searchError: String?
     @State private var searchToken = UUID()
+    @State private var searchTask: Task<Void, Never>?
+    @State private var localMatchTask: Task<Void, Never>?
 
     private var originalTitle: String {
         switch mode {
@@ -216,7 +355,22 @@ struct ManualPlaylistTrackSearchSheet: View {
         }
     }
 
+    private func scheduleLocalMatchesUpdate(immediate: Bool = false) {
+        localMatchTask?.cancel()
+        guard source == .local else { return }
+        if immediate {
+            updateLocalMatches()
+            return
+        }
+        localMatchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled, source == .local else { return }
+            updateLocalMatches()
+        }
+    }
+
     private func updateLocalMatches() {
+        guard source == .local else { return }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else {
             localMatches = []
@@ -299,16 +453,23 @@ struct ManualPlaylistTrackSearchSheet: View {
                 }
             }
             .onAppear {
-                updateLocalMatches()
-                runSearch()
+                if source == .local {
+                    scheduleLocalMatchesUpdate(immediate: true)
+                } else {
+                    runSearch()
+                }
             }
             .onChange(of: query) { _, _ in
-                updateLocalMatches()
+                scheduleLocalMatchesUpdate()
             }
             .onChange(of: container.tracks.count) { _, _ in
-                updateLocalMatches()
+                scheduleLocalMatchesUpdate()
             }
             .onDisappear {
+                searchTask?.cancel()
+                searchTask = nil
+                localMatchTask?.cancel()
+                localMatchTask = nil
                 preview.stop(resumeMainIfPaused: true)
             }
         }
@@ -407,7 +568,14 @@ struct ManualPlaylistTrackSearchSheet: View {
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.76)) {
                             source = item
                         }
-                        if item != .local {
+                        if item == .local {
+                            searchTask?.cancel()
+                            searchTask = nil
+                            isSearching = false
+                            searchError = nil
+                            scheduleLocalMatchesUpdate(immediate: true)
+                        } else {
+                            localMatchTask?.cancel()
                             runSearch()
                         }
                     } label: {
@@ -496,17 +664,12 @@ struct ManualPlaylistTrackSearchSheet: View {
         let badgeText = remote.sourceID == "soundcloud" ? "SC • AAC/MP3" : "YT"
 
         return HStack(spacing: 10) {
-            AsyncImage(url: remote.artworkURL) { phase in
-                if let img = phase.image {
-                    img.resizable().scaledToFill()
-                } else {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(theme.accentColor.opacity(0.22))
-                        .overlay(Image(systemName: "music.note").foregroundStyle(theme.accentColor))
-                }
-            }
-            .frame(width: 46, height: 46)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            CachedRemoteThumbnailView(
+                url: remote.artworkURL,
+                size: 46,
+                cornerRadius: 8,
+                accentColor: theme.accentColor
+            )
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(remote.title)
@@ -560,6 +723,8 @@ struct ManualPlaylistTrackSearchSheet: View {
                 }
                 .frame(width: 34, height: 34)
                 .background(Circle().fill(Color.white.opacity(0.08)))
+                .frame(width: 42, height: 42)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.pressScale)
 
@@ -632,6 +797,8 @@ struct ManualPlaylistTrackSearchSheet: View {
                 }
                 .frame(width: 34, height: 34)
                 .background(Circle().fill(Color.white.opacity(0.08)))
+                .frame(width: 42, height: 42)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.pressScale)
 
@@ -653,6 +820,7 @@ struct ManualPlaylistTrackSearchSheet: View {
     }
 
     private func runSearch() {
+        searchTask?.cancel()
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, source != .local else { return }
 
@@ -664,15 +832,19 @@ struct ManualPlaylistTrackSearchSheet: View {
             ? ProviderRegistry.shared.soundCloud
             : ProviderRegistry.shared.youtubeMusic
 
-        Task.detached(priority: .utility) {
+        searchTask = Task.detached(priority: .utility) {
             do {
                 let page = try await provider.searchPage(query: q, cursor: nil)
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     guard searchToken == token else { return }
                     remoteResults = page.tracks
                     isSearching = false
                 }
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     guard searchToken == token else { return }
                     searchError = error.localizedDescription
@@ -685,7 +857,7 @@ struct ManualPlaylistTrackSearchSheet: View {
     private func applySelection(remote: RemoteTrack?, localTrack: Track?) {
         guard !isApplying else { return }
         isApplying = true
-        preview.stop(resumeMainIfPaused: false)
+        preview.stopAndCancelResume()
         theme.triggerHaptic(.medium)
 
         Task {

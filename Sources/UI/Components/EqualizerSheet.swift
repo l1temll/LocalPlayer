@@ -23,7 +23,7 @@ struct EqualizerSheet: View {
                                 Image(systemName: "waveform.badge.exclamationmark")
                                     .font(.system(size: 16, weight: .semibold))
                                     .foregroundStyle(theme.accentColor)
-                                Text("Полный EQ и Reverb активны для скачанных треков. Для онлайн-потока применяется скорость/питч.")
+                                Text("Полный EQ и Reverb активны для скачанных треков. Для онлайн-потока скорость меняет темп и тональность вместе (varispeed).")
                                     .font(.caption)
                                     .foregroundStyle(theme.secondaryTextColor)
                             }
@@ -109,9 +109,11 @@ struct EqualizerSheet: View {
                                     value: Binding(
                                         get: { Double(effects.config.speedRate) },
                                         set: { val in
-                                            effects.config.preset = .custom
-                                            effects.config.speedRate = Float((val * 100).rounded() / 100)
-                                            player.syncEffectsStateIfNeeded()
+                                            let rounded = Float((val * 100).rounded() / 100)
+                                            applyConfigUpdate { cfg in
+                                                cfg.preset = .custom
+                                                cfg.speedRate = rounded
+                                            }
                                         }
                                     ),
                                     in: 0.60...1.50,
@@ -133,9 +135,11 @@ struct EqualizerSheet: View {
                                     value: Binding(
                                         get: { Double(effects.config.pitchCents) },
                                         set: { val in
-                                            effects.config.preset = .custom
-                                            effects.config.pitchCents = Float(val.rounded())
-                                            player.syncEffectsStateIfNeeded()
+                                            let rounded = Float(val.rounded())
+                                            applyConfigUpdate { cfg in
+                                                cfg.preset = .custom
+                                                cfg.pitchCents = rounded
+                                            }
                                         }
                                     ),
                                     in: -600...600,
@@ -157,9 +161,11 @@ struct EqualizerSheet: View {
                                     value: Binding(
                                         get: { Double(effects.config.reverbMix) },
                                         set: { val in
-                                            effects.config.preset = .custom
-                                            effects.config.reverbMix = Float(val.rounded())
-                                            player.syncEffectsStateIfNeeded()
+                                            let rounded = Float(val.rounded())
+                                            applyConfigUpdate { cfg in
+                                                cfg.preset = .custom
+                                                cfg.reverbMix = rounded
+                                            }
                                         }
                                     ),
                                     in: 0...60,
@@ -199,9 +205,20 @@ struct EqualizerSheet: View {
         }
     }
 
+    private func applyConfigUpdate(_ mutate: (inout EqualizerConfig) -> Void) {
+        let prev = effects.config
+        var next = prev
+        mutate(&next)
+        guard next != prev else { return }
+        effects.config = next
+        if prev.isEffectActive != next.isEffectActive || abs(prev.speedRate - next.speedRate) > 0.001 {
+            player.syncEffectsStateIfNeeded()
+        }
+    }
+
     private func eqBandColumn(index: Int) -> some View {
-        let gain = effects.config.bandGains[index]
-        let label = EqualizerConfig.bandLabels[index]
+        let gain = effects.config.bandGains.indices.contains(index) ? effects.config.bandGains[index] : 0
+        let label = EqualizerConfig.bandLabels.indices.contains(index) ? EqualizerConfig.bandLabels[index] : ""
         let normalized = CGFloat((gain + 12.0) / 24.0)
 
         return VStack(spacing: 6) {
@@ -210,7 +227,7 @@ struct EqualizerSheet: View {
                 .foregroundStyle(abs(gain) > 0.2 ? theme.accentColor : theme.secondaryTextColor)
 
             GeometryReader { geo in
-                let h = geo.size.height
+                let h = max(geo.size.height, 1)
                 ZStack(alignment: .bottom) {
                     Capsule()
                         .fill(Color.white.opacity(0.10))
@@ -232,10 +249,12 @@ struct EqualizerSheet: View {
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
                             let ratio = 1.0 - min(max(value.location.y / h, 0), 1)
-                            let db = Float((ratio * 24.0 - 12.0).rounded() )
-                            effects.config.preset = .custom
-                            effects.config.bandGains[index] = min(max(db, -12), 12)
-                            player.syncEffectsStateIfNeeded()
+                            let db = min(max(Float((ratio * 24.0 - 12.0).rounded()), -12), 12)
+                            applyConfigUpdate { cfg in
+                                guard cfg.bandGains.indices.contains(index) else { return }
+                                cfg.preset = .custom
+                                cfg.bandGains[index] = db
+                            }
                         }
                 )
             }

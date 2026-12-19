@@ -4,9 +4,18 @@ actor YouTubeSessionContextStore {
     private var cachedVisitorData: String?
     private var lastVisitorInvalidatedAt: Date?
     private var inFlightVisitorTask: Task<String?, Never>?
+    private var inFlightCipherTask: Task<[CipherOp]?, Never>?
     private var cachedCipherOps: [CipherOp]?
     private var cipherFetchedAt: Date?
     private var cipherFailedAt: Date?
+
+    private static let playerVerRegex = try? NSRegularExpression(pattern: #"player(?:\\/|/)([a-zA-Z0-9_-]{8,12})(?:\\/|/)"#)
+    private static let cipherFnRegexes: [NSRegularExpression] = [
+        #"\b[cs]\s*&&\s*[adf]\.set\([^,]+\s*,\s*encodeURIComponent\(([a-zA-Z0-9$]+)\("#,
+        #"\b[a-zA-Z0-9]+\s*&&\s*[a-zA-Z0-9]+\.set\([^,]+\s*,\s*encodeURIComponent\(([a-zA-Z0-9$]+)\("#,
+        #"\bm=([a-zA-Z0-9$]{2,})\(decodeURIComponent\(h\.s\)\)"#
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+    private static let cipherMethodRegex = try? NSRegularExpression(pattern: #"([a-zA-Z0-9_$]+)\s*:\s*function\([^)]*\)\{([^}]+)\}"#)
 
     enum CipherOp: Sendable {
         case reverse
@@ -19,6 +28,8 @@ actor YouTubeSessionContextStore {
         lastVisitorInvalidatedAt = nil
         inFlightVisitorTask?.cancel()
         inFlightVisitorTask = nil
+        inFlightCipherTask?.cancel()
+        inFlightCipherTask = nil
         cachedCipherOps = nil
         cipherFetchedAt = nil
         cipherFailedAt = nil
@@ -83,7 +94,7 @@ actor YouTubeSessionContextStore {
         if inFlightVisitorTask == task {
             inFlightVisitorTask = nil
         }
-        if let visitor, !visitor.isEmpty, !task.isCancelled {
+        if let visitor = visitor, !visitor.isEmpty, !task.isCancelled {
             cachedVisitorData = visitor
         }
         return visitor
@@ -97,14 +108,32 @@ actor YouTubeSessionContextStore {
             if let failedAt = cipherFailedAt, Date().timeIntervalSince(failedAt) < 900 {
                 return nil
             }
-            guard let fetchedOps = await fetchCipherOperations() else {
-                cipherFailedAt = Date()
+            let task: Task<[CipherOp]?, Never>
+            if let existingTask = inFlightCipherTask {
+                task = existingTask
+            } else {
+                let newTask = Task<[CipherOp]?, Never> {
+                    await self.fetchCipherOperations()
+                }
+                inFlightCipherTask = newTask
+                task = newTask
+            }
+            let fetchedOps = await task.value
+            if inFlightCipherTask == task {
+                inFlightCipherTask = nil
+            }
+            guard let validOps = fetchedOps else {
+                if !task.isCancelled {
+                    cipherFailedAt = Date()
+                }
                 return nil
             }
-            cachedCipherOps = fetchedOps
-            cipherFetchedAt = Date()
-            cipherFailedAt = nil
-            ops = fetchedOps
+            if !task.isCancelled {
+                cachedCipherOps = validOps
+                cipherFetchedAt = Date()
+                cipherFailedAt = nil
+            }
+            ops = validOps
         }
 
         var chars = Array(sig)
@@ -113,7 +142,7 @@ actor YouTubeSessionContextStore {
             case .reverse:
                 chars.reverse()
             case .swap(let pos):
-                if !chars.isEmpty {
+                if pos >= 0 && !chars.isEmpty {
                     let idx = pos % chars.count
                     chars.swapAt(0, idx)
                 }
@@ -127,31 +156,37 @@ actor YouTubeSessionContextStore {
     }
 
     private func fetchCipherOperations() async -> [CipherOp]? {
-        guard let iframeURL = URL(string: "https://www.youtube.com/iframe_api") else { return nil }
-        guard let (apiData, _) = try? await URLSession.shared.data(from: iframeURL) else { return nil }
+        guard !Task.isCancelled,
+              let iframeURL = URL(string: "https://www.youtube.com/iframe_api") else { return nil }
+        var iframeReq = URLRequest(url: iframeURL)
+        iframeReq.timeoutInterval = 15
+        guard let (apiData, apiResp) = try? await URLSession.shared.data(for: iframeReq),
+              let apiHTTP = apiResp as? HTTPURLResponse,
+              (200...299).contains(apiHTTP.statusCode) else { return nil }
         let apiText = String(decoding: apiData, as: UTF8.self)
 
-        guard let verRegex = try? NSRegularExpression(pattern: #"player(?:\\/|/)([a-zA-Z0-9_-]{8,12})(?:\\/|/)"#),
+        guard !Task.isCancelled,
+              let verRegex = Self.playerVerRegex,
               let verMatch = verRegex.firstMatch(in: apiText, range: NSRange(apiText.startIndex..., in: apiText)),
               let verRange = Range(verMatch.range(at: 1), in: apiText) else {
             return nil
         }
         let playerHash = String(apiText[verRange])
-        guard let baseJSURL = URL(string: "https://www.youtube.com/s/player/\(playerHash)/player_ias.vflset/en_US/base.js"),
-              let (jsData, _) = try? await URLSession.shared.data(from: baseJSURL) else {
+        guard let baseJSURL = URL(string: "https://www.youtube.com/s/player/\(playerHash)/player_ias.vflset/en_US/base.js") else {
+            return nil
+        }
+        var baseJSReq = URLRequest(url: baseJSURL)
+        baseJSReq.timeoutInterval = 15
+        guard let (jsData, jsResp) = try? await URLSession.shared.data(for: baseJSReq),
+              let jsHTTP = jsResp as? HTTPURLResponse,
+              (200...299).contains(jsHTTP.statusCode) else {
             return nil
         }
         let js = String(decoding: jsData, as: UTF8.self)
 
-        let fnPatterns = [
-            #"\b[cs]\s*&&\s*[adf]\.set\([^,]+\s*,\s*encodeURIComponent\(([a-zA-Z0-9$]+)\("#,
-            #"\b[a-zA-Z0-9]+\s*&&\s*[a-zA-Z0-9]+\.set\([^,]+\s*,\s*encodeURIComponent\(([a-zA-Z0-9$]+)\("#,
-            #"\bm=([a-zA-Z0-9$]{2,})\(decodeURIComponent\(h\.s\)\)"#
-        ]
         var fnName: String?
-        for pat in fnPatterns {
-            if let rx = try? NSRegularExpression(pattern: pat),
-               let m = rx.firstMatch(in: js, range: NSRange(js.startIndex..., in: js)),
+        for rx in Self.cipherFnRegexes {
+            if let m = rx.firstMatch(in: js, range: NSRange(js.startIndex..., in: js)),
                let r = Range(m.range(at: 1), in: js) {
                 fnName = String(js[r])
                 break
@@ -179,8 +214,7 @@ actor YouTubeSessionContextStore {
         let objDef = String(js[objRange])
 
         var methodKinds: [String: String] = [:]
-        let methodPattern = #"([a-zA-Z0-9_$]+)\s*:\s*function\([^)]*\)\{([^}]+)\}"#
-        if let mRx = try? NSRegularExpression(pattern: methodPattern) {
+        if let mRx = Self.cipherMethodRegex {
             let mMatches = mRx.matches(in: objDef, range: NSRange(objDef.startIndex..., in: objDef))
             for m in mMatches {
                 guard let nameRange = Range(m.range(at: 1), in: objDef),
@@ -203,7 +237,8 @@ actor YouTubeSessionContextStore {
             guard parts.count == 2 else { continue }
             let callPart = String(parts[1])
             guard let parenOpen = callPart.firstIndex(of: "("),
-                  let parenClose = callPart.firstIndex(of: ")") else { continue }
+                  let parenClose = callPart.firstIndex(of: ")"),
+                  parenClose > parenOpen else { continue }
             let mName = String(callPart[..<parenOpen])
             let args = String(callPart[callPart.index(after: parenOpen)..<parenClose]).split(separator: ",")
             let argNum = args.count > 1 ? (Int(args[1].trimmingCharacters(in: .whitespaces)) ?? 0) : 0
@@ -229,6 +264,19 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
         "song", "video", "single", "album", "ep", "episode", "podcast", "playlist",
         "песня", "видео", "сингл", "альбом", "эпизод", "подкаст", "плейлист"
     ]
+
+    private static let yearOnlyRegex = try? NSRegularExpression(pattern: #"^(19|20)\d{2}$"#)
+    private static let viewCountRegex = try? NSRegularExpression(
+        pattern: #"^[\d.,\s]+\s*(?:[kmb]|тыс\.?|млн\.?|млрд\.?)?\s*(?:views?|plays?|streams?|likes?|просмотр\w*|прослушиван\w*|лайк\w*)$"#,
+        options: [.caseInsensitive]
+    )
+
+    private enum ProbeResult {
+        case ok
+        case forbidden
+        case transientFailure
+        case cancelled
+    }
 
     private var iosClientVersion: String {
         ProviderRegistry.shared.remoteConfig.youtubeIOSClientVersion ?? "20.48.3"
@@ -264,33 +312,56 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
         await YouTubePoTokenService.shared.invalidate()
     }
 
-    private func probeStreamURL(_ url: URL, headers: [String: String], contentLength: Int64? = nil) async -> Bool {
-        func fetchByte(range: String) async -> (status: Int, totalSize: Int64?, isHTML: Bool)? {
-            var req = URLRequest(url: url)
-            req.httpMethod = "GET"
-            req.setValue(range, forHTTPHeaderField: "Range")
-            for (k, v) in headers {
-                req.setValue(v, forHTTPHeaderField: k)
+    private func probeStreamURL(_ url: URL, headers: [String: String], contentLength: Int64? = nil) async -> ProbeResult {
+        func fetchByte(range: String) async -> (result: ProbeResult, totalSize: Int64?) {
+            do {
+                try Task.checkCancellation()
+                var req = URLRequest(url: url)
+                req.httpMethod = "GET"
+                req.setValue(range, forHTTPHeaderField: "Range")
+                for (k, v) in headers {
+                    req.setValue(v, forHTTPHeaderField: k)
+                }
+                req.timeoutInterval = 8
+                let (asyncBytes, response) = try await URLSession.shared.bytes(for: req)
+                defer { asyncBytes.task.cancel() }
+                guard let http = response as? HTTPURLResponse else {
+                    return (.transientFailure, nil)
+                }
+                if http.statusCode == 403 {
+                    return (.forbidden, nil)
+                }
+                guard http.statusCode == 200 || http.statusCode == 206 else {
+                    return (.transientFailure, nil)
+                }
+                let mime = (http.mimeType ?? "").lowercased()
+                if mime.contains("text/html") {
+                    return (.transientFailure, nil)
+                }
+                var totalSize: Int64?
+                if let cr = http.value(forHTTPHeaderField: "Content-Range"),
+                   let slash = cr.lastIndex(of: "/"),
+                   let parsed = Int64(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)) {
+                    totalSize = parsed
+                }
+                // Consume only the first byte so servers ignoring Range do not buffer the whole stream in memory.
+                var iterator = asyncBytes.makeAsyncIterator()
+                guard let _ = try await iterator.next() else {
+                    return (.transientFailure, totalSize)
+                }
+                return (.ok, totalSize)
+            } catch is CancellationError {
+                return (.cancelled, nil)
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                return (.cancelled, nil)
+            } catch {
+                return (.transientFailure, nil)
             }
-            req.timeoutInterval = 8
-            guard let (_, response) = try? await URLSession.shared.data(for: req),
-                  let http = response as? HTTPURLResponse else {
-                return nil
-            }
-            let mime = (http.mimeType ?? "").lowercased()
-            var totalSize: Int64?
-            if let cr = http.value(forHTTPHeaderField: "Content-Range"),
-               let slash = cr.lastIndex(of: "/"),
-               let parsed = Int64(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)) {
-                totalSize = parsed
-            }
-            return (http.statusCode, totalSize, mime.contains("text/html"))
         }
 
-        guard let head = await fetchByte(range: "bytes=0-0"),
-              (head.status == 200 || head.status == 206),
-              !head.isHTML else {
-            return false
+        let head = await fetchByte(range: "bytes=0-0")
+        guard head.result == .ok else {
+            return head.result
         }
 
         // YouTube BotGuard epbp=1 often returns 206 for the first ~1 MB and 403 beyond 1 MB.
@@ -298,18 +369,34 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
         let knownLength = contentLength ?? head.totalSize
         if let len = knownLength, len > 1_200_000 {
             let tailProbeOffset = min(len - 1, 1_150_000)
-            guard let mid = await fetchByte(range: "bytes=\(tailProbeOffset)-\(tailProbeOffset)"),
-                  (mid.status == 200 || mid.status == 206),
-                  !mid.isHTML else {
-                return false
+            let mid = await fetchByte(range: "bytes=\(tailProbeOffset)-\(tailProbeOffset)")
+            guard mid.result == .ok else {
+                return mid.result
             }
         }
-        return true
+        return .ok
     }
 
     func canHandle(url: URL) -> Bool {
         guard let host = url.host?.lowercased() else { return false }
-        return host.contains("youtube.com") || host.contains("youtu.be")
+        return host == "youtube.com" || host.hasSuffix(".youtube.com") || host == "youtu.be"
+    }
+
+    private func encodedPathSegment(_ raw: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#&=")
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+
+    private func makeWatchURL(videoID: String) -> URL? {
+        var comps = URLComponents(string: "https://music.youtube.com/watch")
+        comps?.queryItems = [URLQueryItem(name: "v", value: videoID)]
+        return comps?.url
+    }
+
+    private func makeThumbnailURL(videoID: String) -> URL? {
+        let safeID = encodedPathSegment(videoID)
+        return URL(string: "https://i.ytimg.com/vi/\(safeID)/hqdefault.jpg")
     }
 
     private func clientNumericHeader(for clientName: String) -> String? {
@@ -339,8 +426,12 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
             throw ProviderError.invalidURL
         }
         let resolvedVersion = clientVersion ?? webRemixVersion
-        let fetchedVD = await sessionStore.getVisitorData(webRemixVersion: webRemixVersion, region: regionCode)
-        let visitorData = (visitorDataOverride?.isEmpty == false) ? visitorDataOverride : fetchedVD
+        let visitorData: String?
+        if let override = visitorDataOverride, !override.isEmpty {
+            visitorData = override
+        } else {
+            visitorData = await sessionStore.getVisitorData(webRemixVersion: webRemixVersion, region: regionCode)
+        }
 
         var clientObj: [String: Any] = [
             "clientName": clientName,
@@ -422,7 +513,7 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
             sendWebCookie: true,
             body: [
                 "query": query,
-                "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
+                "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA=="
             ]
         )
         var tracks = extractTracksRecursively(from: json)
@@ -448,10 +539,11 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
 
     func resolvePlaylist(url: URL) async throws -> RemotePlaylist {
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        let listID = components?.queryItems?.first(where: { $0.name == "list" })?.value
-        let videoID = extractVideoID(from: url)
+        let listID = components?.queryItems?.first(where: { $0.name == "list" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let videoID = extractVideoID(from: url)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if let listID = listID, !listID.isEmpty {
+        if let listID = listID, !listID.isEmpty,
+           !listID.contains("/"), !listID.contains("?") {
             let browseID = listID.hasPrefix("VL") ? listID : "VL\(listID)"
             let firstPage = try await innertubePost(
                 endpoint: "browse",
@@ -486,7 +578,7 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
                         throw CancellationError()
                     } catch {
                         if attempt < 2 {
-                            try? await Task.sleep(nanoseconds: UInt64((attempt + 1) * 500_000_000))
+                            try await Task.sleep(nanoseconds: UInt64((attempt + 1) * 500_000_000))
                         }
                     }
                 }
@@ -511,13 +603,13 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
             )
         }
 
-        if let vid = videoID {
+        if let vid = videoID, !vid.isEmpty, !vid.contains("/"), !vid.contains("?") {
             let (playerJSON, _) = try await fetchFirstPlayablePlayerJSON(videoID: vid)
             let details = playerJSON["videoDetails"] as? [String: Any]
             let title = (details?["title"] as? String) ?? "YouTube Трек"
             let author = (details?["author"] as? String) ?? "YouTube"
             let lengthSec = Double((details?["lengthSeconds"] as? String) ?? "0") ?? 0
-            let thumb = URL(string: "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg")
+            let thumb = makeThumbnailURL(videoID: vid)
             let track = RemoteTrack(
                 sourceID: id,
                 remoteID: vid,
@@ -527,7 +619,7 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
                 duration: lengthSec,
                 genre: "",
                 tags: "",
-                remoteURL: URL(string: "https://music.youtube.com/watch?v=\(vid)"),
+                remoteURL: makeWatchURL(videoID: vid),
                 artworkURL: thumb
             )
             return RemotePlaylist(
@@ -596,12 +688,14 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
     }
 
     private func appendPoTokenIfNeeded(_ url: URL, poToken: String?) -> URL {
-        guard let pot = poToken, !pot.isEmpty else { return url }
-        guard !(url.query ?? "").contains("pot="),
+        guard let pot = poToken, !pot.isEmpty,
               var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return url
         }
         var items = comps.queryItems ?? []
+        guard !items.contains(where: { $0.name == "pot" }) else {
+            return url
+        }
         items.append(URLQueryItem(name: "pot", value: pot))
         comps.queryItems = items
         return comps.url ?? url
@@ -721,17 +815,24 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
                         return lsr > rsr
                     }
 
-                var sawProbeFailure = false
+                var sawProbe403 = false
                 for fmt in mp4Candidates {
+                    try Task.checkCancellation()
                     if let rawStreamURL = await resolveFormatURL(fmt) {
                         let streamURL = appendPoTokenIfNeeded(rawStreamURL, poToken: poToken)
-                        if await probeStreamURL(streamURL, headers: headers, contentLength: parseContentLength(fmt)) {
+                        let probe = await probeStreamURL(streamURL, headers: headers, contentLength: parseContentLength(fmt))
+                        switch probe {
+                        case .ok:
                             let bps = fmt["bitrate"] as? Int
                             let kbps = bps.map { max(1, $0 / 1000) }
                             return PlaybackAsset(kind: .remoteDirect(url: streamURL, headers: headers, format: "M4A"), bitrateKbps: kbps)
-                        } else {
-                            sawProbeFailure = true
+                        case .forbidden:
+                            sawProbe403 = true
                             sawAny403 = true
+                        case .cancelled:
+                            throw CancellationError()
+                        case .transientFailure:
+                            break
                         }
                     }
                 }
@@ -739,26 +840,47 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
                 if fallbackHLS == nil,
                    let hlsStr = streamingData["hlsManifestUrl"] as? String,
                    let rawHlsURL = URL(string: hlsStr) {
+                    try Task.checkCancellation()
                     let hlsURL = appendPoTokenIfNeeded(rawHlsURL, poToken: poToken)
-                    if await probeStreamURL(hlsURL, headers: headers) {
+                    let probe = await probeStreamURL(hlsURL, headers: headers)
+                    switch probe {
+                    case .ok:
                         fallbackHLS = PlaybackAsset(kind: .remoteHLS(url: hlsURL, headers: headers, format: "HLS"), bitrateKbps: nil)
+                    case .forbidden:
+                        sawProbe403 = true
+                        sawAny403 = true
+                    case .cancelled:
+                        throw CancellationError()
+                    case .transientFailure:
+                        break
                     }
                 }
 
                 if fallbackMuxed == nil {
                     let formats = streamingData["formats"] as? [[String: Any]] ?? []
                     for fmt in formats where ((fmt["mimeType"] as? String) ?? "").lowercased().contains("mp4") {
+                        try Task.checkCancellation()
                         if let rawStreamURL = await resolveFormatURL(fmt) {
                             let streamURL = appendPoTokenIfNeeded(rawStreamURL, poToken: poToken)
-                            if await probeStreamURL(streamURL, headers: headers, contentLength: parseContentLength(fmt)) {
+                            let probe = await probeStreamURL(streamURL, headers: headers, contentLength: parseContentLength(fmt))
+                            switch probe {
+                            case .ok:
                                 fallbackMuxed = PlaybackAsset(kind: .remoteDirect(url: streamURL, headers: headers, format: "MP4"), bitrateKbps: nil)
                                 break
+                            case .forbidden:
+                                sawProbe403 = true
+                                sawAny403 = true
+                            case .cancelled:
+                                throw CancellationError()
+                            case .transientFailure:
+                                continue
                             }
+                            if fallbackMuxed != nil { break }
                         }
                     }
                 }
 
-                if sawProbeFailure {
+                if sawProbe403 {
                     lastReason = "YouTube вернул HTTP 403 при проверке потока"
                     await sessionStore.invalidateVisitorData()
                 }
@@ -881,12 +1003,13 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
         guard let deciphered = await sessionStore.decipherSignature(encryptedSig) else {
             return nil
         }
-        var allowed = CharacterSet.urlQueryAllowed
-        allowed.remove(charactersIn: "&+=#?")
-        let encodedParam = sigParam.addingPercentEncoding(withAllowedCharacters: allowed) ?? sigParam
-        let encodedSig = deciphered.addingPercentEncoding(withAllowedCharacters: allowed) ?? deciphered
-        let separator = rawURL.contains("?") ? "&" : "?"
-        return URL(string: "\(rawURL)\(separator)\(encodedParam)=\(encodedSig)")
+        guard var outComps = URLComponents(string: rawURL) else {
+            return nil
+        }
+        var outItems = outComps.queryItems ?? []
+        outItems.append(URLQueryItem(name: sigParam, value: deciphered))
+        outComps.queryItems = outItems
+        return outComps.url
     }
 
     func relatedTracks(trackID: String) async throws -> [RemoteTrack] {
@@ -910,8 +1033,8 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
             if let shelf = dict["musicShelfRenderer"] {
                 return shelf
             }
-            for key in dict.keys.sorted() {
-                if let val = dict[key], let found = findPrimaryPlaylistShelf(in: val) {
+            for val in dict.values {
+                if let found = findPrimaryPlaylistShelf(in: val) {
                     return found
                 }
             }
@@ -950,7 +1073,7 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
     private func extractVideoID(from url: URL) -> String? {
         let host = url.host?.lowercased() ?? ""
         let parts = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
-        if host.contains("youtu.be") {
+        if host == "youtu.be" || host.hasSuffix(".youtu.be") {
             return parts.first
         }
         if let first = parts.first, (first == "shorts" || first == "live" || first == "embed"), parts.count > 1 {
@@ -980,8 +1103,8 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
                let t = readRunsText(header["title"]) {
                 return t
             }
-            for key in dict.keys.sorted() {
-                if let v = dict[key], let found = findFirstHeaderTitle(in: v) { return found }
+            for v in dict.values {
+                if let found = findFirstHeaderTitle(in: v) { return found }
             }
         } else if let arr = node as? [Any] {
             for item in arr {
@@ -1001,8 +1124,8 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
                let token = contCmd["token"] as? String {
                 return token
             }
-            for key in dict.keys.sorted() {
-                if let v = dict[key], let found = extractContinuationToken(from: v) { return found }
+            for v in dict.values {
+                if let found = extractContinuationToken(from: v) { return found }
             }
         } else if let arr = node as? [Any] {
             for item in arr {
@@ -1034,10 +1157,8 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
                 results.append(track)
                 return
             }
-            for key in dict.keys.sorted() {
-                if let val = dict[key] {
-                    collectTracks(node: val, results: &results, seen: &seen)
-                }
+            for val in dict.values {
+                collectTracks(node: val, results: &results, seen: &seen)
             }
         } else if let arr = node as? [Any] {
             for item in arr {
@@ -1088,7 +1209,9 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
                 artist = explicitArtists.joined(separator: ", ")
             } else {
                 let filtered = allParts.filter { part in
-                    !Self.ignoredArtistBadges.contains(part.lowercased()) && parseTimeString(part) == nil
+                    !Self.ignoredArtistBadges.contains(part.lowercased())
+                        && parseTimeString(part) == nil
+                        && !isYearOrViewCount(part)
                 }
                 if let firstArtist = filtered.first {
                     artist = firstArtist
@@ -1112,7 +1235,7 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
         }
 
         guard !title.isEmpty else { return nil }
-        let thumbURL = extractBestThumbnail(from: dict["thumbnail"]) ?? URL(string: "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg")
+        let thumbURL = extractBestThumbnail(from: dict["thumbnail"]) ?? makeThumbnailURL(videoID: vid)
 
         return RemoteTrack(
             sourceID: id,
@@ -1123,7 +1246,7 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
             duration: duration,
             genre: "",
             tags: "",
-            remoteURL: URL(string: "https://music.youtube.com/watch?v=\(vid)"),
+            remoteURL: makeWatchURL(videoID: vid),
             artworkURL: thumbURL
         )
     }
@@ -1133,7 +1256,7 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
         guard let title = readRunsText(dict["title"]), !title.isEmpty else { return nil }
         let artist = readRunsText(dict["shortBylineText"]) ?? readRunsText(dict["longBylineText"]) ?? "YouTube Music"
         let duration = readRunsText(dict["lengthText"]).flatMap(parseTimeString) ?? 0
-        let thumbURL = extractBestThumbnail(from: dict["thumbnail"]) ?? URL(string: "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg")
+        let thumbURL = extractBestThumbnail(from: dict["thumbnail"]) ?? makeThumbnailURL(videoID: vid)
 
         return RemoteTrack(
             sourceID: id,
@@ -1144,7 +1267,7 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
             duration: duration,
             genre: "",
             tags: "",
-            remoteURL: URL(string: "https://music.youtube.com/watch?v=\(vid)"),
+            remoteURL: makeWatchURL(videoID: vid),
             artworkURL: thumbURL
         )
     }
@@ -1154,8 +1277,8 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
             if let watch = dict["watchEndpoint"] as? [String: Any], let vid = watch["videoId"] as? String {
                 return vid
             }
-            for key in dict.keys.sorted() {
-                if let v = dict[key], let found = findVideoID(in: v) { return found }
+            for v in dict.values {
+                if let found = findVideoID(in: v) { return found }
             }
         } else if let arr = node as? [Any] {
             for item in arr {
@@ -1163,6 +1286,19 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
             }
         }
         return nil
+    }
+
+    private func isYearOrViewCount(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let range = NSRange(trimmed.startIndex..., in: trimmed)
+        if let yr = Self.yearOnlyRegex, yr.firstMatch(in: trimmed, range: range) != nil {
+            return true
+        }
+        if let vc = Self.viewCountRegex, vc.firstMatch(in: trimmed, range: range) != nil {
+            return true
+        }
+        return false
     }
 
     private func readRunsText(_ obj: Any?) -> String? {
@@ -1177,26 +1313,34 @@ final class YouTubeMusicProvider: RemoteMediaProvider {
 
     private func extractBestThumbnail(from obj: Any?) -> URL? {
         guard let dict = obj as? [String: Any] else { return nil }
+        let thumbs: [[String: Any]]?
         if let renderer = dict["musicThumbnailRenderer"] as? [String: Any],
-           let thumbObj = renderer["thumbnail"] as? [String: Any],
-           let thumbs = thumbObj["thumbnails"] as? [[String: Any]],
-           let last = thumbs.last?["url"] as? String {
-            return URL(string: last)
+           let thumbObj = renderer["thumbnail"] as? [String: Any] {
+            thumbs = thumbObj["thumbnails"] as? [[String: Any]]
+        } else {
+            thumbs = dict["thumbnails"] as? [[String: Any]]
         }
-        if let thumbs = dict["thumbnails"] as? [[String: Any]],
-           let last = thumbs.last?["url"] as? String {
-            return URL(string: last)
-        }
-        return nil
+        guard let list = thumbs, !list.isEmpty else { return nil }
+        let best = list.max { ($0["width"] as? Int ?? 0) < ($1["width"] as? Int ?? 0) } ?? list.last
+        return (best?["url"] as? String).flatMap { URL(string: $0) }
     }
 
     private func parseTimeString(_ text: String) -> Double? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = trimmed.split(separator: ":").compactMap { Int($0) }
-        guard parts.count == 2 || parts.count == 3 else { return nil }
+        let rawParts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
+        guard rawParts.count == 2 || rawParts.count == 3 else { return nil }
+        var parts: [Int] = []
+        parts.reserveCapacity(rawParts.count)
+        for raw in rawParts {
+            let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let v = Int(s), v >= 0 else { return nil }
+            parts.append(v)
+        }
         if parts.count == 2 {
+            guard (0..<60).contains(parts[1]) else { return nil }
             return Double(parts[0] * 60 + parts[1])
         }
+        guard (0..<60).contains(parts[1]), (0..<60).contains(parts[2]) else { return nil }
         return Double(parts[0] * 3600 + parts[1] * 60 + parts[2])
     }
 }

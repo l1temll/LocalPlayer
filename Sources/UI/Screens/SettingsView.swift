@@ -7,9 +7,7 @@ struct SettingsView: View {
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadManager
-    @EnvironmentObject private var effects: AudioEffectsEngine
     @EnvironmentObject private var theme: ThemeManager
-    @ObservedObject private var networkQuality = NetworkQualityMonitor.shared
 
     var path: Binding<NavigationPath>? = nil
     var isPresentedAsSheet: Bool = false
@@ -29,6 +27,8 @@ struct SettingsView: View {
     @State private var spDc: String = ProviderRegistry.shared.remoteConfig.spotifySpDc ?? ""
 
     @State private var isUpdatingConfig: Bool = false
+    @State private var isCheckingIntegrity: Bool = false
+    @State private var isClearingArtwork: Bool = false
     @State private var isProcessingBackup: Bool = false
     @State private var backupFileURL: URL?
     @State private var showRestoreImporter: Bool = false
@@ -47,7 +47,7 @@ struct SettingsView: View {
     }
 
     private var bundleID: String {
-        Bundle.main.bundleIdentifier ?? "dev.localplayer.ios"
+        Bundle.main.bundleIdentifier ?? "com.litel.localplayer"
     }
 
     var body: some View {
@@ -105,9 +105,7 @@ struct SettingsView: View {
                                         Text("Эквалайзер и эффекты")
                                             .font(.system(size: 16, weight: .medium))
                                             .foregroundStyle(LplayPalette.primaryText)
-                                        Text(effects.config.preset.rawValue)
-                                            .font(.caption)
-                                            .foregroundStyle(LplayPalette.secondaryText)
+                                        EqualizerPresetLabel()
                                     }
                                     Spacer()
                                     Image(systemName: "chevron.right")
@@ -152,9 +150,12 @@ struct SettingsView: View {
                                             .foregroundStyle(theme.accentColor)
                                             .monospacedDigit()
                                     }
-                                    CrossfadeSlider(value: $player.crossfadeSeconds, range: 1...10, accentColor: theme.accentColor) {
-                                        container.suppressTabSwipeBriefly(duration: 0.6)
+                                    Slider(value: $player.crossfadeSeconds, in: 1...10, step: 1) { editing in
+                                        if editing {
+                                            container.suppressTabSwipeBriefly(duration: 0.6)
+                                        }
                                     }
+                                    .tint(theme.accentColor)
                                 }
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 12)
@@ -268,12 +269,7 @@ struct SettingsView: View {
 
                             settingsDivider
 
-                            Toggle("Авто-офлайн при EDGE и слабой сети", isOn: $networkQuality.autoOfflineOnPoorNetwork)
-                                .font(.system(size: 15.5, weight: .regular))
-                                .foregroundStyle(LplayPalette.primaryText)
-                                .tint(theme.accentColor)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 11)
+                            AutoOfflineToggleRow(accentColor: theme.accentColor)
                         }
 
                         // 5. Хранилище и целостность
@@ -308,6 +304,8 @@ struct SettingsView: View {
                             settingsDivider
 
                             Button {
+                                guard !isCheckingIntegrity else { return }
+                                isCheckingIntegrity = true
                                 Task {
                                     let liveIDs = await downloads.reconcileActiveBackgroundTasks()
                                     let result = await Task.detached(priority: .utility) {
@@ -316,6 +314,7 @@ struct SettingsView: View {
                                         let cleaned = DatabaseManager.shared.cleanupOrphanedDiskFiles()
                                         return (fixedMissing + fixedBroken, cleaned)
                                     }.value
+                                    isCheckingIntegrity = false
                                     container.reloadLibrary()
                                     if result.0 == 0 && result.1 == 0 {
                                         container.showToast("Все файлы на месте и декодируются")
@@ -325,38 +324,56 @@ struct SettingsView: View {
                                     container.refreshStorageMetrics(force: true)
                                 }
                             } label: {
-                                Text("Проверить целостность файлов")
-                                    .font(.system(size: 15.5, weight: .medium))
-                                    .foregroundStyle(theme.accentColor)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 13)
-                                    .contentShape(Rectangle())
+                                HStack {
+                                    Text("Проверить целостность файлов")
+                                        .font(.system(size: 15.5, weight: .medium))
+                                        .foregroundStyle(theme.accentColor)
+                                    Spacer()
+                                    if isCheckingIntegrity {
+                                        ProgressView()
+                                            .tint(theme.accentColor)
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 13)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .disabled(isCheckingIntegrity)
 
                             settingsDivider
 
                             Button {
+                                guard !isClearingArtwork else { return }
+                                isClearingArtwork = true
                                 Task.detached(priority: .utility) {
-                                    StorageManager.shared.clearArtworkCache()
+                                    let preserved = DatabaseManager.shared.fetchLocalOrUnrecoverableArtworkFilenames()
+                                    StorageManager.shared.clearArtworkCache(preserving: preserved)
                                     DatabaseManager.shared.clearAllArtworkPaths()
                                     await MainActor.run {
+                                        isClearingArtwork = false
                                         container.reloadLibrary()
                                         container.showToast("Кэш обложек очищен")
                                         container.refreshStorageMetrics(force: true)
                                     }
                                 }
                             } label: {
-                                Text("Очистить кэш обложек")
-                                    .font(.system(size: 15.5, weight: .regular))
-                                    .foregroundStyle(LplayPalette.primaryText)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 13)
-                                    .contentShape(Rectangle())
+                                HStack {
+                                    Text("Очистить кэш обложек")
+                                        .font(.system(size: 15.5, weight: .regular))
+                                        .foregroundStyle(LplayPalette.primaryText)
+                                    Spacer()
+                                    if isClearingArtwork {
+                                        ProgressView()
+                                            .tint(theme.primaryTextColor)
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 13)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .disabled(isClearingArtwork)
 
                             if container.downloadHasRemovableOffline {
                                 settingsDivider
@@ -384,14 +401,14 @@ struct SettingsView: View {
                             HStack {
                                 Text("Регион YouTube (gl)")
                                     .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(theme.primaryTextColor)
                                 Spacer()
                                 TextField("US", text: $ytRegion)
                                     .multilineTextAlignment(.trailing)
                                     .textInputAutocapitalization(.characters)
                                     .autocorrectionDisabled()
                                     .frame(width: 70)
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(theme.primaryTextColor)
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 12)
@@ -402,7 +419,7 @@ struct SettingsView: View {
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .font(.system(size: 15))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(theme.primaryTextColor)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 12)
 
@@ -412,7 +429,7 @@ struct SettingsView: View {
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .font(.system(size: 15))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(theme.primaryTextColor)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 12)
 
@@ -443,7 +460,7 @@ struct SettingsView: View {
                                 .autocorrectionDisabled()
                                 .keyboardType(.URL)
                                 .font(.system(size: 15))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(theme.primaryTextColor)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 12)
 
@@ -455,9 +472,9 @@ struct SettingsView: View {
                                 HStack {
                                     Text("Обновить версии клиентов с GitHub")
                                         .font(.system(size: 15, weight: .medium))
-                                        .foregroundStyle(.white)
+                                        .foregroundStyle(theme.primaryTextColor)
                                     Spacer()
-                                    if isUpdatingConfig { ProgressView().tint(.white) }
+                                    if isUpdatingConfig { ProgressView().tint(theme.primaryTextColor) }
                                 }
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 13)
@@ -476,7 +493,7 @@ struct SettingsView: View {
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .font(.system(size: 15))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(theme.primaryTextColor)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 12)
 
@@ -486,7 +503,7 @@ struct SettingsView: View {
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .font(.system(size: 15))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(theme.primaryTextColor)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 12)
 
@@ -496,7 +513,7 @@ struct SettingsView: View {
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .font(.system(size: 15))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(theme.primaryTextColor)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 12)
 
@@ -524,7 +541,7 @@ struct SettingsView: View {
                         // 8. Рекомендации и резервная копия
                         settingsSection(
                             title: "Рекомендации и резервная копия",
-                            footer: "JSON-копия сохраняет список треков, плейлисты и оценки, но не включает сами аудиофайлы и историю прослушиваний. Стриминговые треки (SC/YT) можно будет скачать заново, а локальные файлы необходимо хранить отдельно и при необходимости повторно импортировать."
+                            footer: "JSON-копия сохраняет список треков, плейлисты, оценки, историю прослушиваний, подписки и профили артистов, а также список ненайденных треков, но не включает сами аудиофайлы. Стриминговые треки (SC/YT) можно будет скачать заново, а локальные файлы необходимо хранить отдельно и при необходимости повторно импортировать."
                         ) {
                             if let url = backupFileURL {
                                 ShareLink(item: url) {
@@ -536,19 +553,24 @@ struct SettingsView: View {
                                         .padding(.vertical, 13)
                                         .contentShape(Rectangle())
                                 }
+                                .disabled(isProcessingBackup)
+                                .opacity(isProcessingBackup ? 0.5 : 1)
 
                                 settingsDivider
 
                                 Button {
                                     prepareBackup()
                                 } label: {
-                                    Text("Обновить файл резервной копии")
-                                        .font(.system(size: 15, weight: .medium))
-                                        .foregroundStyle(.white)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(.horizontal, 16)
-                                        .padding(.vertical, 13)
-                                        .contentShape(Rectangle())
+                                    HStack {
+                                        Text("Обновить файл резервной копии")
+                                            .font(.system(size: 15, weight: .medium))
+                                            .foregroundStyle(theme.primaryTextColor)
+                                        Spacer()
+                                        if isProcessingBackup { ProgressView().tint(theme.primaryTextColor) }
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 13)
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(isProcessingBackup)
@@ -559,9 +581,9 @@ struct SettingsView: View {
                                     HStack {
                                         Text("Подготовить экспорт медиатеки (JSON)")
                                             .font(.system(size: 15, weight: .medium))
-                                            .foregroundStyle(.white)
+                                            .foregroundStyle(theme.primaryTextColor)
                                         Spacer()
-                                        if isProcessingBackup { ProgressView().tint(.white) }
+                                        if isProcessingBackup { ProgressView().tint(theme.primaryTextColor) }
                                     }
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 13)
@@ -578,7 +600,7 @@ struct SettingsView: View {
                             } label: {
                                 Text("Восстановить медиатеку из JSON")
                                     .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(theme.primaryTextColor)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 13)
@@ -655,12 +677,20 @@ struct SettingsView: View {
                         allowedContentTypes: [.json],
                         allowsMultipleSelection: false
                     ) { result in
-                        if case .success(let urls) = result, let url = urls.first {
-                            restoreBackup(from: url)
+                        switch result {
+                        case .success(let urls):
+                            if let url = urls.first {
+                                restoreBackup(from: url)
+                            }
+                        case .failure(let error):
+                            container.showToast("Ошибка выбора файла: \(error.localizedDescription)")
                         }
                     }
             }
             .onAppear {
+                container.refreshStorageMetrics(force: false)
+            }
+            .onChange(of: container.offlineTracksCount) { _, _ in
                 container.refreshStorageMetrics(force: false)
             }
             .confirmationDialog(
@@ -748,12 +778,27 @@ struct SettingsView: View {
 
     private func refreshConfig() {
         let trimmed = remoteConfigURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            container.showToast("Введите корректный http(s) URL")
+            return
+        }
         UserDefaults.standard.set(trimmed, forKey: "lp_remote_config_url")
         isUpdatingConfig = true
         Task {
             do {
                 _ = try await ProviderRegistry.shared.refreshRemoteConfig(from: trimmed)
                 await MainActor.run {
+                    let updated = ProviderRegistry.shared.remoteConfig
+                    ytRegion = updated.youtubeRegion ?? "US"
+                    ytCookie = updated.youtubeCookie ?? ""
+                    ytPoToken = updated.youtubePoToken ?? ""
+                    spClientID = updated.spotifyClientID ?? ""
+                    spClientSecret = updated.spotifyClientSecret ?? ""
+                    spDc = updated.spotifySpDc ?? ""
                     isUpdatingConfig = false
                     container.showToast("Конфиг парсеров обновлён")
                 }
@@ -824,52 +869,26 @@ struct SettingsView: View {
     }
 }
 
-private struct CrossfadeSlider: View {
-    @Binding var value: Double
-    let range: ClosedRange<Double>
-    let accentColor: Color
-    var onDragBegan: (() -> Void)? = nil
+private struct EqualizerPresetLabel: View {
+    @EnvironmentObject private var effects: AudioEffectsEngine
 
     var body: some View {
-        let span = max(range.upperBound - range.lowerBound, 1)
-        let progress = min(max((value - range.lowerBound) / span, 0), 1)
+        Text(effects.config.preset.rawValue)
+            .font(.caption)
+            .foregroundStyle(LplayPalette.secondaryText)
+    }
+}
 
-        GeometryReader { geo in
-            let w = max(geo.size.width, 1)
-            let knobSize: CGFloat = 22
-            let trackWidth = max(w - knobSize, 1)
-            let knobX = trackWidth * progress
+private struct AutoOfflineToggleRow: View {
+    @ObservedObject private var networkQuality = NetworkQualityMonitor.shared
+    let accentColor: Color
 
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.white.opacity(0.14))
-                    .frame(height: 4)
-
-                Capsule()
-                    .fill(accentColor)
-                    .frame(width: max(4, knobX + knobSize * 0.5), height: 4)
-
-                Circle()
-                    .fill(LplayPalette.primaryText)
-                    .frame(width: knobSize, height: knobSize)
-                    .overlay(
-                        Circle()
-                            .stroke(Color.black.opacity(0.18), lineWidth: 0.5)
-                    )
-                    .offset(x: knobX)
-            }
-            .frame(maxHeight: .infinity, alignment: .center)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { drag in
-                        onDragBegan?()
-                        let ratio = min(max((drag.location.x - knobSize * 0.5) / trackWidth, 0), 1)
-                        let stepped = (range.lowerBound + ratio * span).rounded()
-                        value = min(max(stepped, range.lowerBound), range.upperBound)
-                    }
-            )
-        }
-        .frame(height: 26)
+    var body: some View {
+        Toggle("Авто-офлайн при EDGE и слабой сети", isOn: $networkQuality.autoOfflineOnPoorNetwork)
+            .font(.system(size: 15.5, weight: .regular))
+            .foregroundStyle(LplayPalette.primaryText)
+            .tint(accentColor)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
     }
 }

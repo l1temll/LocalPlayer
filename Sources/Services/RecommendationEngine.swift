@@ -14,6 +14,7 @@ struct WaveTasteProfile: Sendable {
     let existingSourcePairs: Set<String>
     let existingNormalizedKeys: Set<String>
     let dislikedSourcePairs: Set<String>
+    let dislikedDedupKeys: Set<String>
     let followedArtists: Set<String>
     let followedArtistDisplayNames: [String]
     let knownArtistsNormalized: Set<String>
@@ -51,27 +52,27 @@ final class RecommendationEngine: Sendable {
         let followedArtists = DatabaseManager.shared.fetchFollowedArtists()
         let reuploaderKeys = DatabaseManager.shared.fetchReuploaderUploaderKeys()
 
+        var dislikedDedupKeys = Set<String>()
+        var dislikedSourcePairs = Set<String>()
+        for t in allTracks where feedback[t.id] == .disliked {
+            dislikedSourcePairs.insert("\(t.sourceID):\(t.remoteID)")
+            let dKey = t.dedupKey
+            if !dKey.isEmpty && dKey != "|" {
+                dislikedDedupKeys.insert(dKey)
+            }
+        }
+
         let allAvailable = allTracks.filter { track in
             if offlineOnly && !track.isAvailableOffline { return false }
             if feedback[track.id] == .disliked { return false }
+            if dislikedSourcePairs.contains("\(track.sourceID):\(track.remoteID)") { return false }
+            let dKey = track.dedupKey
+            if !dKey.isEmpty && dKey != "|" && dislikedDedupKeys.contains(dKey) { return false }
             return true
         }
         guard !allAvailable.isEmpty else { return [] }
 
-        let candidates: [Track]
-        if mode == .myWave {
-            let familiarFromPlaylistsOrLikes = allAvailable.filter {
-                feedback[$0.id] == .liked || playlistTrackIDs.contains($0.id)
-            }
-            if !familiarFromPlaylistsOrLikes.isEmpty {
-                candidates = familiarFromPlaylistsOrLikes
-            } else {
-                let nonDiscovery = allAvailable.filter { !$0.isDiscovery }
-                candidates = nonDiscovery.isEmpty ? allAvailable : nonDiscovery
-            }
-        } else {
-            candidates = allAvailable
-        }
+        let candidates = allAvailable
 
         let now = Date().timeIntervalSince1970
 
@@ -151,25 +152,30 @@ final class RecommendationEngine: Sendable {
         var scriptAffinity: [LanguageScript: Double] = [:]
         var likedDurations: [Double] = []
 
-        for track in candidates {
+        for track in allTracks {
             let pKey = track.effectiveArtistKey
             let validPrimary = (!pKey.isEmpty && !reuploaderKeys.contains(pKey)) ? pKey : nil
             let validFeatured = track.featuredArtistKeys.filter { !$0.isEmpty && !reuploaderKeys.contains($0) }
 
             var weight = 0.0
-            if feedback[track.id] == .liked {
-                weight += 4.5
-                if track.duration > 30 && track.duration < 600 {
-                    likedDurations.append(track.duration)
+            let fb = feedback[track.id] ?? .neutral
+            if fb == .disliked {
+                weight -= 3.5
+            } else {
+                if fb == .liked {
+                    weight += 4.5
+                    if track.duration > 30 && track.duration < 600 {
+                        likedDurations.append(track.duration)
+                    }
                 }
-            }
-            if playlistTrackIDs.contains(track.id) {
-                weight += 3.0
-            }
-            if let pk = validPrimary, followedArtists.contains(pk) {
-                weight += 5.0
-            } else if validFeatured.contains(where: { followedArtists.contains($0) }) {
-                weight += 2.5
+                if playlistTrackIDs.contains(track.id) {
+                    weight += 3.0
+                }
+                if let pk = validPrimary, followedArtists.contains(pk) {
+                    weight += 5.0
+                } else if validFeatured.contains(where: { followedArtists.contains($0) }) {
+                    weight += 2.5
+                }
             }
             weight += min(4.5, Double(completions[track.id] ?? 0) * 1.5)
             weight -= Double(earlySkips[track.id] ?? 0) * 1.5
@@ -197,13 +203,18 @@ final class RecommendationEngine: Sendable {
         let targetScript: LanguageScript = seedTrack.map { detectScript(for: $0) }
             ?? (scriptAffinity.max { $0.value < $1.value }?.key ?? .mixed)
 
-        let targetDuration: Double? = seedTrack?.duration ?? (likedDurations.isEmpty ? nil : likedDurations.sorted()[likedDurations.count / 2])
+        let likedMedianDuration: Double? = likedDurations.isEmpty ? nil : likedDurations.sorted()[likedDurations.count / 2]
+        let targetDuration: Double? = {
+            if let sd = seedTrack?.duration, sd > 0 { return sd }
+            return likedMedianDuration
+        }()
 
         var scored: [(track: Track, score: Double, isDiscovery: Bool)] = []
         scored.reserveCapacity(candidates.count)
 
         for track in candidates {
-            if mode == .similar, let seed = seedTrack, (track.id == seed.id || track.dedupKey == seed.dedupKey) {
+            if mode == .similar, let seed = seedTrack,
+               (track.id == seed.id || (track.dedupKey != "|" && track.dedupKey == seed.dedupKey)) {
                 continue
             }
 
@@ -231,7 +242,7 @@ final class RecommendationEngine: Sendable {
                 normGenre = min(1.0, sum / Double(trackToks.count))
             }
 
-            let baseTaste: Double = fb == .liked ? 0.65 : (playlistTrackIDs.contains(track.id) ? 0.45 : 0.18)
+            let baseTaste: Double = fb == .liked ? 0.72 : (playlistTrackIDs.contains(track.id) ? 0.52 : (track.isDiscovery ? 0.14 : 0.22))
             let tasteAffinity = min(1.0, baseTaste + min(0.35, comp * 0.08))
             let novelty: Double = hoursSincePlayed > 72 ? 1.0 : (hoursSincePlayed > 24 ? 0.60 : 0.10)
             let skipPenalty = min(0.85, skips * 0.24)
@@ -312,15 +323,26 @@ final class RecommendationEngine: Sendable {
             let familiarRatio = moreDiscovery ? 0.05 : 0.25
             let coreCount = max(1, Int(Double(limit) * familiarRatio))
             let core = scored.prefix(coreCount * 2).map(\.track)
-            let discovery = scored.filter(\.isDiscovery).shuffled().prefix(limit)
-            pool = interleaveWithCooldown(primary: Array(core), secondary: Array(discovery.map(\.track)), limit: limit)
+            var discovery = scored.filter(\.isDiscovery).shuffled().prefix(limit).map(\.track)
+            if discovery.isEmpty {
+                discovery = scored
+                    .sorted { (lastPlayedAt[$0.track.id] ?? 0) < (lastPlayedAt[$1.track.id] ?? 0) }
+                    .prefix(limit)
+                    .map(\.track)
+            }
+            pool = interleaveWithCooldown(
+                primary: Array(core),
+                secondary: Array(discovery),
+                limit: limit,
+                discoveryInterval: moreDiscovery ? 2 : 5
+            )
         } else {
             pool = applyArtistCooldown(tracks: scored.map(\.track), limit: limit)
         }
 
         if mode == .similar, let seed = seedTrack {
-            let dedupPool = pool.filter { $0.dedupKey != seed.dedupKey }
-            return [seed] + dedupPool
+            let dedupPool = pool.filter { $0.dedupKey == "|" || $0.dedupKey != seed.dedupKey }
+            return [seed] + Array(dedupPool.prefix(max(0, limit - 1)))
         }
         return pool
     }
@@ -367,6 +389,7 @@ final class RecommendationEngine: Sendable {
         var existingPairs = Set<String>()
         var existingDedupKeys = Set<String>()
         var dislikedPairs = Set<String>()
+        var dislikedDedupKeys = Set<String>()
         var knownArtistsNormalized = followedSet
         var versionCompletions: [String: Int] = [:]
         var versionLikes: [String: Int] = [:]
@@ -376,7 +399,9 @@ final class RecommendationEngine: Sendable {
         for t in allTracks {
             let pair = "\(t.sourceID):\(t.remoteID)"
             existingPairs.insert(pair)
-            existingDedupKeys.insert(t.dedupKey)
+            if t.dedupKey != "|" {
+                existingDedupKeys.insert(t.dedupKey)
+            }
 
             let fb = feedback[t.id] ?? .neutral
             let isLiked = (fb == .liked)
@@ -388,6 +413,9 @@ final class RecommendationEngine: Sendable {
 
             if fb == .disliked {
                 dislikedPairs.insert(pair)
+                if !t.dedupKey.isEmpty && t.dedupKey != "|" {
+                    dislikedDedupKeys.insert(t.dedupKey)
+                }
                 if let pk = validPrimary {
                     let prev = artistScores[pk]?.score ?? 0
                     let disp = artistScores[pk]?.display ?? artistProfiles[pk]?.displayName ?? t.displayArtist
@@ -397,6 +425,9 @@ final class RecommendationEngine: Sendable {
                     let prev = artistScores[fk]?.score ?? 0
                     let disp = artistScores[fk]?.display ?? artistProfiles[fk]?.displayName ?? fk
                     artistScores[fk] = (disp, prev - 1.35)
+                }
+                for tok in tokens(for: t) {
+                    genreScores[tok, default: 0] -= 1.5
                 }
                 continue
             }
@@ -461,6 +492,7 @@ final class RecommendationEngine: Sendable {
             .map(\.display)
 
         let topGenres = genreScores
+            .filter { $0.value > 0 }
             .sorted { $0.value > $1.value }
             .prefix(5)
             .map(\.key)
@@ -471,7 +503,7 @@ final class RecommendationEngine: Sendable {
         } else {
             let cyrWeight = scriptScores[.cyrillic] ?? 0
             let latWeight = scriptScores[.latin] ?? 0
-            if cyrWeight > 0 && cyrWeight >= latWeight * 0.65 {
+            if cyrWeight > 0 && cyrWeight > latWeight * 1.2 {
                 dominantScript = .cyrillic
             } else if latWeight > 0 {
                 dominantScript = .latin
@@ -503,6 +535,7 @@ final class RecommendationEngine: Sendable {
             existingSourcePairs: existingPairs,
             existingNormalizedKeys: existingDedupKeys,
             dislikedSourcePairs: dislikedPairs,
+            dislikedDedupKeys: dislikedDedupKeys,
             followedArtists: followedSet,
             followedArtistDisplayNames: Array(followedMap.values),
             knownArtistsNormalized: knownArtistsNormalized,
@@ -575,7 +608,9 @@ final class RecommendationEngine: Sendable {
             }
         }
 
-        ArtistAvatarResolver.shared.registerOfficialProfiles(from: collected)
+        if !Task.isCancelled {
+            ArtistAvatarResolver.shared.registerOfficialProfiles(from: collected)
+        }
         return rankOnlineDiscoveries(collected, profile: profile, limit: limit)
     }
 
@@ -598,15 +633,16 @@ final class RecommendationEngine: Sendable {
             let pair = "\(rt.sourceID):\(rt.remoteID)"
             let resolved = ArtistResolver.resolve(remoteTrack: rt)
             let dedupKey = resolved.dedupKey
+            let hasValidDedup = !dedupKey.isEmpty && dedupKey != "|"
 
             guard !profile.existingSourcePairs.contains(pair),
-                  !profile.existingNormalizedKeys.contains(dedupKey),
+                  (!hasValidDedup || !profile.existingNormalizedKeys.contains(dedupKey)),
                   !profile.dislikedSourcePairs.contains(pair),
-                  seenIDs.insert(pair).inserted,
-                  seenDedupKeys.insert(dedupKey).inserted else {
+                  (!hasValidDedup || !profile.dislikedDedupKeys.contains(dedupKey)) else {
                 continue
             }
 
+            // Run duration and version filters BEFORE inserting into seen sets
             if rt.duration > 0 && (rt.duration < 42 || rt.duration > 660) {
                 continue
             }
@@ -621,17 +657,20 @@ final class RecommendationEngine: Sendable {
                 versionPenalty = 0.55
             }
 
+            guard seenIDs.insert(pair).inserted,
+                  (!hasValidDedup || seenDedupKeys.insert(dedupKey).inserted) else {
+                continue
+            }
+
             let candidateKeys = ([resolved.artistKey] + resolved.featuredArtistKeys).filter { !$0.isEmpty }
             let isKnownArtist = candidateKeys.contains { profile.knownArtistsNormalized.contains($0) }
 
             let rtScript = detectScript(title: resolved.cleanTitle, artist: resolved.canonicalArtist, genre: rt.genre)
-            if profile.dominantScript == .cyrillic && rtScript != .cyrillic && !isKnownArtist {
-                continue
-            }
-
             var score = 0.25
 
-            if profile.dominantScript != .mixed {
+            if profile.dominantScript == .cyrillic && rtScript != .cyrillic && !isKnownArtist {
+                score -= 0.35
+            } else if profile.dominantScript != .mixed {
                 if rtScript == profile.dominantScript {
                     score += 0.35
                 } else if rtScript != .mixed {
@@ -683,13 +722,14 @@ final class RecommendationEngine: Sendable {
         return .mixed
     }
 
-    private func interleaveWithCooldown(primary: [Track], secondary: [Track], limit: Int) -> [Track] {
+    private func interleaveWithCooldown(primary: [Track], secondary: [Track], limit: Int, discoveryInterval: Int = 5) -> [Track] {
         var combined: [Track] = []
         var usedIDs = Set<String>()
         var usedDedupKeys = Set<String>()
         var pIdx = 0
         var sIdx = 0
         var recentArtists: [String] = []
+        let interval = max(2, discoveryInterval)
 
         func pickNext(from list: [Track], index: inout Int) -> Track? {
             var fallback: Track?
@@ -698,9 +738,10 @@ final class RecommendationEngine: Sendable {
                 let candidate = list[index]
                 index += 1
                 let dKey = candidate.dedupKey
-                if usedIDs.contains(candidate.id) || usedDedupKeys.contains(dKey) { continue }
+                let hasValidDedup = !dKey.isEmpty && dKey != "|"
+                if usedIDs.contains(candidate.id) || (hasValidDedup && usedDedupKeys.contains(dKey)) { continue }
                 let aKey = candidate.effectiveArtistKey
-                if !recentArtists.contains(aKey) {
+                if aKey.isEmpty || !recentArtists.contains(aKey) {
                     return candidate
                 }
                 if fallback == nil {
@@ -716,7 +757,7 @@ final class RecommendationEngine: Sendable {
         }
 
         while combined.count < limit {
-            let useDiscovery = (combined.count % 5 == 4) && sIdx < secondary.count
+            let useDiscovery = (combined.count % interval == interval - 1) && sIdx < secondary.count
             let chosen: Track?
             if useDiscovery {
                 chosen = pickNext(from: secondary, index: &sIdx) ?? pickNext(from: primary, index: &pIdx)
@@ -725,10 +766,15 @@ final class RecommendationEngine: Sendable {
             }
             guard let track = chosen else { break }
             usedIDs.insert(track.id)
-            usedDedupKeys.insert(track.dedupKey)
+            if !track.dedupKey.isEmpty && track.dedupKey != "|" {
+                usedDedupKeys.insert(track.dedupKey)
+            }
             combined.append(track)
-            recentArtists.append(track.effectiveArtistKey)
-            if recentArtists.count > 2 { recentArtists.removeFirst() }
+            let aKey = track.effectiveArtistKey
+            if !aKey.isEmpty {
+                recentArtists.append(aKey)
+                if recentArtists.count > 2 { recentArtists.removeFirst() }
+            }
         }
         return combined
     }
@@ -740,16 +786,31 @@ final class RecommendationEngine: Sendable {
         var usedDedupKeys = Set<String>()
 
         while result.count < limit && !remaining.isEmpty {
-            if let idx = remaining.firstIndex(where: { !usedDedupKeys.contains($0.dedupKey) && !recentArtists.contains($0.effectiveArtistKey) }) {
+            if let idx = remaining.firstIndex(where: {
+                let hasValidDedup = !$0.dedupKey.isEmpty && $0.dedupKey != "|"
+                let artistOK = $0.effectiveArtistKey.isEmpty || !recentArtists.contains($0.effectiveArtistKey)
+                return (!hasValidDedup || !usedDedupKeys.contains($0.dedupKey)) && artistOK
+            }) {
                 let chosen = remaining.remove(at: idx)
-                usedDedupKeys.insert(chosen.dedupKey)
+                if !chosen.dedupKey.isEmpty && chosen.dedupKey != "|" {
+                    usedDedupKeys.insert(chosen.dedupKey)
+                }
                 result.append(chosen)
-                recentArtists.append(chosen.effectiveArtistKey)
-            } else if let idx = remaining.firstIndex(where: { !usedDedupKeys.contains($0.dedupKey) }) {
+                if !chosen.effectiveArtistKey.isEmpty {
+                    recentArtists.append(chosen.effectiveArtistKey)
+                }
+            } else if let idx = remaining.firstIndex(where: {
+                let hasValidDedup = !$0.dedupKey.isEmpty && $0.dedupKey != "|"
+                return !hasValidDedup || !usedDedupKeys.contains($0.dedupKey)
+            }) {
                 let chosen = remaining.remove(at: idx)
-                usedDedupKeys.insert(chosen.dedupKey)
+                if !chosen.dedupKey.isEmpty && chosen.dedupKey != "|" {
+                    usedDedupKeys.insert(chosen.dedupKey)
+                }
                 result.append(chosen)
-                recentArtists.append(chosen.effectiveArtistKey)
+                if !chosen.effectiveArtistKey.isEmpty {
+                    recentArtists.append(chosen.effectiveArtistKey)
+                }
             } else {
                 break
             }
@@ -764,14 +825,18 @@ final class RecommendationEngine: Sendable {
         var recentArtists: [String] = []
 
         while result.count < limit && !remaining.isEmpty {
-            if let idx = remaining.firstIndex(where: { !recentArtists.contains($0.artistKey) }) {
+            if let idx = remaining.firstIndex(where: { $0.artistKey.isEmpty || !recentArtists.contains($0.artistKey) }) {
                 let chosen = remaining.remove(at: idx)
                 result.append(chosen.track)
-                recentArtists.append(chosen.artistKey)
+                if !chosen.artistKey.isEmpty {
+                    recentArtists.append(chosen.artistKey)
+                }
             } else {
                 let chosen = remaining.removeFirst()
                 result.append(chosen.track)
-                recentArtists.append(chosen.artistKey)
+                if !chosen.artistKey.isEmpty {
+                    recentArtists.append(chosen.artistKey)
+                }
             }
             if recentArtists.count > 2 { recentArtists.removeFirst() }
         }

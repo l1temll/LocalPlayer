@@ -9,14 +9,16 @@ struct ArtistAvatarView: View {
     var showVerifiedBadge: Bool = false
     var showBorder: Bool = true
 
-    @State private var loadedImage: UIImage?
+    @State private var loadedAvatar: (artistKey: String, image: UIImage)?
 
     private var syncCachedImage: UIImage? {
         ArtistAvatarResolver.shared.cachedImage(for: group.artistKey)
     }
 
     var body: some View {
-        let displayImage = loadedImage ?? syncCachedImage
+        let currentKey = group.artistKey
+        let matchedLoaded = (loadedAvatar?.artistKey == currentKey) ? loadedAvatar?.image : nil
+        let displayImage = matchedLoaded ?? syncCachedImage
         ZStack(alignment: .bottomTrailing) {
             ZStack {
                 Circle()
@@ -57,12 +59,18 @@ struct ArtistAvatarView: View {
             }
         }
         .task(id: group.artistKey) {
-            if syncCachedImage != nil { return }
+            let key = group.artistKey
+            if let cached = syncCachedImage {
+                if loadedAvatar?.artistKey != key || loadedAvatar?.image !== cached {
+                    loadedAvatar = (artistKey: key, image: cached)
+                }
+                return
+            }
             let resolved = await ArtistAvatarResolver.shared.resolveAvatar(for: group)
             guard !Task.isCancelled else { return }
-            await MainActor.run {
+            if let resolved {
                 withAnimation(.easeIn(duration: 0.22)) {
-                    loadedImage = resolved
+                    loadedAvatar = (artistKey: key, image: resolved)
                 }
             }
         }

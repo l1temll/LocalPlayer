@@ -15,10 +15,11 @@ struct HomeView: View {
     @State private var showAudioImporter = false
     @State private var showFolderImporter = false
     @State private var showSettingsSheet = false
-    @State private var moreDiscovery: Bool = AudioPlayerManager.shared.waveMoreDiscovery
     @State private var isHomeVisible = true
+    @State private var isWaveHeroOnscreen = true
+    @State private var playPlaylistTask: Task<Void, Never>?
 
-    private var audioOnlyTypes: [UTType] {
+    private static let audioOnlyTypes: [UTType] = {
         var types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff, .mpeg4Movie]
         for ext in ["flac", "alac", "caf", "aac", "aif"] {
             if let ut = UTType(filenameExtension: ext), !types.contains(ut) {
@@ -26,12 +27,12 @@ struct HomeView: View {
             }
         }
         return types
-    }
+    }()
 
     var body: some View {
         NavigationStack(path: $path) {
             ZStack {
-                AppAmbientBackdrop(intensity: 1.0)
+                AppAmbientBackdrop(intensity: 1.0, isActive: isHomeVisible)
 
                 ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 18) {
@@ -62,12 +63,20 @@ struct HomeView: View {
             .toolbar(.hidden, for: .navigationBar)
             .withAppNavDestinations()
             .onAppear { isHomeVisible = true }
-            .onDisappear { isHomeVisible = false }
+            .onDisappear {
+                isHomeVisible = false
+                playPlaylistTask?.cancel()
+                playPlaylistTask = nil
+            }
             .sheet(isPresented: $showSettingsSheet) {
                 SettingsView(isPresentedAsSheet: true)
                     .environmentObject(container)
                     .environmentObject(player)
+                    .environmentObject(player.progressStore)
                     .environmentObject(container.downloads)
+                    .environmentObject(container.downloads.progressStore)
+                    .environmentObject(network)
+                    .environmentObject(AudioEffectsEngine.shared)
                     .environmentObject(theme)
                     .environmentObject(navRouter)
             }
@@ -75,11 +84,14 @@ struct HomeView: View {
                 Color.clear
                     .fileImporter(
                         isPresented: $showAudioImporter,
-                        allowedContentTypes: audioOnlyTypes,
+                        allowedContentTypes: Self.audioOnlyTypes,
                         allowsMultipleSelection: true
                     ) { result in
-                        if case .success(let urls) = result {
+                        switch result {
+                        case .success(let urls):
                             Task { await container.importLocalFiles(urls) }
+                        case .failure(let error):
+                            container.showToast("Ошибка импорта: \(error.localizedDescription)")
                         }
                     }
                 Color.clear
@@ -88,8 +100,11 @@ struct HomeView: View {
                         allowedContentTypes: [.folder],
                         allowsMultipleSelection: true
                     ) { result in
-                        if case .success(let urls) = result {
+                        switch result {
+                        case .success(let urls):
                             Task { await container.importLocalFiles(urls) }
+                        case .failure(let error):
+                            container.showToast("Ошибка импорта: \(error.localizedDescription)")
                         }
                     }
             }
@@ -184,6 +199,7 @@ struct HomeView: View {
                     .padding(.horizontal, 16)
             }
         case .waveModes:
+            // Deprecated section kept for persisted HomeSectionID decoding compatibility.
             EmptyView()
         }
     }
@@ -228,13 +244,15 @@ struct HomeView: View {
     private var shouldAnimateWave: Bool {
         isMyWavePlaying
             && isHomeVisible
+            && isWaveHeroOnscreen
             && container.selectedTab == .listen
             && !container.isShowingNowPlaying
             && scenePhase == .active
     }
 
     private var openWaveHero: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let moreDiscovery = player.waveMoreDiscovery
+        return VStack(alignment: .leading, spacing: 6) {
             Text("ПЕРСОНАЛЬНЫЙ ПОТОК")
                 .font(.system(size: 10.5, weight: .semibold))
                 .tracking(1.1)
@@ -277,9 +295,9 @@ struct HomeView: View {
 
                 Button {
                     theme.triggerHaptic(.medium)
-                    moreDiscovery.toggle()
-                    player.waveMoreDiscovery = moreDiscovery
-                    container.startWave(mode: .myWave, moreDiscovery: moreDiscovery)
+                    let nextDiscovery = !player.waveMoreDiscovery
+                    player.waveMoreDiscovery = nextDiscovery
+                    container.startWave(mode: .myWave, moreDiscovery: nextDiscovery)
                 } label: {
                     Text("Больше нового")
                         .font(.system(size: 14, weight: .semibold))
@@ -307,8 +325,11 @@ struct HomeView: View {
                 accentDeep: theme.accentDeepColor,
                 accentHighlight: theme.accentHighlightColor
             )
+            .equatable()
             .allowsHitTesting(false)
         }
+        .onAppear { isWaveHeroOnscreen = true }
+        .onDisappear { isWaveHeroOnscreen = false }
         .zIndex(1)
     }
 
@@ -617,13 +638,14 @@ struct HomeView: View {
 
                         Button {
                             theme.triggerHaptic(.light)
+                            playPlaylistTask?.cancel()
                             let pid = playlist.id
-                            Task.detached(priority: .utility) {
-                                let fetched = DatabaseManager.shared.fetchTracks(inPlaylist: pid)
-                                await MainActor.run {
-                                    guard !fetched.isEmpty else { return }
-                                    player.playQueue(fetched, startIndex: 0, playlistID: pid)
-                                }
+                            playPlaylistTask = Task {
+                                let fetched = await Task.detached(priority: .utility) {
+                                    DatabaseManager.shared.fetchTracks(inPlaylist: pid)
+                                }.value
+                                guard !Task.isCancelled, !fetched.isEmpty else { return }
+                                player.playQueue(fetched, startIndex: 0, playlistID: pid)
                             }
                         } label: {
                             Image(systemName: "play.fill")
@@ -736,7 +758,7 @@ struct HomeView: View {
 
 // MARK: - Abstract Luminous Accent Sound Wave Hero (GPU-Cached Periodic Layers, Zero Blur, 60 FPS)
 
-private struct AbstractSoundWaveHeroView: View {
+private struct AbstractSoundWaveHeroView: View, Equatable {
     let isAnimating: Bool
     let accentColor: Color
     let accentDeep: Color
@@ -813,7 +835,7 @@ private struct AbstractSoundWaveHeroView: View {
             }
             .frame(width: w, height: h, alignment: .leading)
             .clipped()
-            // Soft left-side & vertical fade so wave emerges organically without any hard bounding edges
+            // Soft left-side fade so wave emerges organically without nested offscreen masks
             .mask {
                 LinearGradient(
                     stops: [
@@ -825,18 +847,6 @@ private struct AbstractSoundWaveHeroView: View {
                     startPoint: .leading,
                     endPoint: .trailing
                 )
-                .mask {
-                    LinearGradient(
-                        stops: [
-                            .init(color: .clear, location: 0.0),
-                            .init(color: .white, location: 0.14),
-                            .init(color: .white, location: 0.84),
-                            .init(color: .clear, location: 1.0)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                }
             }
         }
         .frame(height: 224)
@@ -930,7 +940,6 @@ private struct PeriodicWaveLayer: View {
             )
         }
         .frame(width: totalWidth, height: height, alignment: .topLeading)
-        .drawingGroup()
         .offset(x: phaseActive ? targetOffset : restOffset)
         .onAppear {
             syncAnimation(isAnimating)
@@ -1022,7 +1031,6 @@ enum PlaylistCollageCache {
 }
 
 struct PlaylistCollageArtworkView: View {
-    @EnvironmentObject private var theme: ThemeManager
     let playlistID: String
     var size: CGFloat = 54
     var cornerRadius: CGFloat = 10
@@ -1056,7 +1064,7 @@ struct PlaylistCollageArtworkView: View {
                     .lplayIconGlassTile(cornerRadius: cornerRadius, size: size)
             }
         }
-        .task(id: "\(playlistID)|\(cached == nil)") {
+        .task(id: playlistID) {
             let pid = playlistID
             if PlaylistCollageCache.tracks(for: pid) != nil {
                 return
@@ -1065,11 +1073,9 @@ struct PlaylistCollageArtworkView: View {
                 DatabaseManager.shared.fetchTracks(inPlaylist: pid, limit: 4)
             }.value
             guard !Task.isCancelled else { return }
-            await MainActor.run {
-                PlaylistCollageCache.set(fetched, for: pid)
-                if fetched.map(\.id) != collageTracks.map(\.id) || fetched.map(\.relativeArtworkPath) != collageTracks.map(\.relativeArtworkPath) {
-                    collageTracks = fetched
-                }
+            PlaylistCollageCache.set(fetched, for: pid)
+            if fetched.map(\.id) != collageTracks.map(\.id) || fetched.map(\.relativeArtworkPath) != collageTracks.map(\.relativeArtworkPath) {
+                collageTracks = fetched
             }
         }
     }

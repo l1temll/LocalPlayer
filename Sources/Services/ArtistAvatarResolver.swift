@@ -90,7 +90,7 @@ final class ArtistAvatarResolver: Sendable {
                 let uploaderKey = ArtistResolver.artistKey(for: rt.artist)
                 guard !resolved.artistKey.isEmpty,
                       uploaderKey == resolved.artistKey,
-                      !ArtistResolver.isReuploaderName(rt.artist),
+                      !ArtistResolver.isReuploaderName(rt.artist, isVerified: rt.uploaderVerified),
                       seenKeys.insert(resolved.artistKey).inserted else {
                     continue
                 }
@@ -127,14 +127,21 @@ final class ArtistAvatarResolver: Sendable {
             }
 
             let storedProfile = DatabaseManager.shared.fetchArtistProfile(artistKey: key)
-            let isOnline = await MainActor.run { NetworkMonitor.shared.isConnected }
+            let isOnline = await MainActor.run {
+                NetworkQualityMonitor.shared.mode == .online && NetworkMonitor.shared.isConnected
+            }
+            var storedAvatarPermanentlyMissing = false
 
             // If we already have a persisted SoundCloud avatar URL, fetch & cache it
             if let urlStr = storedProfile?.avatarURL,
                let url = URL(string: highResSoundCloudAvatar(urlStr)),
                isOnline {
-                if let img = await downloadAndCacheAvatar(url: url, artistKey: key) {
+                let outcome = await downloadAndCacheAvatar(url: url, artistKey: key)
+                if let img = outcome.image {
                     return img
+                }
+                if outcome.isPermanentNotFound {
+                    storedAvatarPermanentlyMissing = true
                 }
             }
 
@@ -153,14 +160,15 @@ final class ArtistAvatarResolver: Sendable {
                     )
                 )
                 if let u = URL(string: upgraded),
-                   let img = await downloadAndCacheAvatar(url: u, artistKey: key) {
+                   let img = await downloadAndCacheAvatar(url: u, artistKey: key).image {
                     return img
                 }
             }
 
-            // Step 2: Query SoundCloud /search/users if not recently checked
+            // Step 2: Query SoundCloud /search/users if not recently checked (or stored avatar permanently 404'd)
             let shouldSearchNetwork: Bool = {
                 guard isOnline else { return false }
+                if storedAvatarPermanentlyMissing { return true }
                 guard let profile = storedProfile else { return true }
                 if let urlStr = profile.avatarURL, !urlStr.isEmpty { return false }
                 let age = Date().timeIntervalSince1970 - profile.updatedAt
@@ -168,24 +176,26 @@ final class ArtistAvatarResolver: Sendable {
             }()
 
             if shouldSearchNetwork {
-                if let matchedUser = await searchOfficialSoundCloudProfile(displayName: group.name, targetKey: key),
-                   let avatarURL = matchedUser.avatarURL {
-                    let upgraded = highResSoundCloudAvatar(avatarURL.absoluteString)
-                    DatabaseManager.shared.upsertArtistProfile(
-                        ArtistProfile(
-                            artistKey: key,
-                            displayName: matchedUser.username,
-                            avatarURL: upgraded,
-                            scUserID: matchedUser.id,
-                            isVerified: matchedUser.verified,
-                            updatedAt: Date().timeIntervalSince1970
+                switch await searchOfficialSoundCloudProfile(displayName: group.name, targetKey: key) {
+                case .found(let matchedUser):
+                    if let avatarURL = matchedUser.avatarURL {
+                        let upgraded = highResSoundCloudAvatar(avatarURL.absoluteString)
+                        DatabaseManager.shared.upsertArtistProfile(
+                            ArtistProfile(
+                                artistKey: key,
+                                displayName: matchedUser.username,
+                                avatarURL: upgraded,
+                                scUserID: matchedUser.id,
+                                isVerified: matchedUser.verified,
+                                updatedAt: Date().timeIntervalSince1970
+                            )
                         )
-                    )
-                    if let u = URL(string: upgraded),
-                       let img = await downloadAndCacheAvatar(url: u, artistKey: key) {
-                        return img
+                        if let u = URL(string: upgraded),
+                           let img = await downloadAndCacheAvatar(url: u, artistKey: key).image {
+                            return img
+                        }
                     }
-                } else {
+                case .notFound:
                     DatabaseManager.shared.upsertArtistProfile(
                         ArtistProfile(
                             artistKey: key,
@@ -196,6 +206,9 @@ final class ArtistAvatarResolver: Sendable {
                             updatedAt: Date().timeIntervalSince1970
                         )
                     )
+                case .transientError:
+                    // Do not write 7-day negative cache on transient errors (timeout, 429, DNS, offline)
+                    break
                 }
             }
 
@@ -205,6 +218,12 @@ final class ArtistAvatarResolver: Sendable {
     }
 
     // MARK: - Helpers
+
+    private enum ProfileSearchResult: Sendable {
+        case found(SoundCloudUserProfile)
+        case notFound
+        case transientError
+    }
 
     private func findDirectUploaderAvatarURL(in group: ArtistGroup) -> URL? {
         for track in group.tracks where track.sourceID == "soundcloud" {
@@ -222,7 +241,7 @@ final class ArtistAvatarResolver: Sendable {
         return nil
     }
 
-    private func searchOfficialSoundCloudProfile(displayName: String, targetKey: String) async -> SoundCloudUserProfile? {
+    private func searchOfficialSoundCloudProfile(displayName: String, targetKey: String) async -> ProfileSearchResult {
         await ArtistAvatarCoordinator.shared.acquireSlot()
         let users: [SoundCloudUserProfile]
         do {
@@ -230,15 +249,15 @@ final class ArtistAvatarResolver: Sendable {
             await ArtistAvatarCoordinator.shared.releaseSlot()
         } catch {
             await ArtistAvatarCoordinator.shared.releaseSlot()
-            return nil
+            return .transientError
         }
 
         let targetPhonetic = translitPhonetic(targetKey)
         var best: (user: SoundCloudUserProfile, rank: Double)?
 
         for user in users {
-            guard !ArtistResolver.isReuploaderName(user.username),
-                  !ArtistResolver.isReuploaderName(user.permalink) else {
+            guard !ArtistResolver.isReuploaderName(user.username, isVerified: user.verified),
+                  !ArtistResolver.isReuploaderName(user.permalink, isVerified: user.verified) else {
                 continue
             }
             guard user.avatarURL != nil else { continue }
@@ -265,33 +284,40 @@ final class ArtistAvatarResolver: Sendable {
                 best = (user, rank)
             }
         }
-        return best?.user
+        if let user = best?.user {
+            return .found(user)
+        }
+        return .notFound
     }
 
-    private func downloadAndCacheAvatar(url: URL, artistKey: String) async -> UIImage? {
+    private func downloadAndCacheAvatar(url: URL, artistKey: String) async -> (image: UIImage?, isPermanentNotFound: Bool) {
         await ArtistAvatarCoordinator.shared.acquireSlot()
         let dataResult: Data?
+        var permanentNotFound = false
         do {
             var req = URLRequest(url: url)
             req.timeoutInterval = 12
             let (data, resp) = try await URLSession.shared.data(for: req)
             await ArtistAvatarCoordinator.shared.releaseSlot()
             if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                if http.statusCode == 404 || http.statusCode == 410 {
+                    permanentNotFound = true
+                }
                 dataResult = nil
             } else {
                 dataResult = data
             }
         } catch {
             await ArtistAvatarCoordinator.shared.releaseSlot()
-            return nil
+            return (nil, false)
         }
 
-        guard let data = dataResult, !data.isEmpty else { return nil }
+        guard let data = dataResult, !data.isEmpty else { return (nil, permanentNotFound) }
         let filenameID = Self.diskFilename(for: artistKey)
         if let rel = StorageManager.shared.saveDownsampledArtwork(data: data, trackID: filenameID, maxPixelSize: 400) {
-            return StorageManager.shared.loadArtwork(relativePath: rel)
+            return (StorageManager.shared.loadArtwork(relativePath: rel), false)
         }
-        return nil
+        return (nil, false)
     }
 
     private func loadBestTrackArtworkFallback(for group: ArtistGroup) async -> UIImage? {
@@ -306,7 +332,9 @@ final class ArtistAvatarResolver: Sendable {
             return lhs.dateAdded > rhs.dateAdded
         }
 
-        let isOnline = await MainActor.run { NetworkMonitor.shared.isConnected }
+        let isOnline = await MainActor.run {
+            NetworkQualityMonitor.shared.mode == .online && NetworkMonitor.shared.isConnected
+        }
         for track in sortedTracks.prefix(3) {
             if let rel = track.relativeArtworkPath,
                let img = StorageManager.shared.loadArtwork(relativePath: rel) {
@@ -325,9 +353,13 @@ final class ArtistAvatarResolver: Sendable {
     }
 
     private func highResSoundCloudAvatar(_ raw: String) -> String {
-        raw
-            .replacingOccurrences(of: "-large.", with: "-t500x500.")
-            .replacingOccurrences(of: "-large?", with: "-t500x500?")
+        var result = raw
+        for token in ["-large", "-t50x50", "-small", "-badge", "-mini"] {
+            result = result
+                .replacingOccurrences(of: "\(token).", with: "-t500x500.")
+                .replacingOccurrences(of: "\(token)?", with: "-t500x500?")
+        }
+        return result
     }
 
     private func translitPhonetic(_ text: String) -> String {

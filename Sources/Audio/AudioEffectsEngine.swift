@@ -1,7 +1,7 @@
 import Foundation
 import AVFoundation
+import AudioToolbox
 import Combine
-import QuartzCore
 
 enum EqualizerPreset: String, CaseIterable, Identifiable, Codable, Sendable {
     case flat = "Выкл (Flat)"
@@ -79,6 +79,15 @@ final class AudioEffectsEngine: ObservableObject {
     private let timePitch = AVAudioUnitTimePitch()
     private let eq = AVAudioUnitEQ(numberOfBands: 8)
     private let reverb = AVAudioUnitReverb()
+    private let limiter = AVAudioUnitEffect(
+        audioComponentDescription: AudioComponentDescription(
+            componentType: kAudioUnitType_Effect,
+            componentSubType: kAudioUnitSubType_DynamicsProcessor,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+    )
 
     private var usingNodeA = true
     private var isEngineConfigured = false
@@ -94,6 +103,7 @@ final class AudioEffectsEngine: ObservableObject {
     private var secondaryFile: AVAudioFile?
     private var fadeTask: Task<Void, Never>?
     private var crossfadeTask: Task<Void, Never>?
+    private var saveConfigTask: Task<Void, Never>?
 
     private(set) var isPlaying = false
     private(set) var duration: Double = 0
@@ -115,6 +125,20 @@ final class AudioEffectsEngine: ObservableObject {
     }
 
     private func saveConfig() {
+        saveConfigTask?.cancel()
+        let snapshot = config
+        saveConfigTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, self != nil else { return }
+            if let data = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+            }
+        }
+    }
+
+    func flushConfig() {
+        saveConfigTask?.cancel()
+        saveConfigTask = nil
         if let data = try? JSONEncoder().encode(config) {
             UserDefaults.standard.set(data, forKey: Self.defaultsKey)
         }
@@ -142,6 +166,7 @@ final class AudioEffectsEngine: ObservableObject {
         engine.attach(timePitch)
         engine.attach(eq)
         engine.attach(reverb)
+        engine.attach(limiter)
 
         for (i, freq) in EqualizerConfig.bandFrequencies.enumerated() {
             let band = eq.bands[i]
@@ -155,13 +180,23 @@ final class AudioEffectsEngine: ObservableObject {
         reverb.loadFactoryPreset(.largeHall2)
         reverb.wetDryMix = 0
 
-        let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)
+        let limiterAU = limiter.audioUnit
+        AudioUnitSetParameter(limiterAU, kDynamicsProcessorParam_Threshold, kAudioUnitScope_Global, 0, -1.0, 0)
+        AudioUnitSetParameter(limiterAU, kDynamicsProcessorParam_HeadRoom, kAudioUnitScope_Global, 0, 1.0, 0)
+        AudioUnitSetParameter(limiterAU, kDynamicsProcessorParam_AttackTime, kAudioUnitScope_Global, 0, 0.002, 0)
+        AudioUnitSetParameter(limiterAU, kDynamicsProcessorParam_ReleaseTime, kAudioUnitScope_Global, 0, 0.05, 0)
+        AudioUnitSetParameter(limiterAU, kDynamicsProcessorParam_OverallGain, kAudioUnitScope_Global, 0, 0.0, 0)
+
+        let outputSR = engine.outputNode.outputFormat(forBus: 0).sampleRate
+        let initialSR = (outputSR.isFinite && outputSR > 0) ? outputSR : 44100
+        let stereoFormat = AVAudioFormat(standardFormatWithSampleRate: initialSR, channels: 2)
         engine.connect(nodeA, to: subMixer, format: stereoFormat)
         engine.connect(nodeB, to: subMixer, format: stereoFormat)
         engine.connect(subMixer, to: timePitch, format: nil)
         engine.connect(timePitch, to: eq, format: nil)
         engine.connect(eq, to: reverb, format: nil)
-        engine.connect(reverb, to: engine.mainMixerNode, format: nil)
+        engine.connect(reverb, to: limiter, format: nil)
+        engine.connect(limiter, to: engine.mainMixerNode, format: nil)
 
         installBeatTapIfNeeded()
         applyEffectsParameters()
@@ -171,11 +206,11 @@ final class AudioEffectsEngine: ObservableObject {
         guard !hasBeatTap else { return }
         hasBeatTap = true
         timePitch.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
-            guard AudioBeatStore.shared.shouldProcessAudioTap,
+            guard AudioBeatStore.shouldProcessAudioTap,
                   let channelData = buffer.floatChannelData else { return }
             let frameCount = Int(buffer.frameLength)
             guard frameCount > 0 else { return }
-            AudioBeatStore.shared.processAudioThreadSamples(
+            AudioBeatStore.processAudioSamples(
                 channelData[0],
                 frameCount: frameCount,
                 sampleRate: buffer.format.sampleRate
@@ -189,15 +224,55 @@ final class AudioEffectsEngine: ObservableObject {
             object: engine,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self = self,
                       self.isPlaying,
                       AudioPlayerManager.shared.isPlaying,
                       let url = self.activeFileURL else { return }
                 let resumeAt = self.currentTime()
-                try? self.loadAndPlay(url: url, startTime: resumeAt, autoPlay: true)
+                if self.hasBeatTap {
+                    self.timePitch.removeTap(onBus: 0)
+                    self.hasBeatTap = false
+                }
+                self.installBeatTapIfNeeded()
+                do {
+                    try self.loadAndPlay(url: url, startTime: resumeAt, autoPlay: true)
+                } catch {
+                    self.isPlaying = false
+                }
             }
         }
+    }
+
+    func resetAfterMediaServicesReset() {
+        crossfadeTask?.cancel()
+        crossfadeTask = nil
+        fadeTask?.cancel()
+        fadeTask = nil
+        activeScheduleToken = UUID()
+        if hasBeatTap {
+            timePitch.removeTap(onBus: 0)
+            hasBeatTap = false
+        }
+        stopBothNodes()
+        if isEngineConfigured {
+            engine.stop()
+            engine.detach(nodeA)
+            engine.detach(nodeB)
+            engine.detach(subMixer)
+            engine.detach(timePitch)
+            engine.detach(eq)
+            engine.detach(reverb)
+            engine.detach(limiter)
+            engine.reset()
+            isEngineConfigured = false
+        }
+        activeFile = nil
+        activeFileURL = nil
+        secondaryFile = nil
+        seekFrameOffset = 0
+        duration = 0
+        isPlaying = false
     }
 
     private func ensureEngineRunning() throws {
@@ -208,12 +283,16 @@ final class AudioEffectsEngine: ObservableObject {
     }
 
     private func applyEffectsParameters() {
-        timePitch.rate = min(max(config.speedRate, 0.6), 1.5)
-        timePitch.pitch = min(max(config.pitchCents, -600), 600)
-        reverb.wetDryMix = min(max(config.reverbMix, 0), 60)
+        let safeRate = config.speedRate.isFinite ? config.speedRate : 1.0
+        let safePitch = config.pitchCents.isFinite ? config.pitchCents : 0.0
+        let safeReverb = config.reverbMix.isFinite ? config.reverbMix : 0.0
+        timePitch.rate = min(max(safeRate, 0.6), 1.5)
+        timePitch.pitch = min(max(safePitch, -600), 600)
+        reverb.wetDryMix = min(max(safeReverb, 0), 60)
 
         for (i, gain) in config.bandGains.prefix(8).enumerated() {
-            eq.bands[i].gain = min(max(gain, -12), 12)
+            let safeGain = gain.isFinite ? gain : 0.0
+            eq.bands[i].gain = min(max(safeGain, -12), 12)
         }
     }
 
@@ -226,11 +305,29 @@ final class AudioEffectsEngine: ObservableObject {
         crossfadeTask?.cancel()
         fadeTask?.cancel()
         stopBothNodes()
+        isPlaying = false
 
-        let file = try AVAudioFile(forReading: url)
+        let file: AVAudioFile
+        do {
+            file = try AVAudioFile(forReading: url)
+        } catch {
+            isPlaying = false
+            throw error
+        }
+        try loadAndPlay(file: file, url: url, startTime: startTime, autoPlay: autoPlay, fadeInDuration: fadeInDuration)
+    }
+
+    func loadAndPlay(file: AVAudioFile, url: URL, startTime: Double = 0, autoPlay: Bool = true, fadeInDuration: Double = 0) throws {
+        ensureEngineGraphConfigured()
+        crossfadeTask?.cancel()
+        fadeTask?.cancel()
+        stopBothNodes()
+        isPlaying = false
+
+        let sr = file.processingFormat.sampleRate
         activeFile = file
         activeFileURL = url
-        activeSampleRate = max(file.processingFormat.sampleRate, 1)
+        activeSampleRate = (sr.isFinite && sr > 0) ? sr : 44100
         activeTotalFrames = file.length
         duration = Double(activeTotalFrames) / activeSampleRate
 
@@ -241,19 +338,26 @@ final class AudioEffectsEngine: ObservableObject {
         engine.disconnectNodeOutput(nodeB)
         engine.connect(nodeA, to: subMixer, format: file.processingFormat)
         engine.connect(nodeB, to: subMixer, format: file.processingFormat)
-        try ensureEngineRunning()
+        do {
+            try ensureEngineRunning()
+        } catch {
+            isPlaying = false
+            throw error
+        }
 
         usingNodeA = true
-        let safeStart = max(0, min(startTime, max(duration - 0.1, 0)))
+        let safeStartInput = startTime.isFinite ? startTime : 0
+        let safeStart = max(0, min(safeStartInput, max(duration - 0.1, 0)))
         scheduleSegment(on: activeNode, file: file, startTime: safeStart)
 
+        let safeFade = (fadeInDuration.isFinite && fadeInDuration > 0) ? fadeInDuration : 0
         if autoPlay {
             subMixer.outputVolume = 1.0
-            activeNode.volume = fadeInDuration > 0 ? 0.0 : 1.0
+            activeNode.volume = safeFade > 0 ? 0.0 : 1.0
             activeNode.play()
             isPlaying = true
-            if fadeInDuration > 0 {
-                rampVolume(of: activeNode, from: 0.0, to: 1.0, duration: fadeInDuration)
+            if safeFade > 0 {
+                rampVolume(of: activeNode, from: 0.0, to: 1.0, duration: safeFade)
             }
         } else {
             isPlaying = false
@@ -265,6 +369,7 @@ final class AudioEffectsEngine: ObservableObject {
         crossfadeTask?.cancel()
         fadeTask?.cancel()
 
+        let safeFadeDuration = (fadeDuration.isFinite && fadeDuration > 0) ? fadeDuration : 0.3
         let file = try AVAudioFile(forReading: url)
         let newFormat = file.processingFormat
         let outgoing = activeNode
@@ -280,18 +385,14 @@ final class AudioEffectsEngine: ObservableObject {
         guard formatsMatch else {
             // Reconfiguring bus formats on a live running AVAudioEngine graph can crash;
             // perform a smooth fade-out, pause/reconfigure graph safely, then fade in.
-            let halfDuration = min(max(fadeDuration * 0.4, 0.15), 0.6)
-            let outSteps = max(Int(halfDuration * 20), 4)
-            let outStepNs = UInt64((halfDuration / Double(outSteps)) * 1_000_000_000)
+            // Keep activeFile/metadata pointing at the outgoing track until reconfiguration actually occurs.
+            let halfDuration = min(max(safeFadeDuration * 0.4, 0.15), 0.6)
+            let outSteps = max(Int((halfDuration * 60.0).rounded()), 9)
+            let outStepNs = UInt64(max(halfDuration / Double(outSteps), 0.001) * 1_000_000_000)
             let outStartVol = outgoing.volume
 
             activeScheduleToken = UUID()
-            secondaryFile = activeFile
-            activeFile = file
-            activeFileURL = url
-            activeSampleRate = max(newFormat.sampleRate, 1)
-            activeTotalFrames = file.length
-            duration = Double(activeTotalFrames) / activeSampleRate
+            secondaryFile = file
             isPlaying = true
 
             crossfadeTask = Task { @MainActor [weak self] in
@@ -320,6 +421,12 @@ final class AudioEffectsEngine: ObservableObject {
                 }
 
                 self.usingNodeA = true
+                self.activeFile = file
+                self.activeFileURL = url
+                let sr = newFormat.sampleRate
+                self.activeSampleRate = (sr.isFinite && sr > 0) ? sr : 44100
+                self.activeTotalFrames = file.length
+                self.duration = Double(self.activeTotalFrames) / self.activeSampleRate
                 self.secondaryFile = nil
                 self.scheduleSegment(on: self.activeNode, file: file, startTime: 0)
                 self.activeNode.volume = 0.0
@@ -344,7 +451,8 @@ final class AudioEffectsEngine: ObservableObject {
         secondaryFile = activeFile
         activeFile = file
         activeFileURL = url
-        activeSampleRate = max(newFormat.sampleRate, 1)
+        let sr = newFormat.sampleRate
+        activeSampleRate = (sr.isFinite && sr > 0) ? sr : 44100
         activeTotalFrames = file.length
         duration = Double(activeTotalFrames) / activeSampleRate
 
@@ -353,8 +461,8 @@ final class AudioEffectsEngine: ObservableObject {
         incoming.play()
         isPlaying = true
 
-        let steps = max(Int(fadeDuration * 20), 6)
-        let stepNs = UInt64((fadeDuration / Double(steps)) * 1_000_000_000)
+        let steps = max(Int((safeFadeDuration * 60.0).rounded()), 12)
+        let stepNs = UInt64(max(safeFadeDuration / Double(steps), 0.001) * 1_000_000_000)
 
         crossfadeTask = Task { @MainActor [weak self] in
             for step in 1...steps {
@@ -374,8 +482,11 @@ final class AudioEffectsEngine: ObservableObject {
     }
 
     private func scheduleSegment(on node: AVAudioPlayerNode, file: AVAudioFile, startTime: Double) {
-        let startFrame = AVAudioFramePosition(max(0, startTime) * activeSampleRate)
-        let clampedStart = min(startFrame, max(activeTotalFrames - 1, 0))
+        let safeStart = startTime.isFinite ? max(0, startTime) : 0
+        let safeSR = (activeSampleRate.isFinite && activeSampleRate > 0) ? activeSampleRate : 44100
+        let maxStartFrame = max(activeTotalFrames - 1, 0)
+        let rawStartFrame = min(safeStart * safeSR, Double(maxStartFrame))
+        let clampedStart = AVAudioFramePosition(rawStartFrame)
         let remaining = AVAudioFrameCount(max(activeTotalFrames - clampedStart, 0))
         seekFrameOffset = clampedStart
 
@@ -414,14 +525,16 @@ final class AudioEffectsEngine: ObservableObject {
         do {
             try ensureEngineRunning()
         } catch {
+            isPlaying = false
             return
         }
         subMixer.outputVolume = 1.0
-        if fadeDuration > 0 {
+        let safeFade = (fadeDuration.isFinite && fadeDuration > 0) ? fadeDuration : 0
+        if safeFade > 0 {
             activeNode.volume = 0.0
             activeNode.play()
             isPlaying = true
-            rampVolume(of: activeNode, from: 0.0, to: 1.0, duration: fadeDuration)
+            rampVolume(of: activeNode, from: 0.0, to: 1.0, duration: safeFade)
         } else {
             activeNode.volume = 1.0
             activeNode.play()
@@ -432,14 +545,18 @@ final class AudioEffectsEngine: ObservableObject {
     func pause(fadeDuration: Double = 0.25) {
         crossfadeTask?.cancel()
         fadeTask?.cancel()
+        inactiveNode.stop()
+        inactiveNode.volume = 1.0
+        secondaryFile = nil
         guard isPlaying else { return }
         isPlaying = false
 
-        if fadeDuration > 0 {
+        let safeFade = (fadeDuration.isFinite && fadeDuration > 0) ? fadeDuration : 0
+        if safeFade > 0 {
             let node = activeNode
             let startVol = node.volume
-            let steps = 6
-            let stepNs = UInt64((fadeDuration / Double(steps)) * 1_000_000_000)
+            let steps = max(Int((safeFade * 60.0).rounded()), 12)
+            let stepNs = UInt64(max(safeFade / Double(steps), 0.001) * 1_000_000_000)
             fadeTask = Task { @MainActor [weak self] in
                 for s in 1...steps {
                     try? await Task.sleep(nanoseconds: stepNs)
@@ -452,6 +569,7 @@ final class AudioEffectsEngine: ObservableObject {
             }
         } else {
             activeNode.pause()
+            activeNode.volume = 1.0
         }
     }
 
@@ -472,21 +590,27 @@ final class AudioEffectsEngine: ObservableObject {
     }
 
     func setMasterVolume(_ vol: Float) {
-        subMixer.outputVolume = min(max(vol, 0), 1)
+        let safeVol = vol.isFinite ? vol : 1.0
+        subMixer.outputVolume = min(max(safeVol, 0), 1)
     }
 
     func setNormalizationGainDB(_ gainDB: Float) {
-        eq.globalGain = min(max(gainDB, -24.0), 12.0)
+        let safeGain = gainDB.isFinite ? gainDB : 0.0
+        eq.globalGain = min(max(safeGain, -24.0), 12.0)
     }
 
     func seek(to seconds: Double) {
         guard let file = activeFile else { return }
         let wasPlaying = isPlaying
-        let target = max(0, min(seconds, max(duration - 0.05, 0)))
+        let safeSeconds = seconds.isFinite ? seconds : 0
+        let target = max(0, min(safeSeconds, max(duration - 0.05, 0)))
 
         crossfadeTask?.cancel()
         fadeTask?.cancel()
         activeScheduleToken = UUID()
+        inactiveNode.stop()
+        inactiveNode.volume = 1.0
+        secondaryFile = nil
         activeNode.stop()
         scheduleSegment(on: activeNode, file: file, startTime: target)
         if wasPlaying {
@@ -498,13 +622,16 @@ final class AudioEffectsEngine: ObservableObject {
 
     func currentTime() -> Double {
         guard activeFile != nil else { return 0 }
+        let safeSR = (activeSampleRate.isFinite && activeSampleRate > 0) ? activeSampleRate : 44100
         if let nodeTime = activeNode.lastRenderTime,
            nodeTime.isSampleTimeValid,
            let playerTime = activeNode.playerTime(forNodeTime: nodeTime) {
-            let seconds = (Double(seekFrameOffset) + Double(playerTime.sampleTime)) / activeSampleRate
+            let seconds = (Double(seekFrameOffset) + Double(playerTime.sampleTime)) / safeSR
+            guard seconds.isFinite else { return 0 }
             return max(0, min(seconds, duration))
         }
-        return max(0, Double(seekFrameOffset) / activeSampleRate)
+        let fallback = Double(seekFrameOffset) / safeSR
+        return fallback.isFinite ? max(0, fallback) : 0
     }
 
     private func stopBothNodes() {
@@ -517,8 +644,9 @@ final class AudioEffectsEngine: ObservableObject {
 
     private func rampVolume(of node: AVAudioPlayerNode, from start: Float, to end: Float, duration: Double) {
         fadeTask?.cancel()
-        let steps = max(Int(duration * 24), 4)
-        let stepNs = UInt64((duration / Double(steps)) * 1_000_000_000)
+        let safeDuration = (duration.isFinite && duration > 0) ? duration : 0.05
+        let steps = max(Int((safeDuration * 60.0).rounded()), 12)
+        let stepNs = UInt64(max(safeDuration / Double(steps), 0.001) * 1_000_000_000)
         fadeTask = Task { @MainActor in
             for s in 1...steps {
                 try? await Task.sleep(nanoseconds: stepNs)

@@ -37,6 +37,9 @@ final class AppNavigationRouter: ObservableObject {
     @Published var pendingArtistRoute: ArtistGroup?
     @Published var tabPaths: [AppTabID: NavigationPath] = [:]
 
+    private var queuedArtistRoute: ArtistGroup?
+    private var pendingArtistTask: Task<Void, Never>?
+
     func openArtist(key: String, name: String, container: AppContainer) {
         let group = container.resolveArtistGroup(key: key, displayName: name)
         openArtist(group, container: container)
@@ -57,14 +60,33 @@ final class AppNavigationRouter: ObservableObject {
     }
 
     func openArtist(_ group: ArtistGroup, container: AppContainer) {
+        pendingArtistTask?.cancel()
+        pendingArtistTask = nil
+
         if container.isShowingNowPlaying {
+            queuedArtistRoute = group
             container.isShowingNowPlaying = false
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 240_000_000)
-                self?.pendingArtistRoute = group
+            pendingArtistTask = Task { @MainActor [weak self, weak container] in
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                guard !Task.isCancelled, let self else { return }
+                guard container?.isShowingNowPlaying != true else { return }
+                if let queued = self.queuedArtistRoute {
+                    self.queuedArtistRoute = nil
+                    self.pendingArtistRoute = queued
+                }
             }
         } else {
+            queuedArtistRoute = nil
             pendingArtistRoute = group
+        }
+    }
+
+    func onNowPlayingDismissed() {
+        pendingArtistTask?.cancel()
+        pendingArtistTask = nil
+        if let queued = queuedArtistRoute {
+            queuedArtistRoute = nil
+            pendingArtistRoute = queued
         }
     }
 
@@ -132,8 +154,8 @@ struct RootTabView: View {
     @StateObject private var searchSession = SearchSessionState()
     @StateObject private var navRouter = AppNavigationRouter()
     @State private var visitedTabs: Set<AppTabID> = [.listen]
-    @State private var tabSwipeOffsetX: CGFloat = 0
-    @State private var isSwipingTabs: Bool = false
+    @State private var presentedShareItem: ShareSheetItem?
+    @State private var activeShareURLs: [URL] = []
 
     private var pendingDownloadsCount: Int {
         container.pendingDownloadsCount
@@ -158,15 +180,40 @@ struct RootTabView: View {
         (navRouter.tabPaths[container.selectedTab] ?? NavigationPath()).count
     }
 
+    private var isAnyOtherRootSheetOpen: Bool {
+        container.isShowingNowPlaying
+            || container.isShowingCustomization
+            || container.isShowingImportSheet
+            || container.inspectingTrack != nil
+            || container.addToPlaylistTrack != nil
+    }
+
     private var canSwipeTabs: Bool {
         theme.config.tabSwipeEnabled
             && activePathCount == 0
             && !container.isShowingPushedDetail
-            && !container.isShowingNowPlaying
-            && !container.isShowingCustomization
-            && !container.isShowingImportSheet
-            && container.inspectingTrack == nil
-            && container.addToPlaylistTrack == nil
+            && !isAnyOtherRootSheetOpen
+            && presentedShareItem == nil
+            && container.shareSheetItem == nil
+            && !container.showShareFallbackAlert
+    }
+
+    private func syncPendingShareSheetIfReady() {
+        guard presentedShareItem == nil,
+              !isAnyOtherRootSheetOpen,
+              let pending = container.shareSheetItem else { return }
+        activeShareURLs = pending.activityItems.compactMap { $0 as? URL }
+        container.shareSheetItem = nil
+        presentedShareItem = pending
+    }
+
+    private func cleanupActiveShareFiles() {
+        let urls = activeShareURLs
+        activeShareURLs = []
+        guard !urls.isEmpty else { return }
+        for url in urls {
+            TrackShareService.removeShareDirectory(for: url)
+        }
     }
 
     var body: some View {
@@ -182,6 +229,18 @@ struct RootTabView: View {
         .environmentObject(navRouter)
         .onAppear {
             visitedTabs.insert(container.selectedTab)
+            AmbientBackdropState.isShowingNowPlaying.send(container.isShowingNowPlaying)
+            let appContainer = container
+            ArtworkDownloadCoordinator.onArtworkCached = { [weak appContainer] trackID, relPath in
+                appContainer?.applyArtworkPath(trackID: trackID, relativePath: relPath)
+            }
+            syncPendingShareSheetIfReady()
+        }
+        .onChange(of: container.isShowingNowPlaying) { _, showing in
+            AmbientBackdropState.isShowingNowPlaying.send(showing)
+        }
+        .onChange(of: container.shareSheetItem?.id) { _, _ in
+            syncPendingShareSheetIfReady()
         }
         .onChange(of: container.selectedTab) { _, newTab in
             visitedTabs.insert(newTab)
@@ -201,25 +260,41 @@ struct RootTabView: View {
                 container.selectedTab = first
             }
         }
-        .sheet(isPresented: $container.isShowingNowPlaying) {
+        .sheet(isPresented: $container.isShowingNowPlaying, onDismiss: {
+            navRouter.onNowPlayingDismissed()
+            syncPendingShareSheetIfReady()
+        }) {
             NowPlayingView()
                 .environmentObject(navRouter)
                 .presentationDragIndicator(.visible)
         }
-        .sheet(isPresented: $container.isShowingImportSheet) {
+        .sheet(isPresented: $container.isShowingImportSheet, onDismiss: {
+            syncPendingShareSheetIfReady()
+        }) {
             ImportPlaylistSheet()
         }
-        .sheet(isPresented: $container.isShowingCustomization) {
+        .sheet(isPresented: $container.isShowingCustomization, onDismiss: {
+            syncPendingShareSheetIfReady()
+        }) {
             CustomizationView()
         }
-        .sheet(item: $container.inspectingTrack) { track in
+        .sheet(item: $container.inspectingTrack, onDismiss: {
+            syncPendingShareSheetIfReady()
+        }) { track in
             TrackInspectorSheet(track: track)
         }
-        .sheet(item: $container.addToPlaylistTrack) { track in
+        .sheet(item: $container.addToPlaylistTrack, onDismiss: {
+            syncPendingShareSheetIfReady()
+        }) { track in
             AddToPlaylistSheet(track: track)
         }
-        .sheet(item: $container.shareSheetItem) { item in
-            ShareActivitySheet(activityItems: item.activityItems)
+        .sheet(item: $presentedShareItem, onDismiss: {
+            cleanupActiveShareFiles()
+            syncPendingShareSheetIfReady()
+        }) { item in
+            ShareActivitySheet(activityItems: item.activityItems) {
+                cleanupActiveShareFiles()
+            }
         }
         .confirmationDialog(
             "Трек не скачан на устройство",
@@ -264,16 +339,12 @@ struct RootTabView: View {
             .environment(\.bottomScrollClearance, 0)
             .background(nativeTabSwipeInstaller(tabs: tabs))
 
-            ZStack(alignment: .bottom) {
-                if let toast = container.toastMessage {
-                    toastPill(toast)
-                        .padding(.bottom, hasCurrentTrack ? 124 : 74)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-            }
-            .animation(theme.springAnimation, value: container.toastMessage)
-            .zIndex(100)
-            .allowsHitTesting(false)
+            RootToastOverlay(
+                message: container.toastMessage,
+                bottomPadding: hasCurrentTrack ? 124 : 74,
+                accentColor: theme.accentColor,
+                springAnimation: theme.springAnimation
+            )
         }
     }
 
@@ -285,38 +356,25 @@ struct RootTabView: View {
         return ZStack(alignment: .bottom) {
             theme.backgroundColor.ignoresSafeArea()
 
-            GeometryReader { geo in
-                let pageWidth = max(geo.size.width, 1)
-                let currentIdx = tabs.firstIndex(of: container.selectedTab) ?? 0
-                let baseOffset = -CGFloat(currentIdx) * pageWidth
-
-                HStack(spacing: 0) {
-                    ForEach(Array(tabs.enumerated()), id: \.element.id) { idx, tab in
-                        Group {
-                            if visitedTabs.contains(tab) || abs(idx - currentIdx) <= 1 {
-                                tabDestination(for: tab)
-                            } else {
-                                Color.clear
-                            }
-                        }
-                        .frame(width: pageWidth, height: geo.size.height)
-                        .clipped()
-                    }
-                }
-                .offset(x: baseOffset + tabSwipeOffsetX)
-                .animation(isSwipingTabs ? nil : .spring(response: 0.34, dampingFraction: 0.88), value: container.selectedTab)
-                .animation(isSwipingTabs ? nil : .spring(response: 0.34, dampingFraction: 0.88), value: tabSwipeOffsetX)
-                .background(tabSwipeInstaller(tabs: tabs, pageWidth: pageWidth))
+            LegacyTabPagerView(
+                tabs: tabs,
+                selectedTab: $container.selectedTab,
+                visitedTabs: $visitedTabs,
+                canSwipeTabs: canSwipeTabs,
+                hasCurrentTrack: hasCurrentTrack,
+                container: container
+            ) { tab in
+                tabDestination(for: tab)
             }
-            .clipped()
             .environment(\.bottomScrollClearance, legacyBottomScrollClearance)
 
             VStack(spacing: isFloatingBar ? 8 : 0) {
-                if hasCurrentTrack {
-                    MiniPlayerBar(isSystemAccessory: false)
-                        .padding(.bottom, isFloatingBar ? 0 : (theme.config.miniPlayerStyle == .dockedFullWidth ? 0 : 6))
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
+                LegacyMiniPlayerWrapper(
+                    hasCurrentTrack: hasCurrentTrack,
+                    isFloatingBar: isFloatingBar,
+                    isDockedFullWidth: theme.config.miniPlayerStyle == .dockedFullWidth,
+                    springAnimation: theme.springAnimation
+                )
 
                 if isFloatingBar {
                     floatingTabBar(tabs: tabs)
@@ -325,18 +383,13 @@ struct RootTabView: View {
                     standardTabBar(tabs: tabs)
                 }
             }
-            .animation(theme.springAnimation, value: hasCurrentTrack)
 
-            ZStack(alignment: .bottom) {
-                if let toast = container.toastMessage {
-                    toastPill(toast)
-                        .padding(.bottom, legacyBottomScrollClearance + 8)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-            }
-            .animation(theme.springAnimation, value: container.toastMessage)
-            .zIndex(100)
-            .allowsHitTesting(false)
+            RootToastOverlay(
+                message: container.toastMessage,
+                bottomPadding: legacyBottomScrollClearance + 8,
+                accentColor: theme.accentColor,
+                springAnimation: theme.springAnimation
+            )
         }
     }
 
@@ -351,24 +404,6 @@ struct RootTabView: View {
         withAnimation(theme.springAnimation) {
             container.selectedTab = tab
         }
-    }
-
-    private func toastPill(_ message: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(theme.accentColor)
-            Text(message)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white)
-                .lineLimit(2)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .lplayGlassCapsule()
-        .shadow(color: .black.opacity(0.45), radius: 12, y: 5)
-        .padding(.horizontal, 20)
-        .allowsHitTesting(false)
     }
 
     @ViewBuilder
@@ -411,13 +446,7 @@ struct RootTabView: View {
                                     .frame(height: 22)
 
                                 if tab == .downloads && pendingDownloadsCount > 0 {
-                                    Text(pendingDownloadsCount > 99 ? "99+" : "\(pendingDownloadsCount)")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 4)
-                                        .padding(.vertical, 1)
-                                        .background(theme.accentColor, in: Capsule())
-                                        .offset(x: 11, y: -3)
+                                    TabBarBadgePill(count: pendingDownloadsCount, accentColor: theme.accentColor)
                                 }
                             }
                             Text(tab.rawValue)
@@ -510,48 +539,153 @@ struct RootTabView: View {
             onCancelled: {}
         )
     }
+}
 
-    private func tabSwipeInstaller(tabs: [AppTabID], pageWidth: CGFloat) -> some View {
-        TabSwipeGestureInstaller(
-            isEnabled: canSwipeTabs,
-            hasCurrentTrack: hasCurrentTrack,
-            container: container,
-            onChanged: { dx in
-                isSwipingTabs = true
-                let currentIdx = tabs.firstIndex(of: container.selectedTab) ?? 0
-                let pushingLeft = (currentIdx == 0 && dx > 0)
-                let pushingRight = (currentIdx >= tabs.count - 1 && dx < 0)
-                tabSwipeOffsetX = (pushingLeft || pushingRight)
-                    ? dx * 0.18
-                    : max(min(dx, pageWidth), -pageWidth)
-            },
-            onEnded: { dx, dy, vx in
-                isSwipingTabs = false
-                let currentIdx = tabs.firstIndex(of: container.selectedTab) ?? 0
-                let shouldAdvance = (abs(dx) > 55 && abs(dx) > abs(dy) * 1.8) || (abs(vx) > 320 && abs(dx) > abs(dy) * 1.5)
-                let step = dx < 0 ? 1 : -1
-                let targetIdx = currentIdx + step
+// MARK: - Isolated Root Subviews (limit invalidation during swipe/toast/playback updates)
 
-                if shouldAdvance && tabs.indices.contains(targetIdx) {
-                    let targetTab = tabs[targetIdx]
-                    visitedTabs.insert(targetTab)
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                        tabSwipeOffsetX = 0
-                        container.selectedTab = targetTab
-                    }
-                } else {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                        tabSwipeOffsetX = 0
-                    }
+private struct RootToastOverlay: View {
+    let message: String?
+    let bottomPadding: CGFloat
+    let accentColor: Color
+    let springAnimation: Animation
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            if let message {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(accentColor)
+                    Text(message)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
                 }
-            },
-            onCancelled: {
-                isSwipingTabs = false
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                    tabSwipeOffsetX = 0
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .lplayGlassCapsule()
+                .shadow(color: .black.opacity(0.45), radius: 12, y: 5)
+                .padding(.horizontal, 20)
+                .padding(.bottom, bottomPadding)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(springAnimation, value: message)
+        .zIndex(100)
+        .allowsHitTesting(false)
+    }
+}
+
+private struct LegacyMiniPlayerWrapper: View {
+    let hasCurrentTrack: Bool
+    let isFloatingBar: Bool
+    let isDockedFullWidth: Bool
+    let springAnimation: Animation
+
+    var body: some View {
+        Group {
+            if hasCurrentTrack {
+                MiniPlayerBar(isSystemAccessory: false)
+                    .padding(.bottom, isFloatingBar ? 0 : (isDockedFullWidth ? 0 : 6))
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(springAnimation, value: hasCurrentTrack)
+    }
+}
+
+private struct TabBarBadgePill: View {
+    let count: Int
+    let accentColor: Color
+
+    var body: some View {
+        Text(count > 99 ? "99+" : "\(count)")
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+            .background(accentColor, in: Capsule())
+            .offset(x: 11, y: -3)
+    }
+}
+
+private struct LegacyTabPagerView<Content: View>: View {
+    let tabs: [AppTabID]
+    @Binding var selectedTab: AppTabID
+    @Binding var visitedTabs: Set<AppTabID>
+    let canSwipeTabs: Bool
+    let hasCurrentTrack: Bool
+    let container: AppContainer
+    @ViewBuilder let destination: (AppTabID) -> Content
+
+    @State private var tabSwipeOffsetX: CGFloat = 0
+    @State private var isSwipingTabs: Bool = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let pageWidth = max(geo.size.width, 1)
+            let currentIdx = tabs.firstIndex(of: selectedTab) ?? 0
+            let baseOffset = -CGFloat(currentIdx) * pageWidth
+
+            HStack(spacing: 0) {
+                ForEach(Array(tabs.enumerated()), id: \.element.id) { idx, tab in
+                    Group {
+                        if visitedTabs.contains(tab) || abs(idx - currentIdx) <= 1 {
+                            destination(tab)
+                        } else {
+                            Color.clear
+                        }
+                    }
+                    .frame(width: pageWidth, height: geo.size.height)
+                    .clipped()
                 }
             }
-        )
+            .offset(x: baseOffset + tabSwipeOffsetX)
+            .animation(isSwipingTabs ? nil : .spring(response: 0.34, dampingFraction: 0.88), value: selectedTab)
+            .background(
+                TabSwipeGestureInstaller(
+                    isEnabled: canSwipeTabs,
+                    hasCurrentTrack: hasCurrentTrack,
+                    container: container,
+                    onChanged: { dx in
+                        isSwipingTabs = true
+                        let idx = tabs.firstIndex(of: selectedTab) ?? 0
+                        let pushingLeft = (idx == 0 && dx > 0)
+                        let pushingRight = (idx >= tabs.count - 1 && dx < 0)
+                        tabSwipeOffsetX = (pushingLeft || pushingRight)
+                            ? dx * 0.18
+                            : max(min(dx, pageWidth), -pageWidth)
+                    },
+                    onEnded: { dx, dy, vx in
+                        isSwipingTabs = false
+                        let idx = tabs.firstIndex(of: selectedTab) ?? 0
+                        let shouldAdvance = (abs(dx) > 55 && abs(dx) > abs(dy) * 1.8) || (abs(vx) > 320 && abs(dx) > abs(dy) * 1.5)
+                        let step = dx < 0 ? 1 : -1
+                        let targetIdx = idx + step
+
+                        if shouldAdvance && tabs.indices.contains(targetIdx) {
+                            let targetTab = tabs[targetIdx]
+                            visitedTabs.insert(targetTab)
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                tabSwipeOffsetX = 0
+                                selectedTab = targetTab
+                            }
+                        } else {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                tabSwipeOffsetX = 0
+                            }
+                        }
+                    },
+                    onCancelled: {
+                        isSwipingTabs = false
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            tabSwipeOffsetX = 0
+                        }
+                    }
+                )
+            )
+        }
+        .clipped()
     }
 }
 
@@ -734,7 +868,7 @@ private struct TabSwipeGestureInstaller: UIViewRepresentable {
             if let hitView = hitRoot.hitTest(hitPoint, with: nil) {
                 var current: UIView? = hitView
                 while let view = current {
-                    if view is UISlider || view is UITextField || view is UITextView || view is UISwitch {
+                    if view is UIControl || view is UITextField || view is UITextView || view is UITabBar || view is UINavigationBar {
                         return false
                     }
                     let typeName = NSStringFromClass(type(of: view))

@@ -19,6 +19,16 @@ final class StorageManager: @unchecked Sendable {
     private let thumbCache = NSCache<NSString, UIImage>()
     private let imageCache = NSCache<NSString, UIImage>()
     private let fileManager = FileManager.default
+    private let dirSetupLock = NSLock()
+    private var didExcludeBaseDirectories = false
+
+    private static let byteCountFormatterLock = NSLock()
+    private static let byteCountFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useMB, .useGB]
+        formatter.countStyle = .file
+        return formatter
+    }()
 
     private init() {
         let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -48,13 +58,20 @@ final class StorageManager: @unchecked Sendable {
     }
 
     func ensureDirectoriesExist() {
+        dirSetupLock.lock()
+        defer { dirSetupLock.unlock() }
+        var createdAny = false
         for dir in [appSupportDirectory, musicDirectory, artworkDirectory] {
             if !fileManager.fileExists(atPath: dir.path) {
                 try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+                createdAny = true
             }
         }
-        excludeFromBackup(musicDirectory)
-        excludeFromBackup(artworkDirectory)
+        if !didExcludeBaseDirectories || createdAny {
+            excludeFromBackup(musicDirectory)
+            excludeFromBackup(artworkDirectory)
+            didExcludeBaseDirectories = true
+        }
     }
 
     func excludeFromBackup(_ url: URL) {
@@ -100,13 +117,23 @@ final class StorageManager: @unchecked Sendable {
                 return true
             }
         }
-        if resolveHLSAsset(bookmarkData: track.hlsBookmarkData, fallbackRelativePath: track.hlsRelativePath) != nil {
+        if let rel = track.hlsRelativePath, !rel.isEmpty {
+            let candidate = resolveHomeRelativeURL(rel)
+            if fileManager.fileExists(atPath: candidate.path) {
+                return true
+            }
+        }
+        if let data = track.hlsBookmarkData, resolveHLSBookmark(data) != nil {
             return true
         }
         return false
     }
 
-    func resolveHLSAsset(bookmarkData: Data?, fallbackRelativePath: String?) -> (url: URL, refreshedBookmark: Data?, relativePath: String?)? {
+    func resolveHLSAsset(
+        bookmarkData: Data?,
+        fallbackRelativePath: String?,
+        refreshBookmark: Bool = false
+    ) -> (url: URL, refreshedBookmark: Data?, relativePath: String?)? {
         if let data = bookmarkData, let resolved = resolveHLSBookmark(data) {
             let rel = fallbackRelativePath ?? relativeHomePath(for: resolved.url)
             return (resolved.url, resolved.refreshedBookmark, rel)
@@ -114,7 +141,7 @@ final class StorageManager: @unchecked Sendable {
         if let rel = fallbackRelativePath, !rel.isEmpty {
             let candidate = resolveHomeRelativeURL(rel)
             if fileManager.fileExists(atPath: candidate.path) {
-                let freshBookmark = makeHLSBookmark(for: candidate)
+                let freshBookmark = refreshBookmark ? makeHLSBookmark(for: candidate) : nil
                 return (candidate, freshBookmark, rel)
             }
         }
@@ -182,7 +209,7 @@ final class StorageManager: @unchecked Sendable {
         if bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0 {
             let layerBits = (bytes[1] >> 1) & 0x03
             if layerBits == 0 {
-                return expectedExtension.lowercased() == "aac" ? "aac" : "m4a"
+                return "aac"
             }
             return "mp3"
         }
@@ -229,6 +256,7 @@ final class StorageManager: @unchecked Sendable {
             try fileManager.removeItem(at: destURL)
         }
         try fileManager.moveItem(at: tempURL, to: destURL)
+        applyFileProtection(destURL)
         excludeFromBackup(destURL)
 
         let attrs = try? fileManager.attributesOfItem(atPath: destURL.path)
@@ -246,6 +274,7 @@ final class StorageManager: @unchecked Sendable {
             try fileManager.removeItem(at: destURL)
         }
         try fileManager.copyItem(at: sourceURL, to: destURL)
+        applyFileProtection(destURL)
         excludeFromBackup(destURL)
 
         let attrs = try? fileManager.attributesOfItem(atPath: destURL.path)
@@ -258,8 +287,18 @@ final class StorageManager: @unchecked Sendable {
             let url = resolveAudioURL(relativePath: rel)
             try? fileManager.removeItem(at: url)
         }
-        if let resolved = resolveHLSAsset(bookmarkData: track.hlsBookmarkData, fallbackRelativePath: track.hlsRelativePath) {
-            try? fileManager.removeItem(at: resolved.url)
+        var removedHLSPath: String?
+        if let rel = track.hlsRelativePath, !rel.isEmpty {
+            let candidate = resolveHomeRelativeURL(rel)
+            if fileManager.fileExists(atPath: candidate.path) {
+                try? fileManager.removeItem(at: candidate)
+                removedHLSPath = candidate.standardizedFileURL.path
+            }
+        }
+        if let data = track.hlsBookmarkData, let resolved = resolveHLSBookmark(data) {
+            if resolved.url.standardizedFileURL.path != removedHLSPath {
+                try? fileManager.removeItem(at: resolved.url)
+            }
         }
     }
 
@@ -271,16 +310,18 @@ final class StorageManager: @unchecked Sendable {
     func deleteAllMedia(for track: Track) {
         deleteAudio(for: track)
         if let relArt = track.relativeArtworkPath {
-            let key = relArt as NSString
-            thumbCache.removeObject(forKey: key)
-            imageCache.removeObject(forKey: key)
+            evictArtworkFromMemory(relativePath: relArt)
             let artURL = resolveArtworkURL(relativePath: relArt)
             try? fileManager.removeItem(at: artURL)
         }
     }
 
     @discardableResult
-    func cleanupOrphanedFiles(referencedAudioPaths: Set<String>, referencedArtworkPaths: Set<String>) -> Int {
+    func cleanupOrphanedFiles(
+        referencedAudioPaths: Set<String>,
+        referencedArtworkPaths: Set<String>,
+        referencedArtistArtworkFilenames: Set<String>? = nil
+    ) -> Int {
         var removed = 0
         if let musicFiles = try? fileManager.contentsOfDirectory(at: musicDirectory, includingPropertiesForKeys: nil) {
             for file in musicFiles where !referencedAudioPaths.contains(file.lastPathComponent) {
@@ -290,10 +331,17 @@ final class StorageManager: @unchecked Sendable {
             }
         }
         if let artFiles = try? fileManager.contentsOfDirectory(at: artworkDirectory, includingPropertiesForKeys: nil) {
-            for file in artFiles where !referencedArtworkPaths.contains(file.lastPathComponent) && !file.lastPathComponent.hasPrefix("artist_") {
-                let key = file.lastPathComponent as NSString
-                thumbCache.removeObject(forKey: key)
-                imageCache.removeObject(forKey: key)
+            for file in artFiles {
+                let name = file.lastPathComponent
+                if name.hasPrefix("artist_") {
+                    guard let referencedArtist = referencedArtistArtworkFilenames,
+                          !referencedArtist.contains(name) else {
+                        continue
+                    }
+                } else if referencedArtworkPaths.contains(name) {
+                    continue
+                }
+                evictArtworkFromMemory(relativePath: name)
                 if (try? fileManager.removeItem(at: file)) != nil {
                     removed += 1
                 }
@@ -332,24 +380,51 @@ final class StorageManager: @unchecked Sendable {
         return max(w * h * 4, 1)
     }
 
+    private func cacheKey(for relativePath: String, isThumb: Bool) -> NSString {
+        "\(relativePath)#\(isThumb ? "t" : "f")" as NSString
+    }
+
+    private func evictArtworkFromMemory(relativePath: String) {
+        thumbCache.removeObject(forKey: cacheKey(for: relativePath, isThumb: true))
+        imageCache.removeObject(forKey: cacheKey(for: relativePath, isThumb: false))
+    }
+
+    private func sanitizedArtworkStem(_ raw: String) -> String {
+        let allowed = raw.unicodeScalars.filter { scalar in
+            (scalar.value >= 48 && scalar.value <= 57)
+            || (scalar.value >= 65 && scalar.value <= 90)
+            || (scalar.value >= 97 && scalar.value <= 122)
+            || scalar == "_" || scalar == "-"
+        }
+        let cleaned = String(String.UnicodeScalarView(allowed))
+        if !cleaned.isEmpty {
+            return cleaned
+        }
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
     func saveDownsampledArtwork(data: Data, trackID: String, maxPixelSize: Int = 500) -> String? {
         guard let image = downsample(data: data, maxPixelSize: maxPixelSize),
               let jpeg = image.jpegData(compressionQuality: 0.82) else {
             return nil
         }
         ensureDirectoriesExist()
-        let filename = "\(trackID).jpg"
+        let filename = "\(sanitizedArtworkStem(trackID)).jpg"
         let dest = artworkDirectory.appendingPathComponent(filename)
         do {
             try jpeg.write(to: dest, options: .atomic)
+            applyFileProtection(dest)
             excludeFromBackup(dest)
-            let key = filename as NSString
             let cost = bitmapMemoryCost(for: image)
+            let thumbKey = cacheKey(for: filename, isThumb: true)
+            let fullKey = cacheKey(for: filename, isThumb: false)
             if maxPixelSize <= 180 {
-                thumbCache.setObject(image, forKey: key, cost: cost)
+                imageCache.removeObject(forKey: fullKey)
+                thumbCache.setObject(image, forKey: thumbKey, cost: cost)
             } else {
-                thumbCache.removeObject(forKey: key)
-                imageCache.setObject(image, forKey: key, cost: cost)
+                thumbCache.removeObject(forKey: thumbKey)
+                imageCache.setObject(image, forKey: fullKey, cost: cost)
             }
             return filename
         } catch {
@@ -358,21 +433,23 @@ final class StorageManager: @unchecked Sendable {
     }
 
     func cachedArtwork(relativePath: String, maxPixelSize: Int = 500) -> UIImage? {
-        let key = relativePath as NSString
+        let fullKey = cacheKey(for: relativePath, isThumb: false)
         if maxPixelSize <= 180 {
-            return thumbCache.object(forKey: key) ?? imageCache.object(forKey: key)
+            let thumbKey = cacheKey(for: relativePath, isThumb: true)
+            return thumbCache.object(forKey: thumbKey) ?? imageCache.object(forKey: fullKey)
         }
-        return imageCache.object(forKey: key)
+        return imageCache.object(forKey: fullKey)
     }
 
     func loadArtwork(relativePath: String, maxPixelSize: Int = 500) -> UIImage? {
-        let key = relativePath as NSString
         let isThumb = maxPixelSize <= 180
+        let thumbKey = cacheKey(for: relativePath, isThumb: true)
+        let fullKey = cacheKey(for: relativePath, isThumb: false)
         if isThumb {
-            if let cached = thumbCache.object(forKey: key) ?? imageCache.object(forKey: key) {
+            if let cached = thumbCache.object(forKey: thumbKey) ?? imageCache.object(forKey: fullKey) {
                 return cached
             }
-        } else if let cached = imageCache.object(forKey: key) {
+        } else if let cached = imageCache.object(forKey: fullKey) {
             return cached
         }
 
@@ -380,18 +457,12 @@ final class StorageManager: @unchecked Sendable {
         guard let data = try? Data(contentsOf: url) else {
             return nil
         }
-        let decoded: UIImage?
-        if isThumb {
-            decoded = downsample(data: data, maxPixelSize: maxPixelSize)
-        } else {
-            decoded = UIImage(data: data).map { $0.preparingForDisplay() ?? $0 }
-        }
-        guard let image = decoded else { return nil }
+        guard let image = downsample(data: data, maxPixelSize: maxPixelSize) else { return nil }
         let cost = bitmapMemoryCost(for: image)
         if isThumb {
-            thumbCache.setObject(image, forKey: key, cost: cost)
+            thumbCache.setObject(image, forKey: thumbKey, cost: cost)
         } else {
-            imageCache.setObject(image, forKey: key, cost: cost)
+            imageCache.setObject(image, forKey: fullKey, cost: cost)
         }
         return image
     }
@@ -470,10 +541,14 @@ final class StorageManager: @unchecked Sendable {
     }
 
     func clearArtworkCache() {
+        clearArtworkCache(preserving: [])
+    }
+
+    func clearArtworkCache(preserving preservedFilenames: Set<String>) {
         thumbCache.removeAllObjects()
         imageCache.removeAllObjects()
         if let files = try? fileManager.contentsOfDirectory(at: artworkDirectory, includingPropertiesForKeys: nil) {
-            for f in files {
+            for f in files where !preservedFilenames.contains(f.lastPathComponent) {
                 try? fileManager.removeItem(at: f)
             }
         }
@@ -497,23 +572,25 @@ final class StorageManager: @unchecked Sendable {
     private func directorySize(_ dir: URL) -> Int64 {
         guard let enumerator = fileManager.enumerator(
             at: dir,
-            includingPropertiesForKeys: [.fileSizeKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else { return 0 }
 
         var total: Int64 = 0
         for case let fileURL as URL in enumerator {
-            if let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                total += Int64(size)
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true,
+                  let size = values.fileSize else {
+                continue
             }
+            total += Int64(size)
         }
         return total
     }
 
     static func formatBytes(_ bytes: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useMB, .useGB]
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: bytes)
+        byteCountFormatterLock.lock()
+        defer { byteCountFormatterLock.unlock() }
+        return byteCountFormatter.string(fromByteCount: bytes)
     }
 }

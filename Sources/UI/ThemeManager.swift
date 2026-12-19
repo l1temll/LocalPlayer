@@ -232,7 +232,7 @@ struct ThemeConfig: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let d = ThemeConfig()
+        let d = ThemeConfig.preset(.liquidGlass)
         accentHex = try c.decodeIfPresent(String.self, forKey: .accentHex) ?? d.accentHex
         backgroundHex = try c.decodeIfPresent(String.self, forKey: .backgroundHex) ?? d.backgroundHex
         elevatedHex = try c.decodeIfPresent(String.self, forKey: .elevatedHex) ?? d.elevatedHex
@@ -400,6 +400,7 @@ final class ThemeManager: ObservableObject {
                 UserDefaults.standard.set(true, forKey: v5CoverGlowMigrationKey)
                 decoded.nowPlayingGlowMode = .artworkColors
             }
+            Self.normalizeConfig(&decoded)
             self.config = decoded
         } else {
             UserDefaults.standard.set(true, forKey: v5MigrationKey)
@@ -420,6 +421,43 @@ final class ThemeManager: ObservableObject {
                 UserDefaults.standard.set(data, forKey: key)
             }
         }
+    }
+
+    func flushPersist() {
+        persistTask?.cancel()
+        persistTask = nil
+        if let data = try? JSONEncoder().encode(config) {
+            UserDefaults.standard.set(data, forKey: storageKey)
+        }
+    }
+
+    private static func normalizeConfig(_ cfg: inout ThemeConfig) {
+        cfg.tabOrder = normalizeOrderedAllCases(cfg.tabOrder)
+        cfg.homeSectionsOrder = normalizeOrderedAllCases(cfg.homeSectionsOrder)
+        cfg.enabledTabs = deduplicatePreservingOrder(cfg.enabledTabs)
+        if !cfg.enabledTabs.contains(.listen) && !cfg.enabledTabs.contains(.settings) {
+            cfg.enabledTabs.append(.listen)
+        }
+        cfg.enabledHomeSections = deduplicatePreservingOrder(cfg.enabledHomeSections)
+        cfg.enabledLibraryCategories = deduplicatePreservingOrder(cfg.enabledLibraryCategories)
+    }
+
+    private static func normalizeOrderedAllCases<T: CaseIterable & Hashable>(_ items: [T]) -> [T] {
+        var result = deduplicatePreservingOrder(items)
+        for item in T.allCases where !result.contains(item) {
+            result.append(item)
+        }
+        return result
+    }
+
+    private static func deduplicatePreservingOrder<T: Hashable>(_ items: [T]) -> [T] {
+        var seen = Set<T>()
+        var result: [T] = []
+        result.reserveCapacity(items.count)
+        for item in items where seen.insert(item).inserted {
+            result.append(item)
+        }
+        return result
     }
 
     private func refreshCachedColors() {
@@ -512,9 +550,10 @@ final class ThemeManager: ObservableObject {
 
     func importJSON(_ raw: String) -> Bool {
         guard let data = raw.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(ThemeConfig.self, from: data) else {
+              var decoded = try? JSONDecoder().decode(ThemeConfig.self, from: data) else {
             return false
         }
+        Self.normalizeConfig(&decoded)
         withAnimation(springAnimation) {
             config = decoded
         }
@@ -531,30 +570,50 @@ struct AdaptiveCardModifier: ViewModifier {
     func body(content: Content) -> some View {
         let r = customRadius ?? CGFloat(theme.config.cardCornerRadius)
         let shape = RoundedRectangle(cornerRadius: r, style: .continuous)
+        let rimColor = theme.isLightBackground ? Color.black : Color.white
 
         switch theme.config.cardStyle {
         case .appleElevated:
             content
                 .background(theme.elevatedColor, in: shape)
-                .overlay(shape.stroke(Color.white.opacity(theme.config.borderOpacity * 0.5), lineWidth: 0.5))
+                .overlay(
+                    shape.strokeBorder(rimColor.opacity(theme.config.borderOpacity * 0.5), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
         case .ultraThinGlass:
+            // Lightweight translucent surface + subtle rim for scrolling cards (no heavy per-card blur)
+            let fill = theme.isLightBackground
+                ? Color.white.opacity(0.72)
+                : Color(red: 20.0 / 255.0, green: 20.0 / 255.0, blue: 26.0 / 255.0).opacity(max(0.54, min(0.82, 0.52 + theme.config.surfaceOpacity)))
+            let topOpacity = max(0.18, theme.config.borderOpacity)
             content
-                .modifier(
-                    LplayGlassSurface(
-                        shape: shape,
-                        tintColor: LplayPalette.glassFill,
-                        useNativeIOS26Glass: false,
-                        rimTopOpacity: max(0.32, theme.config.borderOpacity),
-                        rimBottomOpacity: 0.04
+                .background(fill, in: shape)
+                .clipShape(shape)
+                .overlay(
+                    shape.strokeBorder(
+                        LinearGradient(
+                            stops: [
+                                .init(color: rimColor.opacity(topOpacity), location: 0.0),
+                                .init(color: rimColor.opacity(topOpacity * 0.35), location: 0.45),
+                                .init(color: rimColor.opacity(0.04), location: 1.0)
+                            ],
+                            startPoint: UnitPoint(x: 0.65, y: 0.0),
+                            endPoint: UnitPoint(x: 0.35, y: 1.0)
+                        ),
+                        lineWidth: 0.5
                     )
+                    .allowsHitTesting(false)
                 )
         case .bordered:
             content
-                .background(Color.white.opacity(theme.config.surfaceOpacity * 0.5), in: shape)
-                .overlay(shape.stroke(Color.white.opacity(max(0.14, theme.config.borderOpacity)), lineWidth: 1))
+                .background(rimColor.opacity(theme.config.surfaceOpacity * 0.5), in: shape)
+                .overlay(
+                    shape.strokeBorder(rimColor.opacity(max(0.14, theme.config.borderOpacity)), lineWidth: 1)
+                        .allowsHitTesting(false)
+                )
         case .flat:
             content
-                .background(Color.white.opacity(theme.config.surfaceOpacity), in: shape)
+                .background(rimColor.opacity(theme.config.surfaceOpacity), in: shape)
         }
     }
 }
@@ -581,54 +640,71 @@ extension View {
 }
 
 extension Color {
+    private static let sRGBSpace = CGColorSpace(name: CGColorSpace.sRGB)
+
     init(hex: String) {
         let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
         var int: UInt64 = 0
         Scanner(string: cleaned).scanHexInt64(&int)
-        let r, g, b: UInt64
+        let a, r, g, b: UInt64
         switch cleaned.count {
-        case 6:
-            (r, g, b) = ((int >> 16) & 0xFF, (int >> 8) & 0xFF, int & 0xFF)
+        case 3: // RGB (12-bit)
+            (a, r, g, b) = (
+                255,
+                ((int >> 8) & 0xF) * 17,
+                ((int >> 4) & 0xF) * 17,
+                (int & 0xF) * 17
+            )
+        case 6: // RRGGBB (24-bit)
+            (a, r, g, b) = (255, (int >> 16) & 0xFF, (int >> 8) & 0xFF, int & 0xFF)
+        case 8: // AARRGGBB (32-bit)
+            (a, r, g, b) = ((int >> 24) & 0xFF, (int >> 16) & 0xFF, (int >> 8) & 0xFF, int & 0xFF)
         default:
-            (r, g, b) = (250, 36, 60)
+            (a, r, g, b) = (255, 250, 36, 60)
         }
         self.init(
             .sRGB,
             red: Double(r) / 255.0,
             green: Double(g) / 255.0,
             blue: Double(b) / 255.0,
-            opacity: 1.0
+            opacity: Double(a) / 255.0
         )
     }
 
     func toHexString() -> String {
         let ui = UIColor(self)
-        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
-        if let converted = ui.cgColor.converted(to: srgb, intent: .defaultIntent, options: nil),
-           let comps = converted.components, !comps.isEmpty {
-            let rawR = comps[0]
-            let rawG = comps.count > 2 ? comps[1] : comps[0]
-            let rawB = comps.count > 2 ? comps[2] : comps[0]
-            let r = Int(round(min(max(rawR, 0), 1) * 255))
-            let g = Int(round(min(max(rawG, 0), 1) * 255))
-            let b = Int(round(min(max(rawB, 0), 1) * 255))
-            return String(format: "#%02X%02X%02X", r, g, b)
+        guard let srgb = Self.sRGBSpace,
+              let converted = ui.cgColor.converted(to: srgb, intent: .defaultIntent, options: nil),
+              let comps = converted.components, !comps.isEmpty else {
+            return "#FA243C"
         }
-        return "#FA243C"
+        let rawR = comps[0]
+        let rawG = comps.count > 2 ? comps[1] : comps[0]
+        let rawB = comps.count > 2 ? comps[2] : comps[0]
+        let r = Int(round(min(max(rawR, 0), 1) * 255))
+        let g = Int(round(min(max(rawG, 0), 1) * 255))
+        let b = Int(round(min(max(rawB, 0), 1) * 255))
+        return String(format: "#%02X%02X%02X", r, g, b)
     }
 }
 
 // MARK: - Dominant Artwork Color Extractor (non-isolated, actor-safe, cached by trackID)
 
 enum ArtworkColorExtractor {
-    private static let cacheLock = OSAllocatedUnfairLock<[String: [Color]]>(initialState: [:])
+    private struct CacheState {
+        var entries: [String: [Color]] = [:]
+        var order: [String] = []
+    }
+
+    private static let maxCacheEntries = 80
+    private static let cacheLock = OSAllocatedUnfairLock<CacheState>(initialState: CacheState())
 
     static func cachedColors(for trackID: String) -> [Color]? {
-        cacheLock.withLock { $0[trackID] }
+        cacheLock.withLock { $0.entries[trackID] }
     }
 
     static func extractColors(from image: UIImage?, trackID: String? = nil, fallbackAccent: Color) -> [Color] {
-        if let trackID, let cached = cacheLock.withLock({ $0[trackID] }) {
+        if let trackID, let cached = cacheLock.withLock({ $0.entries[trackID] }) {
             return cached
         }
 
@@ -707,11 +783,15 @@ enum ArtworkColorExtractor {
         }
 
         if let trackID {
-            cacheLock.withLock { cache in
-                if cache.count >= 80 {
-                    cache.removeAll(keepingCapacity: true)
+            cacheLock.withLock { state in
+                if state.entries[trackID] != nil {
+                    state.order.removeAll { $0 == trackID }
+                } else if state.entries.count >= maxCacheEntries, !state.order.isEmpty {
+                    let oldest = state.order.removeFirst()
+                    state.entries.removeValue(forKey: oldest)
                 }
-                cache[trackID] = result
+                state.entries[trackID] = result
+                state.order.append(trackID)
             }
         }
         return result

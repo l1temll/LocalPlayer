@@ -164,6 +164,9 @@ struct DownloadsView: View {
             .onAppear {
                 container.refreshStorageMetrics(force: false)
             }
+            .onChange(of: container.offlineTracksCount) { _, _ in
+                container.refreshStorageMetrics(force: false)
+            }
         }
     }
 
@@ -230,6 +233,7 @@ struct DownloadsView: View {
 
             // 4. Queue Controls (Pause/Resume, Retry, Clear)
             HStack(spacing: 10) {
+                let pauseDisabled = !downloads.isPaused && activeTracks.isEmpty && queuedTracks.isEmpty
                 Button {
                     if downloads.isPaused {
                         downloads.resumeAll()
@@ -259,6 +263,8 @@ struct DownloadsView: View {
                         )
                 }
                 .buttonStyle(.pressScale)
+                .disabled(pauseDisabled)
+                .opacity(pauseDisabled ? 0.5 : 1)
 
                 if !failedTracks.isEmpty {
                     Button {

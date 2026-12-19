@@ -6,6 +6,8 @@ struct LocalImportSummary: Sendable {
     var restoredCount: Int = 0
     var duplicateCount: Int = 0
     var failedCount: Int = 0
+    var lastErrorMessage: String? = nil
+    var failedReasons: [String] = []
 }
 
 enum LocalImportError: LocalizedError, Sendable {
@@ -35,7 +37,13 @@ final class LocalImportService: Sendable {
         var summary = LocalImportSummary()
         var importedTrackIDs: [String] = []
 
-        for rawURL in urls {
+        outer: for rawURL in urls {
+            do {
+                try Task.checkCancellation()
+            } catch {
+                break outer
+            }
+
             let accessed = rawURL.startAccessingSecurityScopedResource()
             defer {
                 if accessed { rawURL.stopAccessingSecurityScopedResource() }
@@ -44,6 +52,7 @@ final class LocalImportService: Sendable {
             let filesToImport = collectAudioFiles(at: rawURL)
             for fileURL in filesToImport {
                 do {
+                    try Task.checkCancellation()
                     let outcome = try await importSingleFile(fileURL)
                     importedTrackIDs.append(outcome.track.id)
                     switch outcome.kind {
@@ -54,8 +63,15 @@ final class LocalImportService: Sendable {
                     case .duplicate:
                         summary.duplicateCount += 1
                     }
+                } catch is CancellationError {
+                    break outer
                 } catch {
                     summary.failedCount += 1
+                    let msg = error.localizedDescription
+                    summary.lastErrorMessage = msg
+                    if summary.failedReasons.count < 5 {
+                        summary.failedReasons.append("\(fileURL.lastPathComponent): \(msg)")
+                    }
                 }
             }
         }
@@ -84,6 +100,9 @@ final class LocalImportService: Sendable {
 
         var found: [URL] = []
         for case let fileURL as URL in enumerator {
+            if Task.isCancelled { break }
+            let isRegular = (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
+            guard isRegular else { continue }
             let ext = fileURL.pathExtension.lowercased()
             if supportedExtensions.contains(ext) {
                 found.append(fileURL)
@@ -98,17 +117,39 @@ final class LocalImportService: Sendable {
         case duplicate
     }
 
+    private func resolvedAvailableBytes() -> Int64? {
+        let primary = StorageManager.shared.availableDeviceBytes()
+        if primary > 0 { return primary }
+        let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        if let vals = try? home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
+            if let important = vals.volumeAvailableCapacityForImportantUsage, important > 0 {
+                return important
+            }
+            if let available = vals.volumeAvailableCapacity, available >= 0 {
+                return Int64(available)
+            }
+        }
+        if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory()),
+           let free = attrs[.systemFreeSize] as? NSNumber {
+            return free.int64Value
+        }
+        return nil
+    }
+
     private func ensureEnoughDiskSpace(for fileURL: URL) throws {
         let fileSize = Int64((try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-        let freeBytes = StorageManager.shared.availableDeviceBytes()
         let reserveBytes: Int64 = 200 * 1024 * 1024
-        if freeBytes > 0 && freeBytes < (fileSize + reserveBytes) {
+        if let freeBytes = resolvedAvailableBytes(), freeBytes < (fileSize + reserveBytes) {
             throw LocalImportError.insufficientDiskSpace
         }
     }
 
     private func validatePlayableAudio(at url: URL) async throws -> AVURLAsset {
         let asset = AVURLAsset(url: url)
+        let isReadable = (try? await asset.load(.isReadable)) ?? false
+        guard isReadable else {
+            throw LocalImportError.unplayableAudio
+        }
         let isPlayable = (try? await asset.load(.isPlayable)) ?? false
         let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
         guard isPlayable && !audioTracks.isEmpty else {
@@ -118,6 +159,7 @@ final class LocalImportService: Sendable {
     }
 
     private func importSingleFile(_ fileURL: URL) async throws -> (track: Track, kind: ImportOutcomeKind) {
+        try Task.checkCancellation()
         guard let hash = StorageManager.shared.sha256(for: fileURL) else {
             throw LocalImportError.unreadableFile
         }
@@ -129,7 +171,12 @@ final class LocalImportService: Sendable {
                 return (existing, .duplicate)
             }
 
+            try Task.checkCancellation()
             try ensureEnoughDiskSpace(for: fileURL)
+            // Validate source readability BEFORE copying large files
+            _ = try await validatePlayableAudio(at: fileURL)
+            try Task.checkCancellation()
+
             let saved = try StorageManager.shared.copyAudioFile(from: fileURL, preferredExtension: ext)
             let localURL = StorageManager.shared.resolveAudioURL(relativePath: saved.relativePath)
 
@@ -143,6 +190,7 @@ final class LocalImportService: Sendable {
 
             if existing.relativeArtworkPath == nil, let metadata = try? await asset.load(.commonMetadata) {
                 for item in metadata where item.commonKey == .commonKeyArtwork {
+                    try Task.checkCancellation()
                     if let data = try? await item.load(.dataValue), !data.isEmpty,
                        let relArt = StorageManager.shared.saveDownsampledArtwork(data: data, trackID: existing.id) {
                         DatabaseManager.shared.updateArtworkPath(trackID: existing.id, relativeArtworkPath: relArt)
@@ -151,6 +199,11 @@ final class LocalImportService: Sendable {
                 }
             }
 
+            DatabaseManager.shared.updateDownloadState(
+                trackID: existing.id,
+                state: .downloaded,
+                clearMediaPaths: true
+            )
             DatabaseManager.shared.updateDownloadState(
                 trackID: existing.id,
                 state: .downloaded,
@@ -163,7 +216,12 @@ final class LocalImportService: Sendable {
             return (restoredTrack, .restored)
         }
 
+        try Task.checkCancellation()
         try ensureEnoughDiskSpace(for: fileURL)
+        // Validate source readability BEFORE copying large files
+        _ = try await validatePlayableAudio(at: fileURL)
+        try Task.checkCancellation()
+
         let saved = try StorageManager.shared.copyAudioFile(from: fileURL, preferredExtension: ext)
         let localURL = StorageManager.shared.resolveAudioURL(relativePath: saved.relativePath)
 
@@ -186,6 +244,7 @@ final class LocalImportService: Sendable {
 
         if let metadata = try? await asset.load(.commonMetadata) {
             for item in metadata {
+                try Task.checkCancellation()
                 guard let key = item.commonKey else { continue }
                 switch key {
                 case .commonKeyTitle:

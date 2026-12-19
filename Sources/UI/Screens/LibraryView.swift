@@ -5,7 +5,6 @@ struct LibraryView: View {
     @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
-    @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var theme: ThemeManager
 
     @Binding var path: NavigationPath
@@ -14,8 +13,9 @@ struct LibraryView: View {
     @State private var showFolderImporter: Bool = false
     @State private var showNewPlaylistAlert: Bool = false
     @State private var newPlaylistName: String = ""
+    @State private var playPlaylistTask: Task<Void, Never>?
 
-    private var audioOnlyTypes: [UTType] {
+    private static let audioOnlyTypes: [UTType] = {
         var types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff, .mpeg4Movie]
         for ext in ["flac", "alac", "caf", "aac", "aif"] {
             if let ut = UTType(filenameExtension: ext), !types.contains(ut) {
@@ -23,7 +23,7 @@ struct LibraryView: View {
             }
         }
         return types
-    }
+    }()
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -69,7 +69,7 @@ struct LibraryView: View {
                                 if container.hasStreamableNotOfflineTracks {
                                     Divider()
                                     Button {
-                                        downloads.enqueue(container.tracks)
+                                        DownloadManager.shared.enqueue(container.tracks)
                                     } label: {
                                         Label("Загрузить всю медиатеку", systemImage: "arrow.down.circle")
                                     }
@@ -155,15 +155,22 @@ struct LibraryView: View {
             }
             .toolbar(.hidden, for: .navigationBar)
             .withAppNavDestinations()
+            .onDisappear {
+                playPlaylistTask?.cancel()
+                playPlaylistTask = nil
+            }
             .background {
                 Color.clear
                     .fileImporter(
                         isPresented: $showAudioImporter,
-                        allowedContentTypes: audioOnlyTypes,
+                        allowedContentTypes: Self.audioOnlyTypes,
                         allowsMultipleSelection: true
                     ) { result in
-                        if case .success(let urls) = result {
+                        switch result {
+                        case .success(let urls):
                             Task { await container.importLocalFiles(urls) }
+                        case .failure(let error):
+                            container.showToast("Ошибка импорта: \(error.localizedDescription)")
                         }
                     }
                 Color.clear
@@ -172,8 +179,11 @@ struct LibraryView: View {
                         allowedContentTypes: [.folder],
                         allowsMultipleSelection: true
                     ) { result in
-                        if case .success(let urls) = result {
+                        switch result {
+                        case .success(let urls):
                             Task { await container.importLocalFiles(urls) }
+                        case .failure(let error):
+                            container.showToast("Ошибка импорта: \(error.localizedDescription)")
                         }
                     }
             }
@@ -261,13 +271,14 @@ struct LibraryView: View {
 
                         Button {
                             theme.triggerHaptic(.light)
+                            playPlaylistTask?.cancel()
                             let pid = playlist.id
-                            Task.detached(priority: .utility) {
-                                let fetched = DatabaseManager.shared.fetchTracks(inPlaylist: pid)
-                                await MainActor.run {
-                                    guard !fetched.isEmpty else { return }
-                                    player.playQueue(fetched, startIndex: 0, playlistID: pid)
-                                }
+                            playPlaylistTask = Task {
+                                let fetched = await Task.detached(priority: .utility) {
+                                    DatabaseManager.shared.fetchTracks(inPlaylist: pid)
+                                }.value
+                                guard !Task.isCancelled, !fetched.isEmpty else { return }
+                                player.playQueue(fetched, startIndex: 0, playlistID: pid)
                             }
                         } label: {
                             Image(systemName: "play.fill")
@@ -455,7 +466,6 @@ struct SongsCollectionView: View {
     @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
-    @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var theme: ThemeManager
 
     let title: String
@@ -474,12 +484,17 @@ struct SongsCollectionView: View {
 
     private func updateFilteredTracks(query: String) {
         let base = baseTracks
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else {
             filteredTracks = base
             return
         }
-        filteredTracks = base.filter { $0.title.lowercased().contains(q) || $0.artist.lowercased().contains(q) }
+        filteredTracks = base.filter {
+            $0.title.localizedCaseInsensitiveContains(q) ||
+            $0.artist.localizedCaseInsensitiveContains(q) ||
+            $0.displayTitle.localizedCaseInsensitiveContains(q) ||
+            $0.displayArtist.localizedCaseInsensitiveContains(q)
+        }
     }
 
     var body: some View {
@@ -500,6 +515,7 @@ struct SongsCollectionView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .disabled(filteredTracks.isEmpty)
 
                     Button {
                         player.playQueue(filteredTracks, startIndex: 0, shuffled: true)
@@ -513,6 +529,7 @@ struct SongsCollectionView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .disabled(filteredTracks.isEmpty)
                 }
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
@@ -532,7 +549,7 @@ struct SongsCollectionView: View {
 
                         if track.isAvailableOffline && track.canStream {
                             Button {
-                                downloads.removeOfflineCopy(for: track)
+                                DownloadManager.shared.removeOfflineCopy(for: track)
                             } label: {
                                 Label("Удалить загрузку", systemImage: "arrow.down.circle.dotted")
                             }
@@ -571,7 +588,6 @@ struct FavoritesPlaylistView: View {
     @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
-    @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var theme: ThemeManager
 
     @State private var query: String = ""
@@ -584,6 +600,10 @@ struct FavoritesPlaylistView: View {
 
     private var offlineCount: Int {
         tracks.filter(\.isAvailableOffline).count
+    }
+
+    private var downloadableCount: Int {
+        tracks.filter { !$0.isAvailableOffline && $0.canStream }.count
     }
 
     private var totalDurationText: String {
@@ -688,12 +708,12 @@ struct FavoritesPlaylistView: View {
                         .disabled(tracks.isEmpty)
                     }
 
-                    if tracks.contains(where: { !$0.isAvailableOffline && $0.canStream }) {
+                    if downloadableCount > 0 {
                         Button {
-                            downloads.enqueue(tracks)
+                            DownloadManager.shared.enqueue(tracks)
                             container.showToast("Поставлено в очередь загрузки")
                         } label: {
-                            Label("Скачать всё офлайн (\(tracks.count - offlineCount))", systemImage: "arrow.down.circle.fill")
+                            Label("Скачать всё офлайн (\(downloadableCount))", systemImage: "arrow.down.circle.fill")
                                 .font(.caption.weight(.semibold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 10)
@@ -739,7 +759,7 @@ struct FavoritesPlaylistView: View {
 
                             if track.isAvailableOffline && track.canStream {
                                 Button {
-                                    downloads.removeOfflineCopy(for: track)
+                                    DownloadManager.shared.removeOfflineCopy(for: track)
                                 } label: {
                                     Label("Удалить загрузку", systemImage: "arrow.down.circle.dotted")
                                 }
@@ -876,7 +896,6 @@ struct ArtistDetailView: View {
     @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
-    @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var network: NetworkMonitor
     @EnvironmentObject private var theme: ThemeManager
 
@@ -888,23 +907,28 @@ struct ArtistDetailView: View {
     @State private var isLoadingMore = false
     @State private var avatarRefreshTick: Int = 0
 
+    private var liveGroup: ArtistGroup {
+        container.groupedArtists.first(where: { $0.artistKey == group.artistKey }) ?? group
+    }
+
     private var deduplicatedQueue: [Track] {
-        ArtistResolver.deduplicateTracksForQueue(group.tracks)
+        ArtistResolver.deduplicateTracksForQueue(liveGroup.tracks)
     }
 
     var body: some View {
+        let currentGroup = liveGroup
         ZStack {
             AmbientTopGlowBackground(topGlowOpacity: 0.16)
 
             List {
-                headerCard
+                headerCard(for: currentGroup)
                     .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 12, trailing: 0))
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
 
-                if !group.tracks.isEmpty {
+                if !currentGroup.tracks.isEmpty {
                     Section {
-                        ForEach(group.tracks) { track in
+                        ForEach(currentGroup.tracks) { track in
                             TrackRowView(track: track, useCleanMetadata: true) {
                                 playLibraryTrack(track)
                             }
@@ -918,7 +942,7 @@ struct ArtistDetailView: View {
 
                                 if track.isAvailableOffline && track.canStream {
                                     Button {
-                                        downloads.removeOfflineCopy(for: track)
+                                        DownloadManager.shared.removeOfflineCopy(for: track)
                                     } label: {
                                         Label("Удалить загрузку", systemImage: "arrow.down.circle.dotted")
                                     }
@@ -951,6 +975,9 @@ struct ArtistDetailView: View {
                                 HStack(spacing: 12) {
                                     Button {
                                         let saved = container.saveRemoteTrack(item.remoteTrack, playImmediately: true)
+                                        withAnimation(theme.springAnimation) {
+                                            moreTracks.removeAll { $0.id == item.id }
+                                        }
                                         container.showToast("Воспроизведение: \(saved.displayTitle)")
                                     } label: {
                                         HStack(spacing: 12) {
@@ -1030,7 +1057,7 @@ struct ArtistDetailView: View {
             .scrollContentBackground(.hidden)
             .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
-        .navigationTitle(group.name)
+        .navigationTitle(currentGroup.name)
         .navigationBarTitleDisplayMode(.inline)
         .hideLegacyFloatingTabBarIfNeeded(theme: theme)
         .toolbar {
@@ -1039,11 +1066,8 @@ struct ArtistDetailView: View {
                     theme.triggerHaptic(.light)
                     let next = !isFollowed
                     isFollowed = next
-                    let artistName = group.name
-                    Task.detached(priority: .utility) {
-                        DatabaseManager.shared.setArtistFollowed(artistName, followed: next)
-                    }
-                    container.showToast(next ? "Подписка на \(group.name)" : "Отписка от \(group.name)")
+                    container.setArtistFollowed(currentGroup.name, followed: next)
+                    container.showToast(next ? "Подписка на \(currentGroup.name)" : "Отписка от \(currentGroup.name)")
                 } label: {
                     Image(systemName: isFollowed ? "person.fill.checkmark" : "person.badge.plus")
                         .font(.system(size: 15, weight: .semibold))
@@ -1057,41 +1081,44 @@ struct ArtistDetailView: View {
         .trackPushedDetail(container)
     }
 
-    private var headerCard: some View {
+    private func headerCard(for currentGroup: ArtistGroup) -> some View {
         let primaryGlow = (headerColors.first ?? theme.accentColor).opacity(0.30)
         let secondaryGlow = (headerColors.count > 1 ? headerColors[1] : theme.accentColor).opacity(0.16)
+        let queue = ArtistResolver.deduplicateTracksForQueue(currentGroup.tracks)
 
         return VStack(spacing: 14) {
-            ArtistAvatarView(group: group, size: 124, showVerifiedBadge: true)
-                .id("\(group.artistKey)-\(avatarRefreshTick)")
+            ArtistAvatarView(group: currentGroup, size: 124, showVerifiedBadge: true)
+                .id("\(currentGroup.artistKey)-\(avatarRefreshTick)")
                 .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
 
             VStack(spacing: 4) {
                 HStack(spacing: 6) {
-                    Text(group.name)
+                    Text(currentGroup.name)
                         .font(.system(size: 24, weight: .bold))
                         .foregroundStyle(theme.primaryTextColor)
                         .lineLimit(1)
 
-                    if group.isVerified {
+                    if currentGroup.isVerified {
                         Image(systemName: "checkmark.seal.fill")
                             .font(.system(size: 15, weight: .bold))
                             .foregroundStyle(theme.accentColor)
                     }
                 }
 
-                Text(group.tracks.isEmpty ? "Профиль артиста • SoundCloud" : "Треков в медиатеке: \(group.tracks.count)")
+                Text(currentGroup.tracks.isEmpty ? "Профиль артиста • SoundCloud" : "Треков в медиатеке: \(currentGroup.tracks.count)")
                     .font(.subheadline)
                     .foregroundStyle(theme.secondaryTextColor)
             }
 
             HStack(spacing: 12) {
                 Button {
-                    let queue = deduplicatedQueue
                     if !queue.isEmpty {
                         player.playQueue(queue, startIndex: 0)
-                    } else if !moreTracks.isEmpty {
-                        let first = container.saveRemoteTrack(moreTracks[0].remoteTrack, playImmediately: true)
+                    } else if let firstItem = moreTracks.first {
+                        let first = container.saveRemoteTrack(firstItem.remoteTrack, playImmediately: true)
+                        withAnimation(theme.springAnimation) {
+                            moreTracks.removeAll { $0.id == firstItem.id }
+                        }
                         container.showToast("Воспроизведение: \(first.displayTitle)")
                     }
                 } label: {
@@ -1103,14 +1130,16 @@ struct ArtistDetailView: View {
                         .foregroundStyle(theme.onAccentColor)
                 }
                 .buttonStyle(.pressScale)
-                .disabled(deduplicatedQueue.isEmpty && moreTracks.isEmpty)
+                .disabled(queue.isEmpty && moreTracks.isEmpty)
 
                 Button {
-                    let queue = deduplicatedQueue
                     if !queue.isEmpty {
                         player.playQueue(queue, startIndex: 0, shuffled: true)
                     } else if let randomItem = moreTracks.randomElement() {
                         let saved = container.saveRemoteTrack(randomItem.remoteTrack, playImmediately: true)
+                        withAnimation(theme.springAnimation) {
+                            moreTracks.removeAll { $0.id == randomItem.id }
+                        }
                         container.showToast("Воспроизведение: \(saved.displayTitle)")
                     }
                 } label: {
@@ -1118,11 +1147,11 @@ struct ArtistDetailView: View {
                         .font(.system(size: 15, weight: .semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
-                        .liquidGlass(cornerRadius: 12)
+                        .lplayCalmSurface(cornerRadius: 12)
                         .foregroundStyle(theme.primaryTextColor)
                 }
                 .buttonStyle(.pressScale)
-                .disabled(deduplicatedQueue.isEmpty && moreTracks.isEmpty)
+                .disabled(queue.isEmpty && moreTracks.isEmpty)
             }
             .padding(.horizontal, 16)
         }
@@ -1157,7 +1186,7 @@ struct ArtistDetailView: View {
     }
 
     private func loadHeaderAndMoreTracks() async {
-        let targetGroup = group
+        let targetGroup = liveGroup
         let fallbackAccent = theme.accentColor
         let isConnected = network.isConnected
 
@@ -1228,7 +1257,10 @@ struct ArtistDetailView: View {
             return result
         }.value
 
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else {
+            await MainActor.run { isLoadingMore = false }
+            return
+        }
         if avatarImage == nil && !fetchedItems.isEmpty {
             let refreshedAvatar = await ArtistAvatarResolver.shared.resolveAvatar(for: targetGroup)
             let refreshedColors: [Color]
@@ -1266,7 +1298,7 @@ struct AlbumsListView: View {
 
     var body: some View {
         ZStack {
-            theme.backgroundColor.ignoresSafeArea()
+            AppAmbientBackdrop(intensity: 0.7)
 
             if container.groupedAlbums.isEmpty {
                 VStack(spacing: 10) {
@@ -1282,35 +1314,33 @@ struct AlbumsListView: View {
                 }
                 .padding()
             } else {
-                ScrollView {
-                    LazyVGrid(columns: columns, spacing: 16) {
-                        ForEach(container.groupedAlbums) { album in
-                            NavigationLink(value: AppNavRoute.albumDetail(album)) {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Color.clear
-                                        .aspectRatio(1, contentMode: .fit)
-                                        .overlay(
-                                            GeometryReader { geo in
-                                                ArtworkView(track: album.representativeTrack, cornerRadius: 10, size: geo.size.width)
-                                            }
-                                        )
+                GeometryReader { geo in
+                    let cardSize = max(100, floor((geo.size.width - 32 - 14) / 2))
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: 16) {
+                            ForEach(container.groupedAlbums) { album in
+                                NavigationLink(value: AppNavRoute.albumDetail(album)) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        ArtworkView(track: album.representativeTrack, cornerRadius: 10, size: cardSize)
+                                            .aspectRatio(1, contentMode: .fit)
 
-                                    Text(album.title)
-                                        .font(.system(size: 14, weight: .medium))
-                                        .foregroundStyle(theme.primaryTextColor)
-                                        .lineLimit(1)
-                                    Text(album.artist)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                                        Text(album.title)
+                                            .font(.system(size: 14, weight: .medium))
+                                            .foregroundStyle(theme.primaryTextColor)
+                                            .lineLimit(1)
+                                        Text(album.artist)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
                                 }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
+                        .padding(16)
                     }
-                    .padding(16)
+                    .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
                 }
-                .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
             }
         }
         .navigationTitle("Альбомы")
@@ -1323,29 +1353,33 @@ struct AlbumDetailView: View {
     @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var player: AudioPlayerManager
-    @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var theme: ThemeManager
     let album: AlbumGroup
 
+    private var liveAlbum: AlbumGroup {
+        container.groupedAlbums.first(where: { $0.id == album.id }) ?? album
+    }
+
     var body: some View {
+        let currentAlbum = liveAlbum
         ZStack {
             AppAmbientBackdrop(intensity: 0.7)
 
             List {
                 VStack(spacing: 14) {
-                    ArtworkView(track: album.representativeTrack, cornerRadius: 14, size: 190)
+                    ArtworkView(track: currentAlbum.representativeTrack, cornerRadius: 14, size: 190)
                         .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
 
-                    Text(album.title)
+                    Text(currentAlbum.title)
                         .font(.title3.bold())
                         .multilineTextAlignment(.center)
-                    Text(album.artist)
+                    Text(currentAlbum.artist)
                         .font(.subheadline)
                         .foregroundStyle(theme.accentColor)
 
                     HStack(spacing: 12) {
                         Button {
-                            player.playQueue(album.tracks, startIndex: 0)
+                            player.playQueue(currentAlbum.tracks, startIndex: 0)
                         } label: {
                             Label("Слушать", systemImage: "play.fill")
                                 .font(.system(size: 15, weight: .semibold))
@@ -1356,9 +1390,10 @@ struct AlbumDetailView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 12))
                         }
                         .buttonStyle(.plain)
+                        .disabled(currentAlbum.tracks.isEmpty)
 
                         Button {
-                            player.playQueue(album.tracks, startIndex: 0, shuffled: true)
+                            player.playQueue(currentAlbum.tracks, startIndex: 0, shuffled: true)
                         } label: {
                             Label("Перемешать", systemImage: "shuffle")
                                 .font(.system(size: 15, weight: .semibold))
@@ -1369,15 +1404,16 @@ struct AlbumDetailView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 12))
                         }
                         .buttonStyle(.plain)
+                        .disabled(currentAlbum.tracks.isEmpty)
                     }
                 }
                 .frame(maxWidth: .infinity)
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
 
-                ForEach(Array(album.tracks.enumerated()), id: \.element.id) { idx, track in
+                ForEach(Array(currentAlbum.tracks.enumerated()), id: \.element.id) { idx, track in
                     TrackRowView(track: track, trackNumber: idx + 1) {
-                        player.playQueue(album.tracks, startIndex: idx)
+                        player.playQueue(currentAlbum.tracks, startIndex: idx)
                     }
                     .listRowBackground(Color.clear)
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -1389,7 +1425,7 @@ struct AlbumDetailView: View {
 
                         if track.isAvailableOffline && track.canStream {
                             Button {
-                                downloads.removeOfflineCopy(for: track)
+                                DownloadManager.shared.removeOfflineCopy(for: track)
                             } label: {
                                 Label("Удалить загрузку", systemImage: "arrow.down.circle.dotted")
                             }
@@ -1402,6 +1438,7 @@ struct AlbumDetailView: View {
             .scrollContentBackground(.hidden)
             .contentMargins(.bottom, bottomScrollClearance, for: .scrollContent)
         }
+        .navigationTitle(currentAlbum.title)
         .navigationBarTitleDisplayMode(.inline)
         .hideLegacyFloatingTabBarIfNeeded(theme: theme)
         .trackPushedDetail(container)

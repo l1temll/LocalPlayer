@@ -7,8 +7,9 @@ final class DownloadProgressStore: ObservableObject {
 
     func setProgress(_ value: Double, for trackID: String) {
         let clamped = min(max(value, 0), 1)
-        if let existing = activeProgress[trackID], abs(existing - clamped) < 0.01 {
-            return
+        if let existing = activeProgress[trackID] {
+            if existing == clamped { return }
+            if clamped < 1.0 && abs(existing - clamped) < 0.01 { return }
         }
         activeProgress[trackID] = clamped
     }

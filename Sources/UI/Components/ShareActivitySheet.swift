@@ -8,9 +8,15 @@ struct ShareSheetItem: Identifiable {
 
 struct ShareActivitySheet: UIViewControllerRepresentable {
     let activityItems: [Any]
+    var onComplete: (() -> Void)? = nil
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+        let completion = onComplete
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            completion?()
+        }
+        return controller
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}

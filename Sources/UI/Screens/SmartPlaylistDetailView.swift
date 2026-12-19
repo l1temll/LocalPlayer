@@ -13,23 +13,13 @@ struct SmartPlaylistDetailView: View {
     @State private var indexByID: [String: Int] = [:]
     @State private var searchQuery: String = ""
     @State private var filteredTracks: [Track] = []
-
-    private var offlineCount: Int {
-        tracks.filter(\.isAvailableOffline).count
-    }
-
-    private var totalDurationText: String {
-        let totalSec = tracks.reduce(0.0) { $0 + $1.duration }
-        let mins = Int(totalSec) / 60
-        if mins >= 60 {
-            return "\(mins / 60) ч \(mins % 60) мин"
-        }
-        return "\(mins) мин"
-    }
+    @State private var offlineCount: Int = 0
+    @State private var queueableCount: Int = 0
+    @State private var totalDurationText: String = "0 мин"
 
     var body: some View {
         ZStack {
-            theme.backgroundColor.ignoresSafeArea()
+            AppAmbientBackdrop(intensity: 0.7)
 
             List {
                 VStack(spacing: 14) {
@@ -100,12 +90,12 @@ struct SmartPlaylistDetailView: View {
                         .disabled(tracks.isEmpty)
                     }
 
-                    if tracks.contains(where: { !$0.isAvailableOffline && $0.canStream }) {
+                    if queueableCount > 0 {
                         Button {
                             downloads.enqueue(tracks)
                             container.showToast("Поставлено в очередь загрузки")
                         } label: {
-                            Label("Скачать всё офлайн (\(tracks.count - offlineCount))", systemImage: "arrow.down.circle.fill")
+                            Label("Скачать всё офлайн (\(queueableCount))", systemImage: "arrow.down.circle.fill")
                                 .font(.caption.weight(.semibold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 10)
@@ -176,7 +166,7 @@ struct SmartPlaylistDetailView: View {
             refreshTracksAndFilter()
         }
         .onChange(of: container.favoriteTracks) { _, _ in
-            refreshTracksAndFilter()
+            if kind == .liked { refreshTracksAndFilter() }
         }
         .onChange(of: container.cachedTopMonthIDs) { _, _ in
             if kind == .topMonth { refreshTracksAndFilter() }
@@ -191,9 +181,22 @@ struct SmartPlaylistDetailView: View {
         tracks = resolved
         var map: [String: Int] = [:]
         map.reserveCapacity(resolved.count)
+        var offline = 0
+        var queueable = 0
+        var totalSec = 0.0
         for (i, t) in resolved.enumerated() {
             map[t.id] = i
+            if t.isAvailableOffline {
+                offline += 1
+            } else if t.canStream && (t.downloadState == .notDownloaded || t.downloadState == .failed) {
+                queueable += 1
+            }
+            totalSec += t.duration
         }
+        let mins = Int(totalSec) / 60
+        offlineCount = offline
+        queueableCount = queueable
+        totalDurationText = mins >= 60 ? "\(mins / 60) ч \(mins % 60) мин" : "\(mins) мин"
         indexByID = map
         applySearchFilter(query: searchQuery)
     }

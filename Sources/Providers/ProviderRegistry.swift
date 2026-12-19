@@ -27,7 +27,12 @@ final class ProviderRegistry: Sendable {
         [soundCloud, youtubeMusic]
     }
 
-    private let configLock = OSAllocatedUnfairLock(initialState: RemoteExtractorConfig())
+    private struct ConfigState: Sendable {
+        var config = RemoteExtractorConfig()
+        var version: Int = 0
+    }
+
+    private let configLock = OSAllocatedUnfairLock(initialState: ConfigState())
     private let qualityLock = OSAllocatedUnfairLock(initialState: AudioQualitySettings())
     private static let defaultsKey = "lp_remote_extractor_config"
     private static let qualityDefaultsKey = "lp_audio_quality_settings_v1"
@@ -52,7 +57,7 @@ final class ProviderRegistry: Sendable {
     private static let whitespaceCollapseRegex = try? NSRegularExpression(pattern: #"\s+"#, options: [])
 
     var remoteConfig: RemoteExtractorConfig {
-        configLock.withLock { $0 }
+        configLock.withLock { $0.config }
     }
 
     var audioQualitySettings: AudioQualitySettings {
@@ -90,17 +95,18 @@ final class ProviderRegistry: Sendable {
         let updated = configLock.withLock { state -> RemoteExtractorConfig in
             if let r = region {
                 let trimmed = r.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-                state.youtubeRegion = trimmed.isEmpty ? nil : trimmed
+                state.config.youtubeRegion = trimmed.isEmpty ? nil : trimmed
             }
             if let c = cookie {
                 let trimmed = c.trimmingCharacters(in: .whitespacesAndNewlines)
-                state.youtubeCookie = trimmed.isEmpty ? nil : trimmed
+                state.config.youtubeCookie = trimmed.isEmpty ? nil : trimmed
             }
             if let p = poToken {
                 let trimmed = p.trimmingCharacters(in: .whitespacesAndNewlines)
-                state.youtubePoToken = trimmed.isEmpty ? nil : trimmed
+                state.config.youtubePoToken = trimmed.isEmpty ? nil : trimmed
             }
-            return state
+            state.version += 1
+            return state.config
         }
         persistConfig(updated)
     }
@@ -109,17 +115,18 @@ final class ProviderRegistry: Sendable {
         let updated = configLock.withLock { state -> RemoteExtractorConfig in
             if let cid = clientID {
                 let t = cid.trimmingCharacters(in: .whitespacesAndNewlines)
-                state.spotifyClientID = t.isEmpty ? nil : t
+                state.config.spotifyClientID = t.isEmpty ? nil : t
             }
             if let sec = clientSecret {
                 let t = sec.trimmingCharacters(in: .whitespacesAndNewlines)
-                state.spotifyClientSecret = t.isEmpty ? nil : t
+                state.config.spotifyClientSecret = t.isEmpty ? nil : t
             }
             if let sp = spDc {
                 let t = sp.trimmingCharacters(in: .whitespacesAndNewlines)
-                state.spotifySpDc = t.isEmpty ? nil : t
+                state.config.spotifySpDc = t.isEmpty ? nil : t
             }
-            return state
+            state.version += 1
+            return state.config
         }
         persistConfig(updated)
     }
@@ -190,7 +197,8 @@ final class ProviderRegistry: Sendable {
         loaded.spotifySpDc = KeychainHelper.load(account: Self.spotifySpDcAccount)
 
         configLock.withLock { state in
-            state = loaded
+            state.config = loaded
+            state.version += 1
         }
 
         if needsMigrationScrub {
@@ -199,10 +207,15 @@ final class ProviderRegistry: Sendable {
     }
 
     func refreshRemoteConfig(from urlString: String) async throws -> RemoteExtractorConfig {
-        guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+        guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
             throw ProviderError.invalidURL
         }
-        let (data, response) = try await URLSession.shared.data(from: url)
+        let versionBeforeFetch = configLock.withLock { $0.version }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        let (data, response) = try await URLSession.shared.data(for: req)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw ProviderError.httpStatus(http.statusCode, "Не удалось загрузить конфиг")
         }
@@ -210,13 +223,39 @@ final class ProviderRegistry: Sendable {
 
         let merged = configLock.withLock { state -> RemoteExtractorConfig in
             var next = decoded
-            if next.youtubeRegion == nil { next.youtubeRegion = state.youtubeRegion }
-            if next.youtubeCookie == nil { next.youtubeCookie = state.youtubeCookie }
-            if next.youtubePoToken == nil { next.youtubePoToken = state.youtubePoToken }
-            if next.spotifyClientID == nil { next.spotifyClientID = state.spotifyClientID }
-            if next.spotifyClientSecret == nil { next.spotifyClientSecret = state.spotifyClientSecret }
-            if next.spotifySpDc == nil { next.spotifySpDc = state.spotifySpDc }
-            state = next
+            let localChanged = state.version != versionBeforeFetch
+            let current = state.config
+
+            if localChanged || next.youtubeRegion == nil || next.youtubeRegion?.isEmpty == true {
+                next.youtubeRegion = current.youtubeRegion
+            }
+            if localChanged || next.youtubeCookie == nil || next.youtubeCookie?.isEmpty == true {
+                if current.youtubeCookie?.isEmpty == false {
+                    next.youtubeCookie = current.youtubeCookie
+                }
+            }
+            if localChanged || next.youtubePoToken == nil || next.youtubePoToken?.isEmpty == true {
+                if current.youtubePoToken?.isEmpty == false {
+                    next.youtubePoToken = current.youtubePoToken
+                }
+            }
+            if localChanged || next.spotifyClientID == nil || next.spotifyClientID?.isEmpty == true {
+                if current.spotifyClientID?.isEmpty == false {
+                    next.spotifyClientID = current.spotifyClientID
+                }
+            }
+            if localChanged || next.spotifyClientSecret == nil || next.spotifyClientSecret?.isEmpty == true {
+                if current.spotifyClientSecret?.isEmpty == false {
+                    next.spotifyClientSecret = current.spotifyClientSecret
+                }
+            }
+            if localChanged || next.spotifySpDc == nil || next.spotifySpDc?.isEmpty == true {
+                if current.spotifySpDc?.isEmpty == false {
+                    next.spotifySpDc = current.spotifySpDc
+                }
+            }
+            state.config = next
+            state.version += 1
             return next
         }
 
@@ -243,18 +282,21 @@ final class ProviderRegistry: Sendable {
         }
 
         func norm(_ raw: String) -> String {
-            raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
                 .lowercased()
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         func tokens(_ raw: String) -> Set<String> {
-            Set(norm(raw).components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count >= 2 })
+            let parts = norm(raw).components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+            let filtered = parts.filter { $0.count >= 2 }
+            return Set(filtered.isEmpty ? parts : filtered)
         }
 
         var cleanTitle = clean(track.title)
         var cleanArtist = clean(track.artist)
-        if cleanArtist.lowercased() == "youtube" || cleanArtist.isEmpty {
+        let lowerArtist = cleanArtist.lowercased()
+        if lowerArtist == "youtube" || lowerArtist == "youtube music" || cleanArtist.isEmpty {
             for sep in [" — ", " – ", " - "] {
                 if let r = cleanTitle.range(of: sep) {
                     cleanArtist = String(cleanTitle[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -269,10 +311,16 @@ final class ProviderRegistry: Sendable {
             cleanTitle
         ].filter { !$0.isEmpty }
 
-        var candidates: [RemoteTrack] = []
+        var candidates: [SoundCloudSearchCandidate] = []
+        var seenIDs = Set<String>()
         for q in queries {
-            if let page = try? await soundCloud.searchPage(query: q, cursor: nil), !page.tracks.isEmpty {
-                candidates.append(contentsOf: page.tracks.prefix(15))
+            if Task.isCancelled { return nil }
+            if let found = try? await soundCloud.searchCandidates(query: q, limit: 15), !found.isEmpty {
+                for cand in found where cand.policy.uppercased() != "BLOCK" && !cand.isSnippedOrPreview && cand.hasCompatibleNonOpusFormat {
+                    if seenIDs.insert(cand.track.remoteID).inserted {
+                        candidates.append(cand)
+                    }
+                }
                 if candidates.count >= 12 { break }
             }
         }
@@ -280,15 +328,16 @@ final class ProviderRegistry: Sendable {
 
         let targetTitleToks = tokens(cleanTitle)
         let targetArtistToks = tokens(cleanArtist)
-        let rawTitleLower = track.title.lowercased()
-        let noiseWords = ["slowed", "reverb", "nightcore", "speed up", "sped up", "8d", "karaoke", "cover", "remix", "bass boosted"]
+        let rawTitleLower = norm(track.title)
+        let rawTitleToks = tokens(track.title)
+        let singleNoiseWords: Set<String> = ["slowed", "reverb", "nightcore", "8d", "karaoke", "cover", "remix"]
+        let phraseNoiseWords = ["speed up", "sped up", "spedup", "speedup", "bass boosted"]
 
-        var bestCandidate: RemoteTrack?
-        var bestScore = -10.0
+        var scoredCandidates: [(track: RemoteTrack, score: Double)] = []
 
         for cand in candidates {
-            let candTitleToks = tokens(clean(cand.title))
-            let candArtistToks = tokens(clean(cand.artist))
+            let candTitleToks = tokens(clean(cand.track.title))
+            let candArtistToks = tokens(clean(cand.track.artist))
             guard !targetTitleToks.isEmpty, !candTitleToks.isEmpty else { continue }
 
             let titleHits = targetTitleToks.intersection(candTitleToks).count
@@ -301,31 +350,47 @@ final class ProviderRegistry: Sendable {
                 score += 0.25 * (Double(artistHits) / Double(targetArtistToks.count))
             }
 
-            if track.duration > 15 && cand.duration > 15 {
-                let diff = abs(cand.duration - track.duration)
+            if track.duration > 15 && cand.track.duration > 15 {
+                let diff = abs(cand.track.duration - track.duration)
                 if diff <= 5 { score += 0.25 }
                 else if diff <= 12 { score += 0.10 }
                 else if diff > 35 { score -= 0.45 }
             }
 
-            let candLower = cand.title.lowercased()
-            for nw in noiseWords where candLower.contains(nw) && !rawTitleLower.contains(nw) {
-                score -= 0.50
+            let candLower = norm(cand.track.title)
+            let candToks = tokens(cand.track.title)
+            var isNoisy = false
+            for nw in singleNoiseWords where candToks.contains(nw) && !rawTitleToks.contains(nw) {
+                isNoisy = true
                 break
             }
+            if !isNoisy {
+                for pw in phraseNoiseWords where candLower.contains(pw) && !rawTitleLower.contains(pw) {
+                    isNoisy = true
+                    break
+                }
+            }
+            if isNoisy {
+                score -= 0.50
+            }
 
-            if score > bestScore {
-                bestScore = score
-                bestCandidate = cand
+            if score >= 0.38 {
+                scoredCandidates.append((cand.track, score))
             }
         }
 
-        guard bestScore >= 0.38, let match = bestCandidate else { return nil }
-        return try? await soundCloud.resolvePlaybackAsset(
-            trackID: match.remoteID,
-            remoteURL: match.remoteURL,
-            preferredQuality: preferredQuality
-        )
+        let topCandidates = scoredCandidates.sorted { $0.score > $1.score }.prefix(3)
+        for match in topCandidates {
+            if Task.isCancelled { return nil }
+            if let asset = try? await soundCloud.resolvePlaybackAsset(
+                trackID: match.track.remoteID,
+                remoteURL: match.track.remoteURL,
+                preferredQuality: preferredQuality
+            ) {
+                return asset
+            }
+        }
+        return nil
     }
 
     /// Resolves an alternative playable stream when a SoundCloud track uses DRM (`encrypted-hls`), Opus-only, or fails in AVPlayer:
@@ -367,12 +432,14 @@ final class ProviderRegistry: Sendable {
             return s.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         func norm(_ raw: String) -> String {
-            raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
                 .lowercased()
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
         func tokens(_ raw: String) -> Set<String> {
-            Set(norm(raw).components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count >= 2 })
+            let parts = norm(raw).components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+            let filtered = parts.filter { $0.count >= 2 }
+            return Set(filtered.isEmpty ? parts : filtered)
         }
 
         var cleanTitle = clean(track.title)
@@ -390,7 +457,7 @@ final class ProviderRegistry: Sendable {
                 }
             }
         }
-        guard !cleanTitle.isEmpty else { return nil }
+        guard !cleanTitle.isEmpty, !Task.isCancelled else { return nil }
 
         let query = cleanArtist.isEmpty ? cleanTitle : "\(cleanArtist) \(cleanTitle)"
         guard let page = try? await youtubeMusic.searchPage(query: query, cursor: nil), !page.tracks.isEmpty else {
@@ -400,17 +467,25 @@ final class ProviderRegistry: Sendable {
         let targetTitleToks = tokens(cleanTitle)
         let targetArtistToks = tokens(cleanArtist)
         let rawTitleLower = norm(track.title)
-        let junkWords = ["slowed", "reverb", "nightcore", "speed up", "sped up", "8d", "karaoke", "cover", "кавер", "remix", "bass boosted", "type beat"]
+        let rawTitleToks = tokens(track.title)
+        let singleJunkWords: Set<String> = ["slowed", "reverb", "nightcore", "8d", "karaoke", "cover", "кавер", "remix"]
+        let phraseJunkWords = ["speed up", "sped up", "spedup", "speedup", "bass boosted", "type beat"]
 
-        var bestCandidate: RemoteTrack?
-        var bestScore = 0.45
+        var scoredCandidates: [(track: RemoteTrack, score: Double)] = []
 
         for cand in page.tracks.prefix(12) {
             let candLower = norm(cand.title)
+            let candRawToks = tokens(cand.title)
             var isJunk = false
-            for jw in junkWords where candLower.contains(jw) && !rawTitleLower.contains(jw) {
+            for jw in singleJunkWords where candRawToks.contains(jw) && !rawTitleToks.contains(jw) {
                 isJunk = true
                 break
+            }
+            if !isJunk {
+                for pw in phraseJunkWords where candLower.contains(pw) && !rawTitleLower.contains(pw) {
+                    isJunk = true
+                    break
+                }
             }
             if isJunk { continue }
 
@@ -429,6 +504,13 @@ final class ProviderRegistry: Sendable {
             if !targetArtistToks.isEmpty {
                 let pool = candArtistToks.union(candTitleToks)
                 let artistHit = Double(targetArtistToks.intersection(pool).count) / Double(targetArtistToks.count)
+                let isExactMultiWordTitleAndDur = targetTitleToks.count >= 3
+                    && titleRecall >= 0.99
+                    && track.duration > 15 && cand.duration > 15
+                    && abs(cand.duration - track.duration) <= 4.0
+                if artistHit <= 0 && !isExactMultiWordTitleAndDur {
+                    continue
+                }
                 score += artistHit * 0.28
             }
 
@@ -438,17 +520,21 @@ final class ProviderRegistry: Sendable {
                 else if diff <= 15 { score += 0.10 }
             }
 
-            if score > bestScore {
-                bestScore = score
-                bestCandidate = cand
+            if score >= 0.55 {
+                scoredCandidates.append((cand, score))
             }
         }
 
-        guard let match = bestCandidate else { return nil }
-        return try? await youtubeMusic.resolvePlaybackAsset(
-            trackID: match.remoteID,
-            remoteURL: match.remoteURL,
-            preferredQuality: preferredQuality
-        )
+        for match in scoredCandidates.sorted(by: { $0.score > $1.score }).prefix(3) {
+            if Task.isCancelled { return nil }
+            if let asset = try? await youtubeMusic.resolvePlaybackAsset(
+                trackID: match.track.remoteID,
+                remoteURL: match.track.remoteURL,
+                preferredQuality: preferredQuality
+            ) {
+                return asset
+            }
+        }
+        return nil
     }
 }

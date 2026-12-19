@@ -568,10 +568,87 @@ struct LibraryBackupPayload: Codable, Sendable {
     let playlists: [PlaylistBackup]
     let feedback: [String: Int]
     let feedbackBySourcePair: [String: Int]?
+    let listeningEvents: [ListeningEventBackup]?
+    let followedArtists: [FollowedArtistBackup]?
+    let artistProfiles: [ArtistProfileBackup]?
+    let missingTracks: [MissingTrackBackup]?
+
+    init(
+        exportedAt: TimeInterval,
+        tracks: [Track],
+        playlists: [PlaylistBackup],
+        feedback: [String: Int],
+        feedbackBySourcePair: [String: Int]?,
+        listeningEvents: [ListeningEventBackup]? = nil,
+        followedArtists: [FollowedArtistBackup]? = nil,
+        artistProfiles: [ArtistProfileBackup]? = nil,
+        missingTracks: [MissingTrackBackup]? = nil
+    ) {
+        self.exportedAt = exportedAt
+        self.tracks = tracks
+        self.playlists = playlists
+        self.feedback = feedback
+        self.feedbackBySourcePair = feedbackBySourcePair
+        self.listeningEvents = listeningEvents
+        self.followedArtists = followedArtists
+        self.artistProfiles = artistProfiles
+        self.missingTracks = missingTracks
+    }
 
     struct PlaylistBackup: Codable, Sendable {
         let title: String
         let sourceURL: String?
         let trackSourcePairs: [String]
+        let createdAt: TimeInterval?
+        let artworkPath: String?
+
+        init(
+            title: String,
+            sourceURL: String?,
+            trackSourcePairs: [String],
+            createdAt: TimeInterval? = nil,
+            artworkPath: String? = nil
+        ) {
+            self.title = title
+            self.sourceURL = sourceURL
+            self.trackSourcePairs = trackSourcePairs
+            self.createdAt = createdAt
+            self.artworkPath = artworkPath
+        }
+    }
+
+    struct ListeningEventBackup: Codable, Sendable {
+        let trackSourcePair: String
+        let startedAt: TimeInterval
+        let listenedDuration: Double
+        let completionRatio: Double
+        let wasSkipped: Bool
+    }
+
+    struct FollowedArtistBackup: Codable, Sendable {
+        let artistKey: String
+        let displayName: String
+        let followedAt: TimeInterval
+    }
+
+    struct ArtistProfileBackup: Codable, Sendable {
+        let artistKey: String
+        let displayName: String
+        let avatarURL: String?
+        let scUserID: String?
+        let isVerified: Bool
+        let updatedAt: TimeInterval
+    }
+
+    struct MissingTrackBackup: Codable, Sendable {
+        let playlistTitle: String
+        let playlistSourceURL: String?
+        let originalTitle: String
+        let originalArtist: String
+        let durationMs: Int
+        let sourcePlatform: String
+        let reason: String
+        let position: Int
+        let createdAt: TimeInterval
     }
 }

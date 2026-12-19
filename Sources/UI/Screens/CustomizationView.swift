@@ -6,10 +6,10 @@ struct CustomizationView: View {
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var theme: ThemeManager
 
-    @State private var showImportAlert = false
+    @State private var showImportSheet = false
     @State private var importJSONText = ""
 
-    private let accentSwatches: [(name: String, hex: String)] = [
+    private static let accentSwatches: [(name: String, hex: String)] = [
         ("Apple Crimson", "#FA243C"),
         ("Apple Rose", "#FF375F"),
         ("Electric Violet", "#9B5CFF"),
@@ -22,7 +22,7 @@ struct CustomizationView: View {
         ("Hot Magenta", "#FF2D95")
     ]
 
-    private let backgroundSwatches: [(name: String, hex: String)] = [
+    private static let backgroundSwatches: [(name: String, hex: String)] = [
         ("OLED Чёрный", "#000000"),
         ("Графит", "#111114"),
         ("Ночной Синий", "#090D16"),
@@ -72,38 +72,49 @@ struct CustomizationView: View {
                                 .foregroundStyle(.secondary)
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 10) {
-                                    ForEach(accentSwatches, id: \.hex) { item in
+                                    ForEach(Self.accentSwatches, id: \.hex) { item in
                                         let selected = theme.config.accentHex.uppercased() == item.hex.uppercased()
+                                        let isLightSwatch = item.hex.uppercased() == "#FFFFFF"
                                         Button {
                                             theme.triggerHaptic(.light)
                                             theme.config.accentHex = item.hex
                                         } label: {
                                             Circle()
                                                 .fill(Color(hex: item.hex))
-                                                .frame(width: 30, height: 30)
+                                                .frame(width: 28, height: 28)
                                                 .overlay(
                                                     Circle()
-                                                        .stroke(Color.white, lineWidth: selected ? 2.5 : 0)
+                                                        .stroke(isLightSwatch ? Color.black.opacity(0.28) : Color.clear, lineWidth: 1)
+                                                )
+                                                .padding(3)
+                                                .overlay(
+                                                    Circle()
+                                                        .stroke(
+                                                            selected
+                                                                ? (isLightSwatch ? (theme.isLightBackground ? Color.black : Color.white) : theme.primaryTextColor)
+                                                                : Color.clear,
+                                                            lineWidth: 2
+                                                        )
                                                 )
                                         }
                                         .buttonStyle(.plain)
+                                        .accessibilityLabel(item.name)
                                     }
                                 }
                                 .padding(.vertical, 2)
                             }
                         }
 
-                        ColorPicker("Свой акцентный цвет", selection: Binding(
-                            get: { theme.accentColor },
-                            set: { theme.config.accentHex = $0.toHexString() }
-                        ), supportsOpacity: false)
+                        DeferredThemeColorPicker(title: "Свой акцентный цвет", committedHex: theme.config.accentHex) { hex in
+                            theme.config.accentHex = hex
+                        }
 
                         VStack(alignment: .leading, spacing: 8) {
                             Text("Фон приложения")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             HStack(spacing: 8) {
-                                ForEach(backgroundSwatches, id: \.hex) { bg in
+                                ForEach(Self.backgroundSwatches, id: \.hex) { bg in
                                     Button {
                                         theme.config.backgroundHex = bg.hex
                                     } label: {
@@ -114,26 +125,26 @@ struct CustomizationView: View {
                                             .background(Color(hex: bg.hex), in: Capsule())
                                             .overlay(
                                                 Capsule().stroke(
-                                                    theme.config.backgroundHex.uppercased() == bg.hex.uppercased() ? theme.accentColor : Color.white.opacity(0.2),
+                                                    theme.config.backgroundHex.uppercased() == bg.hex.uppercased()
+                                                        ? theme.accentColor
+                                                        : (theme.isLightBackground ? Color.black.opacity(0.18) : Color.white.opacity(0.2)),
                                                     lineWidth: 1.2
                                                 )
                                             )
-                                            .foregroundStyle(.white)
+                                            .foregroundStyle(Color.white)
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
                         }
 
-                        ColorPicker("Свой цвет фона", selection: Binding(
-                            get: { theme.backgroundColor },
-                            set: { theme.config.backgroundHex = $0.toHexString() }
-                        ), supportsOpacity: false)
+                        DeferredThemeColorPicker(title: "Свой цвет фона", committedHex: theme.config.backgroundHex) { hex in
+                            theme.config.backgroundHex = hex
+                        }
 
-                        ColorPicker("Цвет карточек и кнопок", selection: Binding(
-                            get: { theme.elevatedColor },
-                            set: { theme.config.elevatedHex = $0.toHexString() }
-                        ), supportsOpacity: false)
+                        DeferredThemeColorPicker(title: "Цвет карточек и кнопок", committedHex: theme.config.elevatedHex) { hex in
+                            theme.config.elevatedHex = hex
+                        }
                     }
 
                     // 3. Surfaces, Geometry, Font & Haptics
@@ -146,18 +157,18 @@ struct CustomizationView: View {
 
                         sliderRow(
                             title: "Скругление карточек",
-                            value: $theme.config.cardCornerRadius,
+                            value: theme.config.cardCornerRadius,
                             range: 4...28,
                             unit: "pt"
-                        )
+                        ) { theme.config.cardCornerRadius = $0 }
 
                         sliderRow(
                             title: "Яркость обводки",
-                            value: $theme.config.borderOpacity,
+                            value: theme.config.borderOpacity,
                             range: 0...0.35,
                             multiplier: 100,
                             unit: "%"
-                        )
+                        ) { theme.config.borderOpacity = $0 }
 
                         Picker("Шрифт интерфейса", selection: $theme.config.fontDesign) {
                             ForEach(AppFontDesign.allCases) { font in
@@ -169,11 +180,11 @@ struct CustomizationView: View {
 
                         sliderRow(
                             title: "Скорость пружинных анимаций",
-                            value: $theme.config.springResponse,
+                            value: theme.config.springResponse,
                             range: 0.20...0.60,
                             multiplier: 100,
                             unit: "%"
-                        )
+                        ) { theme.config.springResponse = $0 }
                     }
 
                     // 4. Tab Bar Constructor
@@ -227,18 +238,11 @@ struct CustomizationView: View {
                     } header: {
                         Text("Конструктор нижней панели (Tab Bar)")
                     } footer: {
-                        Text("Меняйте порядок вкладок стрелками или скрывайте лишние. В «Настройки» всегда можно попасть через иконку профиля в шапке «Слушать».")
+                        Text("Меняйте порядок вкладок стрелками или скрывайте лишние. В «Настройки» всегда можно попасть через иконку шестерёнки в шапке «Слушать».")
                     }
 
                     // 5. Home Screen ("Слушать") Constructor
                     Section("Конструктор экрана «Слушать»") {
-                        sliderRow(
-                            title: "Размер квадратных обложек",
-                            value: $theme.config.carouselCardSize,
-                            range: 115...180,
-                            unit: "pt"
-                        )
-
                         ForEach(Array(theme.config.homeSectionsOrder.enumerated()), id: \.element.id) { idx, sec in
                             HStack(spacing: 10) {
                                 Text(sec.rawValue)
@@ -294,6 +298,8 @@ struct CustomizationView: View {
                                         }
                                     } else if theme.config.enabledLibraryCategories.count > 1 {
                                         theme.config.enabledLibraryCategories.removeAll { $0 == cat }
+                                    } else {
+                                        container.showToast("Должна оставаться хотя бы одна категория медиатеки")
                                     }
                                 }
                             )) {
@@ -312,10 +318,10 @@ struct CustomizationView: View {
 
                         sliderRow(
                             title: "Скругление обложек в списке",
-                            value: $theme.config.trackArtworkRadius,
+                            value: theme.config.trackArtworkRadius,
                             range: 0...25,
                             unit: "pt"
-                        )
+                        ) { theme.config.trackArtworkRadius = $0 }
 
                         Toggle("Показывать обложки", isOn: $theme.config.showRowArtwork)
                         Toggle("Бейдж источника (SC / YT)", isOn: $theme.config.showRowSourceBadge)
@@ -349,42 +355,40 @@ struct CustomizationView: View {
                             }
 
                             if theme.config.nowPlayingGlowMode == .themeAccent {
-                                ColorPicker("Цвет свечения и акцента", selection: Binding(
-                                    get: { theme.accentColor },
-                                    set: { theme.config.accentHex = $0.toHexString() }
-                                ), supportsOpacity: false)
+                                DeferredThemeColorPicker(title: "Цвет свечения и акцента", committedHex: theme.config.accentHex) { hex in
+                                    theme.config.accentHex = hex
+                                }
                             } else if theme.config.nowPlayingGlowMode == .customColor {
-                                ColorPicker("Свой цвет свечения", selection: Binding(
-                                    get: { Color(hex: theme.config.nowPlayingCustomGlowHex) },
-                                    set: { theme.config.nowPlayingCustomGlowHex = $0.toHexString() }
-                                ), supportsOpacity: false)
+                                DeferredThemeColorPicker(title: "Свой цвет свечения", committedHex: theme.config.nowPlayingCustomGlowHex) { hex in
+                                    theme.config.nowPlayingCustomGlowHex = hex
+                                }
                             }
 
                             sliderRow(
                                 title: "Яркость свечения",
-                                value: $theme.config.nowPlayingGlowIntensity,
+                                value: theme.config.nowPlayingGlowIntensity,
                                 range: 0.2...1.8,
                                 multiplier: 100,
                                 unit: "%"
-                            )
+                            ) { theme.config.nowPlayingGlowIntensity = $0 }
 
                             sliderRow(
                                 title: "Размах ореола",
-                                value: $theme.config.nowPlayingGlowSpread,
+                                value: theme.config.nowPlayingGlowSpread,
                                 range: 0.5...1.6,
                                 multiplier: 100,
                                 unit: "%"
-                            )
+                            ) { theme.config.nowPlayingGlowSpread = $0 }
                         }
 
                         if (theme.config.nowPlayingShowGlow && theme.config.nowPlayingPulseToBeat) || theme.config.nowPlayingCoverBorderEqualizer {
                             sliderRow(
                                 title: "Чувствительность пульсации",
-                                value: $theme.config.nowPlayingPulseSensitivity,
+                                value: theme.config.nowPlayingPulseSensitivity,
                                 range: 0.3...2.0,
                                 multiplier: 100,
                                 unit: "%"
-                            )
+                            ) { theme.config.nowPlayingPulseSensitivity = $0 }
                         }
 
                         Toggle("Эквалайзер в обводке обложки", isOn: $theme.config.nowPlayingCoverBorderEqualizer)
@@ -403,14 +407,14 @@ struct CustomizationView: View {
 
                         sliderRow(
                             title: "Скругление большой обложки",
-                            value: $theme.config.nowPlayingArtworkRadius,
-                            range: 0...36,
+                            value: min(max(theme.config.nowPlayingArtworkRadius, 14), 26),
+                            range: 14...26,
                             unit: "pt"
-                        )
+                        ) { theme.config.nowPlayingArtworkRadius = $0 }
 
                         Toggle("Сжимать обложку на паузе (Apple Music)", isOn: $theme.config.animateArtworkScaleOnPause)
                         Toggle("Ползунок громкости", isOn: $theme.config.showVolumeSlider)
-                        Toggle("Кнопки «Избранное» и «Меньше такого»", isOn: $theme.config.showFeedbackButtons)
+                        Toggle("Кнопки «Нравится / Не нравится»", isOn: $theme.config.showFeedbackButtons)
                         Toggle("Кнопка AirPlay", isOn: $theme.config.showAirPlayButton)
                         Toggle("Бейдж качества (Офлайн / M4A / HLS)", isOn: $theme.config.showQualityBadge)
                     }
@@ -426,7 +430,7 @@ struct CustomizationView: View {
 
                         Button {
                             importJSONText = ""
-                            showImportAlert = true
+                            showImportSheet = true
                         } label: {
                             Label("Вставить конфиг темы (JSON)", systemImage: "square.and.arrow.down")
                         }
@@ -449,16 +453,23 @@ struct CustomizationView: View {
                         .fontWeight(.semibold)
                 }
             }
-            .alert("Импорт темы из JSON", isPresented: $showImportAlert) {
-                TextField("Вставьте JSON...", text: $importJSONText)
-                Button("Применить") {
-                    if theme.importJSON(importJSONText) {
-                        container.showToast("Тема успешно применена")
-                    } else {
-                        container.showToast("Некорректный JSON темы")
+            .sheet(isPresented: $showImportSheet) {
+                ThemeJSONImportSheet(
+                    text: $importJSONText,
+                    accentColor: theme.accentColor,
+                    backgroundColor: theme.backgroundColor,
+                    primaryTextColor: theme.primaryTextColor,
+                    secondaryTextColor: theme.secondaryTextColor,
+                    onApply: { raw in
+                        if theme.importJSON(raw) {
+                            container.showToast("Тема успешно применена")
+                            return true
+                        } else {
+                            container.showToast("Некорректный JSON темы")
+                            return false
+                        }
                     }
-                }
-                Button("Отмена", role: .cancel) {}
+                )
             }
         }
     }
@@ -508,28 +519,36 @@ struct CustomizationView: View {
                     .font(.caption.weight(.bold))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
-                    .background(Color.white.opacity(0.08))
+                    .background(theme.isLightBackground ? Color.black.opacity(0.08) : Color.white.opacity(0.08))
                     .foregroundStyle(theme.accentColor)
                     .clipShape(RoundedRectangle(cornerRadius: 10))
             }
         }
         .padding(14)
-        .adaptiveCard()
+        .lplayCalmSurface(
+            cornerRadius: CGFloat(theme.config.cardCornerRadius),
+            fill: theme.isLightBackground ? theme.elevatedColor : LplayPalette.calmSurface,
+            borderOpacity: theme.config.borderOpacity
+        )
     }
 
-    private func sliderRow(title: String, value: Binding<Double>, range: ClosedRange<Double>, multiplier: Double = 1, unit: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(title)
-                    .font(.subheadline)
-                Spacer()
-                Text("\(Int(round(value.wrappedValue * multiplier)))\(unit)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-            Slider(value: value, in: range)
-                .tint(theme.accentColor)
-        }
+    private func sliderRow(
+        title: String,
+        value: Double,
+        range: ClosedRange<Double>,
+        multiplier: Double = 1,
+        unit: String,
+        onCommit: @escaping (Double) -> Void
+    ) -> some View {
+        DeferredThemeSliderRow(
+            title: title,
+            value: value,
+            range: range,
+            multiplier: multiplier,
+            unit: unit,
+            accentColor: theme.accentColor,
+            onCommit: onCommit
+        )
     }
 
     private func moveTab(from index: Int, delta: Int) {
@@ -547,8 +566,18 @@ struct CustomizationView: View {
             if !theme.config.enabledTabs.contains(tab) {
                 theme.config.enabledTabs.append(tab)
             }
-        } else if theme.config.enabledTabs.count > 1 {
-            theme.config.enabledTabs.removeAll { $0 == tab }
+        } else {
+            guard theme.config.enabledTabs.count > 1 else {
+                container.showToast("Должна оставаться хотя бы одна вкладка")
+                return
+            }
+            var next = theme.config.enabledTabs
+            next.removeAll { $0 == tab }
+            if !next.contains(.listen) && !next.contains(.settings) {
+                container.showToast("Оставьте «Слушать» или «Настройки» для доступа к настройкам")
+                return
+            }
+            theme.config.enabledTabs = next
         }
     }
 
@@ -559,6 +588,176 @@ struct CustomizationView: View {
         theme.triggerHaptic(.light)
         withAnimation(theme.springAnimation) {
             theme.config.homeSectionsOrder.swapAt(index, target)
+        }
+    }
+}
+
+private struct DeferredThemeSliderRow: View {
+    let title: String
+    let range: ClosedRange<Double>
+    let multiplier: Double
+    let unit: String
+    let accentColor: Color
+    let committedValue: Double
+    let onCommit: (Double) -> Void
+
+    @State private var draftValue: Double
+
+    init(
+        title: String,
+        value: Double,
+        range: ClosedRange<Double>,
+        multiplier: Double = 1,
+        unit: String,
+        accentColor: Color,
+        onCommit: @escaping (Double) -> Void
+    ) {
+        self.title = title
+        self.range = range
+        self.multiplier = multiplier
+        self.unit = unit
+        self.accentColor = accentColor
+        self.committedValue = value
+        self.onCommit = onCommit
+        self._draftValue = State(initialValue: value)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                    .font(.subheadline)
+                Spacer()
+                Text("\(Int(round(draftValue * multiplier)))\(unit)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: $draftValue, in: range) { editing in
+                if !editing {
+                    onCommit(draftValue)
+                }
+            }
+            .tint(accentColor)
+        }
+        .onChange(of: committedValue) { _, newValue in
+            draftValue = newValue
+        }
+    }
+}
+
+private struct DeferredThemeColorPicker: View {
+    let title: String
+    let committedHex: String
+    let onCommit: (String) -> Void
+
+    @State private var draftColor: Color
+    @State private var commitTask: Task<Void, Never>?
+    @State private var pendingHex: String?
+
+    init(title: String, committedHex: String, onCommit: @escaping (String) -> Void) {
+        self.title = title
+        self.committedHex = committedHex
+        self.onCommit = onCommit
+        self._draftColor = State(initialValue: Color(hex: committedHex))
+    }
+
+    var body: some View {
+        ColorPicker(title, selection: $draftColor, supportsOpacity: false)
+            .onChange(of: draftColor) { _, newColor in
+                let hex = newColor.toHexString()
+                guard hex.uppercased() != committedHex.uppercased() else {
+                    pendingHex = nil
+                    commitTask?.cancel()
+                    return
+                }
+                pendingHex = hex
+                commitTask?.cancel()
+                commitTask = Task {
+                    try? await Task.sleep(nanoseconds: 180_000_000)
+                    guard !Task.isCancelled else { return }
+                    pendingHex = nil
+                    onCommit(hex)
+                }
+            }
+            .onChange(of: committedHex) { _, newHex in
+                if draftColor.toHexString().uppercased() != newHex.uppercased() {
+                    draftColor = Color(hex: newHex)
+                    pendingHex = nil
+                }
+            }
+            .onDisappear {
+                commitTask?.cancel()
+                if let hex = pendingHex, hex.uppercased() != committedHex.uppercased() {
+                    pendingHex = nil
+                    onCommit(hex)
+                }
+            }
+    }
+}
+
+private struct ThemeJSONImportSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var text: String
+    let accentColor: Color
+    let backgroundColor: Color
+    let primaryTextColor: Color
+    let secondaryTextColor: Color
+    let onApply: (String) -> Bool
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                backgroundColor.ignoresSafeArea()
+
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("Вставьте JSON конфигурации темы")
+                            .font(.subheadline)
+                            .foregroundStyle(secondaryTextColor)
+                        Spacer()
+                        Button {
+                            if let pasted = UIPasteboard.general.string {
+                                text = pasted
+                            }
+                        } label: {
+                            Label("Вставить из буфера", systemImage: "doc.on.clipboard")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(accentColor)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    TextEditor(text: $text)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(primaryTextColor)
+                        .scrollContentBackground(.hidden)
+                        .padding(10)
+                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75)
+                        )
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                }
+                .padding(16)
+            }
+            .navigationTitle("Импорт темы из JSON")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Отмена") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Применить") {
+                        if onApply(text) {
+                            dismiss()
+                        }
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
         }
     }
 }

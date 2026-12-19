@@ -2,7 +2,6 @@ import SwiftUI
 
 struct MissingPlaylistTracksView: View {
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.bottomScrollClearance) private var bottomScrollClearance
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var theme: ThemeManager
@@ -13,6 +12,12 @@ struct MissingPlaylistTracksView: View {
     @State private var missingItems: [PlaylistMissingTrack] = []
     @State private var failedPlaylistTracks: [Track] = []
     @State private var activeSearchMode: ManualPlaylistTrackSearchSheet.Mode?
+    @State private var loadTask: Task<Void, Never>?
+    @State private var loadToken = UUID()
+
+    private var livePlaylist: Playlist {
+        container.playlists.first(where: { $0.id == playlist.id }) ?? playlist
+    }
 
     var body: some View {
         NavigationStack {
@@ -77,7 +82,13 @@ struct MissingPlaylistTracksView: View {
             .onAppear {
                 loadData()
             }
+            .onDisappear {
+                loadTask?.cancel()
+            }
             .onChange(of: container.tracks) { _, _ in
+                loadData()
+            }
+            .onChange(of: container.playlists) { _, _ in
                 loadData()
             }
         }
@@ -114,7 +125,7 @@ struct MissingPlaylistTracksView: View {
             Spacer(minLength: 8)
 
             Button {
-                activeSearchMode = .addMissing(playlist: playlist, missing: item)
+                activeSearchMode = .addMissing(playlist: livePlaylist, missing: item)
             } label: {
                 Text("Найти")
                     .font(.caption.weight(.bold))
@@ -127,7 +138,7 @@ struct MissingPlaylistTracksView: View {
 
             Menu {
                 Button {
-                    activeSearchMode = .addMissing(playlist: playlist, missing: item)
+                    activeSearchMode = .addMissing(playlist: livePlaylist, missing: item)
                 } label: {
                     Label("Найти вручную", systemImage: "magnifyingglass")
                 }
@@ -150,11 +161,11 @@ struct MissingPlaylistTracksView: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
-            activeSearchMode = .addMissing(playlist: playlist, missing: item)
+            activeSearchMode = .addMissing(playlist: livePlaylist, missing: item)
         }
         .contextMenu {
             Button {
-                activeSearchMode = .addMissing(playlist: playlist, missing: item)
+                activeSearchMode = .addMissing(playlist: livePlaylist, missing: item)
             } label: {
                 Label("Найти вручную", systemImage: "magnifyingglass")
             }
@@ -206,7 +217,7 @@ struct MissingPlaylistTracksView: View {
 
             Menu {
                 Button {
-                    activeSearchMode = .replaceTrack(playlists: [playlist], oldTrack: track)
+                    activeSearchMode = .replaceTrack(playlists: [livePlaylist], oldTrack: track)
                 } label: {
                     Label("Найти вручную и заменить", systemImage: "magnifyingglass")
                 }
@@ -218,8 +229,10 @@ struct MissingPlaylistTracksView: View {
                 }
 
                 Button(role: .destructive) {
-                    container.removeTrack(track, fromPlaylist: playlist)
-                    loadData()
+                    container.removeTrack(track, fromPlaylist: livePlaylist)
+                    withAnimation(theme.springAnimation) {
+                        failedPlaylistTracks.removeAll { $0.id == track.id }
+                    }
                     onChanged?()
                 } label: {
                     Label("Убрать из списка", systemImage: "minus.circle")
@@ -234,12 +247,19 @@ struct MissingPlaylistTracksView: View {
     }
 
     private func loadData() {
-        let pid = playlist.id
-        Task.detached(priority: .utility) {
+        loadTask?.cancel()
+        let token = UUID()
+        loadToken = token
+        let pid = livePlaylist.id
+        loadTask = Task.detached(priority: .utility) {
+            guard !Task.isCancelled else { return }
             let missing = DatabaseManager.shared.fetchMissingTracks(inPlaylist: pid)
+            guard !Task.isCancelled else { return }
             let plTracks = DatabaseManager.shared.fetchTracks(inPlaylist: pid)
             let failed = plTracks.filter { $0.downloadState == .failed }
+            guard !Task.isCancelled else { return }
             await MainActor.run {
+                guard !Task.isCancelled, loadToken == token else { return }
                 missingItems = missing
                 failedPlaylistTracks = failed
             }

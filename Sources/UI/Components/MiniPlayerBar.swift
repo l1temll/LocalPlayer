@@ -8,7 +8,7 @@ struct MiniPlayerBar: View {
 
     var isSystemAccessory: Bool = false
 
-    @State private var dragOffsetX: CGFloat = 0
+    @GestureState private var dragOffsetX: CGFloat = 0
 
     private var cfg: ThemeConfig { theme.config }
 
@@ -19,6 +19,7 @@ struct MiniPlayerBar: View {
             let corner: CGFloat = isFullWidth ? 0 : (isCompact ? 26 : 18)
             let artSize: CGFloat = isSystemAccessory ? 38 : (isCompact ? 36 : 42)
             let artRadius: CGFloat = isSystemAccessory ? 9 : (isCompact ? 18 : 9)
+            let isEqAnimating = player.isPlaying && !container.isShowingNowPlaying && scenePhase == .active
 
             let coreContent = VStack(spacing: 0) {
                 HStack(spacing: isSystemAccessory ? 11 : 12) {
@@ -30,6 +31,7 @@ struct MiniPlayerBar: View {
                             .font(.system(size: isSystemAccessory ? 14 : (isCompact ? 13 : 14), weight: .semibold))
                             .foregroundStyle(isSystemAccessory ? Color.white : theme.primaryTextColor)
                             .lineLimit(1)
+                            .id(track.id)
 
                         HStack(spacing: 5) {
                             if track.isAvailableOffline {
@@ -41,14 +43,14 @@ struct MiniPlayerBar: View {
                                 .font(.system(size: 12))
                                 .foregroundStyle(isSystemAccessory ? Color.white.opacity(0.62) : theme.secondaryTextColor)
                                 .lineLimit(1)
+                                .id(track.id)
 
                             MiniEqualizerBarsView(
-                                isAnimating: player.isPlaying && !container.isShowingNowPlaying && scenePhase == .active,
+                                isAnimating: isEqAnimating,
                                 color: theme.accentColor
                             )
                         }
                     }
-                    .id(track.id)
 
                     Spacer(minLength: 4)
 
@@ -58,7 +60,7 @@ struct MiniPlayerBar: View {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: isSystemAccessory ? 17 : (isCompact ? 16 : 19), weight: .semibold))
                             .foregroundStyle(isSystemAccessory ? Color.white : theme.primaryTextColor)
-                            .frame(width: 34, height: 34)
+                            .frame(minWidth: 42, minHeight: 42)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.pressScale)
@@ -70,15 +72,16 @@ struct MiniPlayerBar: View {
                             Image(systemName: "forward.fill")
                                 .font(.system(size: isSystemAccessory ? 16 : (isCompact ? 15 : 17), weight: .semibold))
                                 .foregroundStyle((isSystemAccessory ? Color.white : theme.primaryTextColor).opacity(0.9))
-                                .frame(width: 32, height: 34)
+                                .frame(minWidth: 42, minHeight: 42)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.pressScale)
                     }
                 }
                 .offset(x: dragOffsetX)
+                .animation(dragOffsetX == 0 ? theme.springAnimation : nil, value: dragOffsetX)
                 .padding(.horizontal, isSystemAccessory ? 14 : (isFullWidth ? 16 : 12))
-                .padding(.vertical, isSystemAccessory ? 7 : (isCompact ? 6 : 8))
+                .padding(.vertical, isSystemAccessory ? 5 : (isCompact ? 4 : 6))
 
                 if cfg.miniPlayerShowProgress && !isSystemAccessory {
                     MiniPlayerProgressBar()
@@ -91,12 +94,18 @@ struct MiniPlayerBar: View {
             }
             .gesture(
                 DragGesture(minimumDistance: 14)
+                    .updating($dragOffsetX) { value, state, _ in
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        if abs(dx) > abs(dy) * 1.2 {
+                            state = min(max(dx * 0.65, -80), 80)
+                        }
+                    }
                     .onChanged { value in
                         let dx = value.translation.width
                         let dy = value.translation.height
                         if abs(dx) > abs(dy) * 1.2 {
                             container.suppressTabSwipeBriefly()
-                            dragOffsetX = min(max(dx * 0.65, -80), 80)
                         }
                     }
                     .onEnded { value in
@@ -106,23 +115,19 @@ struct MiniPlayerBar: View {
                         let isSwipeUp = dy < -26 && abs(dy) > abs(dx) * 1.2
 
                         if isSwipeUp {
-                            withAnimation(theme.springAnimation) { dragOffsetX = 0 }
                             theme.triggerHaptic(.light)
                             container.isShowingNowPlaying = true
                         } else if isHorizontal && dx < -55 {
-                            withAnimation(theme.springAnimation) { dragOffsetX = 0 }
                             player.nextTrack(userInitiated: true)
                         } else if isHorizontal && dx > 55 {
-                            withAnimation(theme.springAnimation) { dragOffsetX = 0 }
                             player.previousTrack()
-                        } else {
-                            withAnimation(theme.springAnimation) { dragOffsetX = 0 }
                         }
                     }
             )
 
             if isSystemAccessory {
                 coreContent
+                    .clipped()
             } else {
                 coreContent
                     .lplayGlassSurface(cornerRadius: corner, useNativeIOS26Glass: false)
@@ -156,17 +161,32 @@ private struct MiniGPUBar: View {
     let duration: Double
     let isAnimating: Bool
 
+    @State private var pulse = false
+
     var body: some View {
         Capsule()
             .fill(color.opacity(isAnimating ? 0.92 : 0.42))
             .frame(width: 2.2, height: 10)
-            .scaleEffect(y: isAnimating ? high : low, anchor: .bottom)
-            .animation(
-                isAnimating
-                    ? .easeInOut(duration: duration).repeatForever(autoreverses: true)
-                    : .easeOut(duration: 0.22),
-                value: isAnimating
-            )
+            .scaleEffect(y: (isAnimating && pulse) ? high : low, anchor: .bottom)
+            .onAppear {
+                syncPulse(isAnimating)
+            }
+            .onChange(of: isAnimating) { _, active in
+                syncPulse(active)
+            }
+    }
+
+    private func syncPulse(_ active: Bool) {
+        if active {
+            pulse = false
+            withAnimation(.easeInOut(duration: duration).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.22)) {
+                pulse = false
+            }
+        }
     }
 }
 

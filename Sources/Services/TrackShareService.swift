@@ -9,13 +9,51 @@ enum TrackShareResult: Sendable {
 final class TrackShareService: Sendable {
     static let shared = TrackShareService()
 
+    private static let shareRootFolderName = "lplay_share"
+
+    private final class ExportSessionBox: @unchecked Sendable {
+        let session: AVAssetExportSession
+        init(_ session: AVAssetExportSession) {
+            self.session = session
+        }
+    }
+
     private init() {}
+
+    static func cleanupExpiredFiles(maxAge: TimeInterval = 600) {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(shareRootFolderName, isDirectory: true)
+        guard fm.fileExists(atPath: dir.path),
+              let entries = try? fm.contentsOfDirectory(
+                  at: dir,
+                  includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+                  options: [.skipsHiddenFiles]
+              ) else { return }
+
+        let cutoff = Date().addingTimeInterval(-maxAge)
+        for item in entries {
+            let vals = try? item.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+            let modified = vals?.contentModificationDate ?? vals?.creationDate ?? .distantPast
+            if modified < cutoff {
+                try? fm.removeItem(at: item)
+            }
+        }
+    }
+
+    static func removeShareDirectory(for url: URL) {
+        let fm = FileManager.default
+        let rootURL = fm.temporaryDirectory.appendingPathComponent(shareRootFolderName, isDirectory: true).standardizedFileURL
+        let parentURL = url.deletingLastPathComponent().standardizedFileURL
+        if parentURL.path != rootURL.path && parentURL.path.hasPrefix(rootURL.path + "/") {
+            try? fm.removeItem(at: parentURL)
+        } else if url.standardizedFileURL.path.hasPrefix(rootURL.path + "/") {
+            try? fm.removeItem(at: url)
+        }
+    }
 
     func prepareShareItem(for track: Track) async -> TrackShareResult {
         await Task.detached(priority: .userInitiated) { [self] in
-            let shareDir = self.shareTempDirectory()
-            self.cleanupExpiredFiles(in: shareDir, maxAgeSeconds: 600)
-
+            Self.cleanupExpiredFiles(maxAge: 600)
             let baseName = self.sanitizedBaseFileName(for: track)
 
             // 1. Direct local audio file
@@ -24,15 +62,21 @@ final class TrackShareService: Sendable {
                 if FileManager.default.fileExists(atPath: sourceURL.path) {
                     let ext = sourceURL.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     let finalExt = ext.isEmpty ? "m4a" : ext
-                    let destURL = shareDir.appendingPathComponent("\(baseName).\(finalExt)")
+                    let uuidDir = self.makeShareSubdirectory()
+                    let destURL = uuidDir.appendingPathComponent("\(baseName).\(finalExt)")
                     do {
-                        if FileManager.default.fileExists(atPath: destURL.path) {
-                            try? FileManager.default.removeItem(at: destURL)
-                        }
+                        try Task.checkCancellation()
                         try FileManager.default.copyItem(at: sourceURL, to: destURL)
+                        let now = Date()
+                        try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: destURL.path)
+                        try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: uuidDir.path)
+                        if Task.isCancelled {
+                            try? FileManager.default.removeItem(at: uuidDir)
+                            return .notDownloaded(fallbackURL: track.remoteURL.flatMap { URL(string: $0) })
+                        }
                         return .file(destURL)
                     } catch {
-                        // Fall through to fallback
+                        try? FileManager.default.removeItem(at: uuidDir)
                     }
                 }
             }
@@ -43,22 +87,48 @@ final class TrackShareService: Sendable {
                    bookmarkData: track.hlsBookmarkData,
                    fallbackRelativePath: track.hlsRelativePath
                ) {
-                let destURL = shareDir.appendingPathComponent("\(baseName).m4a")
-                if FileManager.default.fileExists(atPath: destURL.path) {
-                    try? FileManager.default.removeItem(at: destURL)
-                }
+                let uuidDir = self.makeShareSubdirectory()
+                let destURL = uuidDir.appendingPathComponent("\(baseName).m4a")
                 let asset = AVURLAsset(url: resolved.url)
                 if let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) {
-                    exporter.outputURL = destURL
-                    exporter.outputFileType = .m4a
-                    let status = await withCheckedContinuation { (continuation: CheckedContinuation<AVAssetExportSession.Status, Never>) in
-                        exporter.exportAsynchronously {
-                            continuation.resume(returning: exporter.status)
+                    let box = ExportSessionBox(exporter)
+                    let succeeded: Bool
+                    if #available(iOS 18.0, *) {
+                        succeeded = await withTaskCancellationHandler {
+                            do {
+                                try await box.session.export(to: destURL, as: .m4a)
+                                return !Task.isCancelled && FileManager.default.fileExists(atPath: destURL.path)
+                            } catch {
+                                return false
+                            }
+                        } onCancel: {
+                            box.session.cancelExport()
                         }
+                    } else {
+                        box.session.outputURL = destURL
+                        box.session.outputFileType = .m4a
+                        let status = await withTaskCancellationHandler {
+                            await withCheckedContinuation { (continuation: CheckedContinuation<AVAssetExportSession.Status, Never>) in
+                                box.session.exportAsynchronously {
+                                    continuation.resume(returning: box.session.status)
+                                }
+                            }
+                        } onCancel: {
+                            box.session.cancelExport()
+                        }
+                        succeeded = (status == .completed) && !Task.isCancelled && FileManager.default.fileExists(atPath: destURL.path)
                     }
-                    if status == .completed && FileManager.default.fileExists(atPath: destURL.path) {
+
+                    if succeeded {
+                        let now = Date()
+                        try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: destURL.path)
+                        try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: uuidDir.path)
                         return .file(destURL)
+                    } else {
+                        try? FileManager.default.removeItem(at: uuidDir)
                     }
+                } else {
+                    try? FileManager.default.removeItem(at: uuidDir)
                 }
             }
 
@@ -67,30 +137,12 @@ final class TrackShareService: Sendable {
         }.value
     }
 
-    private func shareTempDirectory() -> URL {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("lplay_share", isDirectory: true)
-        if !FileManager.default.fileExists(atPath: dir.path) {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
+    private func makeShareSubdirectory() -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent(Self.shareRootFolderName, isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
-    }
-
-    private func cleanupExpiredFiles(in directory: URL, maxAgeSeconds: TimeInterval) {
-        let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else { return }
-
-        let cutoff = Date().addingTimeInterval(-maxAgeSeconds)
-        for item in entries {
-            let vals = try? item.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
-            let modified = vals?.contentModificationDate ?? vals?.creationDate ?? .distantPast
-            if modified < cutoff {
-                try? fm.removeItem(at: item)
-            }
-        }
     }
 
     private func sanitizedBaseFileName(for track: Track) -> String {
@@ -106,7 +158,20 @@ final class TrackShareService: Sendable {
         } else {
             combined = "\(cleanArtist) - \(cleanTitle)"
         }
-        return String(combined.prefix(120))
+        let truncated = truncateToUTF8Bytes(String(combined.prefix(120)), maxBytes: 240)
+        return truncated.isEmpty ? "lplay_track" : truncated
+    }
+
+    private func truncateToUTF8Bytes(_ text: String, maxBytes: Int) -> String {
+        var total = 0
+        var endIndex = text.startIndex
+        for idx in text.indices {
+            let chBytes = String(text[idx]).utf8.count
+            if total + chBytes > maxBytes { break }
+            total += chBytes
+            endIndex = text.index(after: idx)
+        }
+        return String(text[..<endIndex]).trimmingCharacters(in: CharacterSet(charactersIn: ". "))
     }
 
     private func sanitizeFileComponent(_ raw: String) -> String {

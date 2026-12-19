@@ -30,6 +30,7 @@ final class YouTubePoTokenService: NSObject, WKNavigationDelegate, WKScriptMessa
     private var activeWebView: WKWebView?
     private var activeContinuation: CheckedContinuation<SessionTokens?, Never>?
     private var timeoutTask: Task<Void, Never>?
+    private var evalTimeoutTask: Task<Void, Never>?
     private var latestVisitorData: String?
     private var lastAttemptAt: Date?
 
@@ -47,11 +48,20 @@ final class YouTubePoTokenService: NSObject, WKNavigationDelegate, WKScriptMessa
 
     func invalidate() {
         cachedSession = nil
+        latestVisitorData = nil
+        lastAttemptAt = nil
+        activeTask?.cancel()
+        activeTask = nil
+        finishCapture(with: nil)
+        cleanupWebView()
     }
 
     func getOrMintSessionPoToken(videoID: String) async -> SessionTokens? {
         if let valid = currentCachedToken() {
             return valid
+        }
+        if UIApplication.shared.applicationState != .active {
+            return nil
         }
         if let running = activeTask {
             return await running.value
@@ -126,7 +136,7 @@ final class YouTubePoTokenService: NSObject, WKNavigationDelegate, WKScriptMessa
         """#
 
         let contentController = WKUserContentController()
-        let userScript = WKUserScript(source: hookScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        let userScript = WKUserScript(source: hookScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
         contentController.addUserScript(userScript)
         contentController.add(WeakPoScriptMessageProxy(self), name: "lpPoHook")
 
@@ -155,7 +165,10 @@ final class YouTubePoTokenService: NSObject, WKNavigationDelegate, WKScriptMessa
         let result: SessionTokens? = await withCheckedContinuation { cont in
             self.activeContinuation = cont
 
-            if let url = URL(string: "https://m.youtube.com/watch?v=\(videoID)") {
+            var comps = URLComponents(string: "https://m.youtube.com/watch")
+            comps?.queryItems = [URLQueryItem(name: "v", value: videoID)]
+            let trimmedID = videoID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedID.isEmpty, let url = comps?.url {
                 webView.load(URLRequest(url: url, timeoutInterval: 10))
             } else {
                 self.finishCapture(with: nil)
@@ -163,13 +176,26 @@ final class YouTubePoTokenService: NSObject, WKNavigationDelegate, WKScriptMessa
             }
 
             timeoutTask?.cancel()
+            evalTimeoutTask?.cancel()
             timeoutTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 8_500_000_000)
                 guard !Task.isCancelled,
                       let self = self,
                       self.activeContinuation != nil,
                       let wv = self.activeWebView else { return }
+                let hardStop = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled,
+                          let self = self,
+                          self.activeContinuation != nil else { return }
+                    self.finishCapture(with: nil)
+                }
+                self.evalTimeoutTask = hardStop
                 await self.pollResourcesFallback(webView: wv)
+                hardStop.cancel()
+                if self.evalTimeoutTask == hardStop {
+                    self.evalTimeoutTask = nil
+                }
                 if self.activeContinuation != nil {
                     self.finishCapture(with: nil)
                 }
@@ -200,9 +226,15 @@ final class YouTubePoTokenService: NSObject, WKNavigationDelegate, WKScriptMessa
         })();
         """#
         if let pot = try? await webView.evaluateJavaScript(js) as? String, pot.count > 20 {
+            guard activeContinuation != nil else { return }
             let session = SessionTokens(poToken: pot, visitorData: latestVisitorData, capturedAt: Date())
             finishCapture(with: session)
         }
+    }
+
+    private func isTrustedYouTubeHost(_ host: String?) -> Bool {
+        guard let h = host?.lowercased() else { return false }
+        return h == "youtube.com" || h.hasSuffix(".youtube.com") || h == "youtu.be"
     }
 
     nonisolated func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -212,30 +244,53 @@ final class YouTubePoTokenService: NSObject, WKNavigationDelegate, WKScriptMessa
               pot.count > 20 else {
             return
         }
+        let messageWebView = message.webView
+        let messageHost = message.frameInfo.request.url?.host
         let vd = (dict["visitorData"] as? String)?.isEmpty == false ? (dict["visitorData"] as? String) : nil
         Task { @MainActor [weak self] in
-            guard let self = self else { return }
-            if let vd { self.latestVisitorData = vd }
+            guard let self = self,
+                  messageWebView === self.activeWebView,
+                  self.isTrustedYouTubeHost(messageHost) else { return }
+            if let vd = vd { self.latestVisitorData = vd }
             let session = SessionTokens(poToken: pot, visitorData: vd ?? self.latestVisitorData, capturedAt: Date())
             self.finishCapture(with: session)
         }
     }
 
     nonisolated func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return
+        }
         Task { @MainActor [weak self] in
-            self?.finishCapture(with: nil)
+            guard let self = self, webView === self.activeWebView else { return }
+            self.finishCapture(with: nil)
         }
     }
 
     nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return
+        }
         Task { @MainActor [weak self] in
-            self?.finishCapture(with: nil)
+            guard let self = self, webView === self.activeWebView else { return }
+            self.finishCapture(with: nil)
+        }
+    }
+
+    nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        Task { @MainActor [weak self] in
+            guard let self = self, webView === self.activeWebView else { return }
+            self.finishCapture(with: nil)
         }
     }
 
     private func finishCapture(with session: SessionTokens?) {
         timeoutTask?.cancel()
         timeoutTask = nil
+        evalTimeoutTask?.cancel()
+        evalTimeoutTask = nil
         guard let cont = activeContinuation else { return }
         activeContinuation = nil
         cont.resume(returning: session)
@@ -244,6 +299,8 @@ final class YouTubePoTokenService: NSObject, WKNavigationDelegate, WKScriptMessa
     private func cleanupWebView() {
         timeoutTask?.cancel()
         timeoutTask = nil
+        evalTimeoutTask?.cancel()
+        evalTimeoutTask = nil
         if let webView = activeWebView {
             webView.stopLoading()
             webView.navigationDelegate = nil

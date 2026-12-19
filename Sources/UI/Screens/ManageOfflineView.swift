@@ -20,6 +20,8 @@ struct ManageOfflineView: View {
     @State private var isSelecting: Bool = false
     @State private var selectedIDs: Set<String> = []
     @State private var showDeleteAllConfirm: Bool = false
+    @State private var reloadTask: Task<Void, Never>?
+    @State private var reloadToken = UUID()
 
     private var selectedBytes: Int64 {
         entries.filter { selectedIDs.contains($0.id) }.reduce(0) { $0 + $1.bytes }
@@ -102,7 +104,7 @@ struct ManageOfflineView: View {
                             }
                         }
                         .padding(14)
-                        .adaptiveCard()
+                        .lplayCalmSurface(cornerRadius: 16)
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                     }
@@ -202,30 +204,40 @@ struct ManageOfflineView: View {
             titleVisibility: .visible
         ) {
             Button("Удалить (\(StorageManager.formatBytes(totalBytes)))", role: .destructive) {
+                entries = []
+                totalBytes = 0
+                isSelecting = false
+                selectedIDs.removeAll()
                 Task {
                     let res = await downloads.removeAllOfflineCopies()
                     container.showToast("Удалено загрузок: \(res.count) (освобождено \(StorageManager.formatBytes(res.freedBytes)))")
-                    await reloadEntries()
                 }
             }
             Button("Отмена", role: .cancel) {}
         } message: {
             Text("Освободится \(StorageManager.formatBytes(totalBytes)). Треки останутся в плейлистах и избранном; локально импортированные файлы не будут затронуты.")
         }
-        .task {
-            await reloadEntries()
+        .onAppear {
+            reloadEntries()
+        }
+        .onDisappear {
+            reloadTask?.cancel()
         }
         .onChange(of: container.offlineTracksCount) { _, newCount in
             guard newCount != entries.count + localCount else { return }
-            Task { await reloadEntries() }
+            reloadEntries()
         }
     }
 
-    @MainActor
-    private func reloadEntries() async {
+    private func reloadEntries() {
+        reloadTask?.cancel()
+        let token = UUID()
+        reloadToken = token
         isLoading = true
-        let computed = await Task.detached(priority: .utility) { () -> ([OfflineTrackEntry], Int64, Int, Int64) in
+        reloadTask = Task.detached(priority: .utility) {
+            guard !Task.isCancelled else { return }
             let all = DatabaseManager.shared.fetchAllTracks().filter { $0.isAvailableOffline }
+            guard !Task.isCancelled else { return }
             var streamEntries: [OfflineTrackEntry] = []
             var streamSum: Int64 = 0
             var locCount = 0
@@ -242,17 +254,19 @@ struct ManageOfflineView: View {
                 }
             }
             streamEntries.sort { $0.bytes > $1.bytes }
-            return (streamEntries, streamSum, locCount, locBytes)
-        }.value
-
-        entries = computed.0
-        totalBytes = computed.1
-        localCount = computed.2
-        localBytes = computed.3
-        isLoading = false
-        if entries.isEmpty {
-            isSelecting = false
-            selectedIDs.removeAll()
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled, reloadToken == token else { return }
+                entries = streamEntries
+                totalBytes = streamSum
+                localCount = locCount
+                localBytes = locBytes
+                isLoading = false
+                if entries.isEmpty {
+                    isSelecting = false
+                    selectedIDs.removeAll()
+                }
+            }
         }
     }
 
@@ -268,14 +282,17 @@ struct ManageOfflineView: View {
     }
 
     private func deleteSelected() {
-        let targets = entries.filter { selectedIDs.contains($0.id) }.map(\.track)
+        let targetIDs = selectedIDs
+        let targets = entries.filter { targetIDs.contains($0.id) }.map(\.track)
         guard !targets.isEmpty else { return }
+        let removedBytes = entries.filter { targetIDs.contains($0.id) }.reduce(0) { $0 + $1.bytes }
+        entries.removeAll { targetIDs.contains($0.id) }
+        totalBytes = max(0, totalBytes - removedBytes)
+        isSelecting = false
+        selectedIDs.removeAll()
         Task {
             let res = await downloads.removeOfflineCopies(for: targets)
-            isSelecting = false
-            selectedIDs.removeAll()
             container.showToast("Удалено загрузок: \(res.count) (освобождено \(StorageManager.formatBytes(res.freedBytes)))")
-            await reloadEntries()
         }
     }
 }

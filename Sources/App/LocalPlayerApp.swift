@@ -3,13 +3,6 @@ import UIKit
 
 @MainActor
 final class AppDelegate: NSObject, UIApplicationDelegate {
-    static weak var shared: AppDelegate?
-
-    override init() {
-        super.init()
-        AppDelegate.shared = self
-    }
-
     func application(
         _ application: UIApplication,
         handleEventsForBackgroundURLSession identifier: String,
@@ -25,8 +18,24 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 @main
 struct LocalPlayerApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var container = AppContainer()
     @ObservedObject private var theme = ThemeManager.shared
+
+    init() {
+        Task.detached(priority: .utility) {
+            TrackShareService.cleanupExpiredFiles(maxAge: 600)
+            let fm = FileManager.default
+            let backupURL = fm.temporaryDirectory.appendingPathComponent("LocalPlayer-Backup.json")
+            if fm.fileExists(atPath: backupURL.path) {
+                let vals = try? backupURL.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+                let modified = vals?.contentModificationDate ?? vals?.creationDate ?? .distantPast
+                if Date().timeIntervalSince(modified) > 3600 {
+                    try? fm.removeItem(at: backupURL)
+                }
+            }
+        }
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -42,6 +51,12 @@ struct LocalPlayerApp: App {
                 .preferredColorScheme(theme.isLightBackground ? .light : .dark)
                 .tint(theme.accentColor)
                 .fontDesign(theme.config.fontDesign.swiftUIDesign)
+                .onChange(of: scenePhase) { _, newPhase in
+                    if newPhase == .background {
+                        ThemeManager.shared.flushPersist()
+                        AudioEffectsEngine.shared.flushConfig()
+                    }
+                }
         }
     }
 }
